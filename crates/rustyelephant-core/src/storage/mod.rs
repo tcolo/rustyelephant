@@ -26,6 +26,7 @@ mod pglz;
 pub mod toast;
 pub mod wal;
 
+use std::sync::Arc;
 use btree::{BlockNo, Body, Btrees, Downlink, LeafTuple, Oxid, PageId, TreeId, TupleHdr, UndoLoc};
 use codec::{Key, Reader};
 pub use locks::{LockInfo, LockMode, LockTarget};
@@ -38,7 +39,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, MutexGuard};
-use wal::{OpLog, WalOp, WalRecord, WalWriter};
+use wal::{OpLog, Synced, WalOp, WalRecord, WalWriter};
 
 /// Tree holding the system catalog (table definitions).
 pub const CATALOG_TREE: TreeId = 1;
@@ -408,6 +409,12 @@ struct Inner {
     /// the session (pid) running each transaction
     owners: HashMap<Oxid, i32>,
     wal: Option<WalWriter>,
+    synced: Arc<Synced>,
+    /// commits that are in the log, but maybe not on disk yet. Nobody sees
+    /// them before that, and they become visible in their order
+    committing: VecDeque<Committing>,
+    /// some of them that will not make it
+    lost: BTreeSet<Oxid>,
     seqs: BTreeMap<(TreeId, u16), i64>,
     /// sequence objects: (last_value, log_cnt, is_called)
     seq_state: BTreeMap<(TreeId, u16), SeqVal>,
@@ -434,6 +441,18 @@ struct Inner {
     queues: BTreeMap<LockTag, Vec<Oxid>>,
     /// what serializable transactions have read
     predicates: predicate::Predicates,
+}
+
+/// A commit on its way to the disk, and what it changes for others
+struct Committing {
+    /// where its record ends in the log
+    end: u64,
+    csn: Csn,
+    oxid: Oxid,
+    serial: Option<predicate::Id>,
+    written: BTreeSet<TreeId>,
+    ddl: Vec<TreeId>,
+    dropped: Vec<TreeId>,
 }
 
 /// A row, as the tag of its locks
@@ -678,9 +697,30 @@ impl Inner {
     }
 
     fn commit_conflicts(&self, txn: &Txn, since: usize) -> bool {
-        let changed = |t: &TreeId| self.ddl_change.get(t).is_some_and(|c| *c > txn.snapshot.get());
-        txn.done.borrow().ops.trees(since).any(|t| changed(&t))
-            || txn.done.borrow().ddl.iter().any(|t| self.last_write.get(t).is_some_and(|c| *c > txn.snapshot.get()))
+        let changed = |t: &TreeId| self.ddl_change.get(t).is_some_and(|c| *c > txn.snapshot.get()) || self.committing.iter().any(|c| c.ddl.contains(t));
+        let written = |t: &TreeId| self.last_write.get(t).is_some_and(|c| *c > txn.snapshot.get()) || self.committing.iter().any(|c| c.written.contains(t));
+        txn.done.borrow().ops.trees(since).any(|t| changed(&t)) || txn.done.borrow().ddl.iter().any(written)
+    }
+
+    /// ProcArrayEndTransaction(): the commits up to `end` in the log are on
+    /// disk, and visible from now on
+    fn finish_commits(&mut self, end: u64) {
+        while let Some(c) = self.committing.pop_front_if(|c| c.end <= end) {
+            self.last_csn = c.csn;
+            if let Some(id) = c.serial {
+                self.predicates.release(id, true);
+            }
+            for t in c.written.into_iter().filter(|t| t & toast::TOAST == 0) {
+                self.last_write.insert(t, c.csn);
+            }
+            for t in c.ddl {
+                self.ddl_change.insert(t, c.csn);
+            }
+            self.xacts.insert(c.oxid, XState::Committed(c.csn));
+            self.active.remove(&c.oxid);
+            self.owners.remove(&c.oxid);
+            self.pending_drops.extend(c.dropped.into_iter().map(|d| (d, c.csn)));
+        }
     }
 
     /// Was a deleted row deleted because its key changed? (Or is that no
@@ -925,6 +965,9 @@ impl Storage {
             waits: HashMap::new(),
             owners: HashMap::new(),
             wal: None,
+            synced: Default::default(),
+            committing: VecDeque::new(),
+            lost: BTreeSet::new(),
             seqs: BTreeMap::new(),
             seq_state: BTreeMap::new(),
             next_oid: FIRST_NORMAL_OID,
@@ -1348,6 +1391,18 @@ impl Storage {
         (last <= txn.snapshot.get()).then_some(last)
     }
 
+    /// The csn of the last commit that wrote to a tree
+    pub fn last_written(&self, tree: TreeId) -> Csn {
+        self.lock().last_write.get(&tree).copied().unwrap_or(0)
+    }
+
+    /// That, and how many pages with rows a tree has
+    pub fn leaves(&self, tree: TreeId) -> (Csn, usize) {
+        let mut g = self.lock();
+        let n = if g.bt.has_tree(tree) { g.bt.leaves(tree, None).map_or(0, |l| l.1) } else { 0 };
+        (g.last_write.get(&tree).copied().unwrap_or(0), n)
+    }
+
     /// Would commit() fail because of concurrent DDL, with what the
     /// transaction has written since `m`? Once a table is written, DDL on
     /// it waits, so the answer stays true for these writes
@@ -1403,34 +1458,68 @@ impl Storage {
             self.cv.notify_all();
             return Err(serialization_failure().with_detail("A concurrent transaction changed the indexes of a table this transaction wrote, or wrote a table whose indexes this transaction changed."));
         }
-        let csn = g.last_csn + 1;
-        if let Some(w) = g.wal.as_mut() {
-            let ops = std::mem::take(&mut txn.done.borrow_mut().ops);
-            if let Err(e) = w.commit(txn.oxid(), csn, &ops).and_then(|()| w.flush(true)) {
+        let csn = g.committing.back().map_or(g.last_csn, |c| c.csn) + 1;
+        let ops = std::mem::take(&mut txn.done.borrow_mut().ops);
+        let mut end = 0;
+        let mut file = None;
+        let Inner { wal, synced, .. } = &mut *g;
+        if let Some(w) = wal {
+            if let Err(e) = w.commit(txn.oxid(), csn, &ops) {
                 let _ = g.finish_abort(&txn);
                 self.cv.notify_all();
                 return Err(e);
             }
+            w.written(synced);
+            end = w.end();
+            file = w.sync.then(|| w.file());
         }
-        g.last_csn = csn;
-        g.end_tracking(&txn, true);
-        for t in written.into_iter().filter(|t| t & toast::TOAST == 0) {
-            g.last_write.insert(t, csn);
+        if txn.serial.get() != Serial::No {
+            g.predicates.forget_snapshot(txn.oxid());
+        }
+        let serial = if let Serial::Tracked(id) = txn.serial.replace(Serial::No) { Some(id) } else { None };
+        let (ddl, dropped) = {
+            let mut d = txn.done.borrow_mut();
+            (std::mem::take(&mut d.ddl).into_iter().collect(), std::mem::take(&mut d.dropped))
+        };
+        g.committing.push_back(Committing { end, csn, oxid: txn.oxid(), serial, written, ddl, dropped });
+        if let Some(file) = file {
+            let synced = g.synced.clone();
+            let r = if notes.is_some() {
+                // (the queue of the messages is locked: nobody may wait for
+                // it who has the storage)
+                synced.wait(&file, end)
+            } else {
+                drop(g);
+                let r = synced.wait(&file, end);
+                g = self.lock();
+                r
+            };
+            let lost = g.lost.remove(&txn.oxid());
+            let r = match r {
+                _ if lost => Err(PgError::new("58030", "could not write to WAL")),
+                // (another one may have done the rest for this one, too)
+                Err(e) if g.committing.iter().any(|c| c.oxid == txn.oxid()) => Err(e),
+                Err(_) => Ok(()),
+                Ok(end) => {
+                    g.finish_commits(end);
+                    Ok(())
+                }
+            };
+            if let Err(e) = r {
+                g.committing.retain(|c| c.oxid != txn.oxid());
+                if let Some(id) = serial {
+                    g.predicates.release(id, false);
+                }
+                let _ = g.finish_abort(&txn);
+                self.cv.notify_all();
+                return Err(e);
+            }
+        } else {
+            g.finish_commits(end);
         }
         g.release(&txn);
-        let list = std::mem::take(&mut txn.done.borrow_mut().ddl);
-        for t in list {
-            g.ddl_change.insert(t, csn);
-        }
         if let Some(n) = notes {
             n.done(txn.pid);
-        }
-        g.xacts.insert(txn.oxid(), XState::Committed(csn));
-        g.active.remove(&txn.oxid());
-        g.owners.remove(&txn.oxid());
-        let list = std::mem::take(&mut txn.done.borrow_mut().dropped);
-        for d in list {
-            g.pending_drops.push((d, csn));
         }
         g.trim();
         self.cv.notify_all();
@@ -1713,8 +1802,11 @@ impl Storage {
             return None;
         }
         let write = g.last_write.get(&tree).copied().unwrap_or(0);
-        let leaves = g.bt.leaves(tree, None).ok()?.1;
         let mut known = self.sizes.lock().unwrap_or_else(|p| p.into_inner());
+        if !exact && let Some(k) = known.get(&tree).filter(|k| k.write == write) {
+            return Some((k.rows, k.pages));
+        }
+        let leaves = g.bt.leaves(tree, None).ok()?.1;
         if !exact && let Some(k) = known.get(&tree) {
             if k.leaves == leaves && (k.write == write || leaves >= 8) {
                 return Some((k.rows, k.pages));
@@ -2556,6 +2648,17 @@ static CHECKPOINTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 
 fn checkpoint_locked(g: &mut Inner) -> PgResult<()> {
     let Some(dir) = g.dir.clone() else { return Ok(()) };
+    // what is in the log so far has to be in the checkpoint: the log goes
+    if let Some((file, end)) = g.committing.back().map(|c| c.end).and_then(|e| Some((g.wal.as_ref()?.file(), e))) {
+        match g.synced.clone().wait(&file, end) {
+            Ok(end) => g.finish_commits(end),
+            // their sessions take them back
+            Err(_) => {
+                let list = std::mem::take(&mut g.committing);
+                g.lost.extend(list.into_iter().map(|c| c.oxid));
+            }
+        }
+    }
     CHECKPOINTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let new = g.chkp + 1;
     let horizon = g.horizon();
@@ -2609,7 +2712,8 @@ fn checkpoint_locked(g: &mut Inner) -> PgResult<()> {
 
     // fresh WAL for the new checkpoint
     let new_wal = wal_path(&dir, new);
-    let mut writer = WalWriter::open(&new_wal, 0)?;
+    let start = g.wal.as_ref().map_or(0, WalWriter::end);
+    let mut writer = WalWriter::open(&new_wal, 0, start)?;
     writer.sync = g.opts.sync_commit;
     writer.flush(true)?;
 
@@ -2656,6 +2760,7 @@ fn checkpoint_locked(g: &mut Inner) -> PgResult<()> {
     }
     g.chkp = new;
     g.wal = Some(writer);
+    g.synced.begin(start);
     Ok(())
 }
 
@@ -2775,8 +2880,9 @@ fn recover(g: &mut Inner, dir: &Path) -> PgResult<()> {
             }
         }
     }
-    let mut w = WalWriter::open(&path, end)?;
+    let mut w = WalWriter::open(&path, end, 0)?;
     w.sync = g.opts.sync_commit;
+    g.synced.begin(w.end());
     g.wal = Some(w);
     Ok(())
 }

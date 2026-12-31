@@ -25,6 +25,8 @@ pub struct Settings {
     pub exact: bool,
     pub config: crate::costsize::Config,
     pub enable: Enable,
+    /// of a statement that is kept
+    pub choices: Option<std::sync::Arc<Choices>>,
 }
 
 /// The enable_* settings: what is off is used only if there is no other way
@@ -55,7 +57,7 @@ pub struct Enable {
 impl Default for Settings {
     fn default() -> Self {
         let enable = Enable { seqscan: true, indexscan: true, bitmapscan: true, nestloop: true, hashjoin: true, mergejoin: true, material: true, sort: true, indexonlyscan: true, hashagg: true, incsort: true, memoize: true, selfjoin: true, groupkeys: true, distinctkeys: true, partwise_join: false, partwise_agg: false };
-        Settings { secured: false, exact: false, config: crate::costsize::Config::new(&|_| None), enable }
+        Settings { secured: false, exact: false, config: crate::costsize::Config::new(&|_| None), enable, choices: None }
     }
 }
 
@@ -2279,6 +2281,9 @@ pub fn best_index(cat: &Catalog, t: &Table, qual: &BExpr, s: &Settings) -> Optio
     if t.pk_columns().is_none() && t.indexes.is_empty() {
         return None;
     }
+    if let Some(c) = s.choices.as_ref().and_then(|m| m.get(t.oid, qual)) {
+        return c;
+    }
     let rel = Rel {
         alias: t.name.clone(),
         name: t.name.clone(),
@@ -2298,11 +2303,33 @@ pub fn best_index(cat: &Catalog, t: &Table, qual: &BExpr, s: &Settings) -> Optio
     let mut s = s.clone();
     s.enable.indexonlyscan = false;
     let mut p = &planner::plan(&scan, cat, &s, &Want::default())?.0;
-    loop {
+    let choice = loop {
         p = match p {
             Plan::Filter { input, .. } | Plan::Project { input, .. } => input,
-            Plan::IndexScan { index, ranges, order, .. } => return Some(IndexChoice { index: index.clone(), ranges: ranges.clone(), order: *order }),
-            _ => return None,
+            Plan::IndexScan { index, ranges, order, .. } => break Some(IndexChoice { index: index.clone(), ranges: ranges.clone(), order: *order }),
+            _ => break None,
+        }
+    };
+    if let Some(m) = &s.choices {
+        m.put(t.oid, qual, choice.clone());
+    }
+    choice
+}
+
+/// What best_index() has found for a statement that is kept (plancache.rs)
+#[derive(Debug, Default)]
+#[allow(clippy::type_complexity)]
+pub struct Choices(std::sync::Mutex<Vec<(u32, BExpr, Option<IndexChoice>)>>);
+
+impl Choices {
+    fn get(&self, table: u32, qual: &BExpr) -> Option<Option<IndexChoice>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|c| c.0 == table && c.1 == *qual).map(|c| c.2.clone())
+    }
+
+    fn put(&self, table: u32, qual: &BExpr, c: Option<IndexChoice>) {
+        let mut v = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if v.len() < 8 {
+            v.push((table, qual.clone(), c));
         }
     }
 }

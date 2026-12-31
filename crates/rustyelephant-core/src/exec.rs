@@ -210,7 +210,8 @@ impl<'a> ExecCtx<'a> {
 
     pub(crate) fn memory(&self) -> (f64, f64) {
         *self.memory.get_or_init(|| {
-            let c = crate::costsize::Config::new(&|k| self.session.setting(k));
+            let changed = !self.session.set_config.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+            let c = if changed { crate::costsize::Config::new(&|k| self.session.setting(k)) } else { crate::engine::planner_settings(&self.session.settings).config };
             let limit = self.session.setting("temp_file_limit").and_then(|v| crate::costsize::memory_setting(&v, 1024.0)).filter(|b| *b >= 0.0);
             crate::spill::set_limit(limit.map(|b| (b / 1024.0) as u64));
             crate::spill::set_session(&self.session.temp_files);

@@ -198,7 +198,7 @@
  "sqljson": {"file": "fail", "pass": 255, "order": 0, "fail": 28, "lost": 0, "total": 283},
  "sqljson_queryfuncs": {"file": "fail", "pass": 371, "order": 0, "fail": 10, "lost": 0, "total": 381},
  "sqljson_jsontable": {"file": "fail", "pass": 142, "order": 1, "fail": 2, "lost": 0, "total": 145},
- "plancache": {"file": "fail", "pass": 87, "order": 0, "fail": 10, "lost": 0, "total": 97},
+ "plancache": {"file": "fail", "pass": 89, "order": 0, "fail": 8, "lost": 0, "total": 97},
  "limit": {"file": "fail", "pass": 60, "order": 0, "fail": 26, "lost": 0, "total": 86},
  "plpgsql": {"file": "fail", "pass": 896, "order": 3, "fail": 36, "lost": 0, "total": 935},
  "copy2": {"file": "fail", "pass": 297, "order": 1, "fail": 23, "lost": 0, "total": 321},

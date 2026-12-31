@@ -1039,10 +1039,12 @@ dependencies = [
  "async-trait",
  "bytes",
  "futures",
+ "libc",
  "pgwire",
  "postgres-types",
  "rustyelephant-core",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
