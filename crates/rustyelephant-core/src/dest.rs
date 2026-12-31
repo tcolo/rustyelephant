@@ -102,11 +102,9 @@ impl Found {
                 self.plan(input);
             }
             Plan::SeqScan { table, .. } => self.table(table),
-            Plan::IndexScan { table, ranges, .. } => {
+            Plan::IndexScan { table, ranges, tree, .. } => {
                 self.table(table);
-                for r in ranges {
-                    self.exprs(r.prefix.iter().chain(r.lower.iter().chain(&r.upper).map(|b| &b.0)).chain(r.search.iter().map(|s| &s.value)).chain(r.checks.iter().flat_map(|c| &c.values)));
-                }
+                self.exprs(ranges.iter().flat_map(|r| r.exprs()).chain(tree.iter().flat_map(|t| t.exprs())));
             }
             Plan::IndexNestLoop { left, table, keys, lower, upper, search, own, memo, qual, .. } => {
                 self.plan(left);

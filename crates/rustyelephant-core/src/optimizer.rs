@@ -2535,6 +2535,7 @@ pub struct IndexChoice {
     pub index: String,
     pub ranges: Vec<KeyRangeExpr>,
     pub order: ScanOrder,
+    pub tree: Option<std::sync::Arc<BitmapTree>>,
 }
 
 /// An index that a query could use
@@ -2633,8 +2634,8 @@ pub fn best_index(cat: &Catalog, t: &Table, qual: &BExpr, s: &Settings) -> Optio
             Plan::Filter { input, .. } | Plan::Project { input, .. } => input,
             p @ Plan::IndexScan { .. } => {
                 let p = crate::rewrite::rewrite_plan(p, 0, &|e, _| if let BExpr::Param(i) = e { i.checked_sub(FIRST).and_then(|i| subs.get(i).cloned()) } else { None });
-                let Plan::IndexScan { index, ranges, order, .. } = p else { unreachable!("the same node") };
-                break Some(IndexChoice { index, ranges, order });
+                let Plan::IndexScan { index, ranges, order, tree, .. } = p else { unreachable!("the same node") };
+                break Some(IndexChoice { index, ranges, order, tree });
             }
             _ => break None,
         }

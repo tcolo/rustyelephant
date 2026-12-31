@@ -211,7 +211,7 @@ A nested loop can search a GIN, GiST or SP-GiST index for values of the outer si
 
 `<<`, `<<=`, `>>` and `>>=` of addresses, and `LIKE`, `~` and `starts_with()` with a fixed beginning, become a range of a btree index as in PostgreSQL. (`text_pattern_ops` changes nothing: a btree is always in the order of the bytes.)
 
-Not yet: BRIN, GiST and SP-GiST for text, several indexes for one scan (BitmapAnd), and a hash index as the inner side of a nested loop. A partial index is not used for a condition with a parameter (`a > $1`).
+Not yet: BRIN, GiST and SP-GiST for text, and a hash index as the inner side of a nested loop. A partial index is not used for a condition with a parameter (`a > $1`).
 
 **BRIN:** `USING brin` with all operator classes of PostgreSQL: `minmax`, `minmax_multi`, `bloom` and `inclusion` (ranges, `inet`, `box`), over several columns, expressions and with `WHERE`; `pages_per_range`, `autosummarize` and the parameters of the classes; `brin_summarize_new_values()`, `brin_summarize_range()` and `brin_desummarize_range()`.
 
@@ -808,7 +808,8 @@ EXPLAIN shows the plan that runs, in PostgreSQL's words, with conditions, sort a
 - **Windows** stop at conditions like `row_number() OVER (...) <= 3` (`Run Condition`), and conditions on columns that all windows are partitioned by are checked before the window.
 - **`GROUP BY`** leaves out columns that depend on a unique index of the others, and `count(x)` of a column that is never NULL counts rows.
 - **`NOT IN`** becomes an anti join where neither side can be NULL, by `NOT NULL` columns or the conditions of the subquery. Conditions with volatile functions are checked at the table whose columns they use, behind its row-security conditions.
-- **Differences from PostgreSQL's plans:** there are no parallel plans or combinations of several indexes (BitmapAnd, BitmapOr). A join of a table with itself by a unique index on expressions stays. The subqueries of UPDATE and DELETE stay subplans. Grouping sets are always hashed. Rows are not grouped before a join (eager aggregation), an index is not used by a condition on its second key only (skip scans), and GROUP BY keeps columns that the primary key makes superfluous. The rows of a table with a primary key are stored in its order, so the correlation of a column, and with it the cost of an index scan, can differ from PostgreSQL's, whose rows are in the order they were inserted.
+- **Several indexes for one scan:** a Bitmap Heap Scan can combine indexes with BitmapOr and BitmapAnd, for conditions with OR and AND, also with partial, GIN, GiST and BRIN indexes, for joins by an OR, and for the rows of UPDATE and DELETE. The bitmaps hold row keys, not pages, so EXPLAIN ANALYZE has no `Heap Blocks`. Arms of an OR with `<` or `>` become separate index scans rather than one with `ANY`.
+- **Differences from PostgreSQL's plans:** there are no parallel plans. A join of a table with itself by a unique index on expressions stays. The subqueries of UPDATE and DELETE stay subplans. Grouping sets are always hashed. Rows are not grouped before a join (eager aggregation), an index is not used by a condition on its second key only (skip scans), and GROUP BY keeps columns that the primary key makes superfluous. The rows of a table with a primary key are stored in its order, so the correlation of a column, and with it the cost of an index scan, can differ from PostgreSQL's, whose rows are in the order they were inserted.
 
 ## Statistics
 
@@ -1027,6 +1028,7 @@ python3 tests/driver/partition_check.py 5433 5440 # partitions between sessions:
 python3 tests/driver/part_lookup_check.py 5433 5440  # random lookups in partitions, and pruning while statements run
 python3 tests/driver/refute_check.py 5433 5440    # random CHECK constraints and conditions, and the tables they leave out
 python3 tests/driver/lateral_check.py 5433 5440   # random queries with LATERAL items below inner and outer joins
+python3 tests/driver/bitmap_check.py 5433 5440   # random conditions with OR and AND over tables with several indexes
 python3 tests/driver/union_all_check.py 5433 5440 # random queries of UNION ALL in FROM and in views
 python3 tests/driver/partwise_check.py 5433 5440  # random joins and groups of partitioned tables, by partition, and their order
 python3 tests/driver/sequence_check.py 5433 5440  # currval/lastval per session, concurrent nextval
@@ -1158,7 +1160,7 @@ The server's allocator does the counting (`memory.rs`, over [mimalloc](https://g
 ## Known gaps (next milestones)
 
 - **Storage:** see the OrioleDB gaps above. Data files use rustyelephant's own format, not PostgreSQL's heap.
-- **Planner:** there are no parallel plans, and grouping sets do not use the order of an index. A merge join stops when one side has no more rows that can match, but the inner side is read to its end if the outer one has more than 1000 rows. A subquery with its own ORDER BY, LIMIT or GROUP BY is planned on its own. EXPLAIN ANALYZE counts the memory and disk space of sorts and hash tables as PostgreSQL does, but the figures can differ, most of all for hash aggregates on disk, which work in another way here. Sort details are missing for the second and later sorts of window functions. PostgreSQL's catalog relations have no statistics or indexes here. The size of an index is computed, not measured; the estimates do not know stable functions such as `now()`, extended statistics or the COST and ROWS of user functions. EXPLAIN ANALYZE does not run INSERT, UPDATE or DELETE.
+- **Planner:** there are no parallel plans, and grouping sets do not use the order of an index. A merge join stops when one side has no more rows that can match, but an inner side that is not an index scan is read to its end if the outer one has more than 1000 rows. A subquery with its own ORDER BY, LIMIT or GROUP BY is planned on its own. EXPLAIN ANALYZE counts the memory and disk space of sorts and hash tables as PostgreSQL does, but the figures can differ, most of all for hash aggregates on disk, which work in another way here. Sort details are missing for the second and later sorts of window functions. PostgreSQL's catalog relations have no statistics or indexes here. The size of an index is computed, not measured; the estimates do not know stable functions such as `now()`, extended statistics or the COST and ROWS of user functions. EXPLAIN ANALYZE does not run INSERT, UPDATE or DELETE.
 - **Indexes:** btree, and GiST, SP-GiST, GIN, BRIN and hash as described above. The options of `WITH (...)`, `fillfactor` included, have no effect. `REINDEX` works; its CONCURRENTLY is accepted, but writers wait.
 - **Not implemented yet:**
   - values of more than 4 kB in an index, also if they could be compressed; lz4; `pg_column_compression()`, `pg_column_size()` of columns, and the `pg_toast` relations

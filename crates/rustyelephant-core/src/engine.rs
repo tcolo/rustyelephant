@@ -2455,6 +2455,13 @@ impl RowSource for TxnRows<'_> {
         Ok(rows.into_iter().map(|r| keyed(table, r)).collect())
     }
 
+    fn bitmap(&self, table: &str, b: &crate::exec::Found, keep: Option<&[bool]>) -> PgResult<(Vec<Row>, Vec<u64>)> {
+        let t = self.catalog.scanned(table).ok_or_else(|| self.catalog.missing(table))?;
+        self.read_lock(t)?;
+        let (rows, counts) = rows_by_bitmap(self.storage, self.txn, self.catalog, t, b, keep)?;
+        Ok((rows.into_iter().map(|r| keyed(table, r)).collect(), counts))
+    }
+
     fn index_some(&self, table: &str, index: &str, range: &KeyRange, back: bool, n: usize, keep: Option<&[bool]>) -> PgResult<(Vec<Row>, Option<KeyRange>)> {
         let t = self.catalog.scanned(table).ok_or_else(|| self.catalog.missing(table))?;
         self.read_lock(t)?;
@@ -2590,6 +2597,91 @@ fn rows_by_index_ranges(storage: &Storage, txn: &Txn, cat: &Catalog, t: &Table, 
         }
     }
     Ok(out)
+}
+
+/// The keys of the rows that a bitmap has, in their order; and how many each
+/// index has found
+fn keys_of_bitmap(storage: &Storage, txn: &Txn, cat: &Catalog, t: &Table, b: &crate::exec::Found, counts: &mut Vec<u64>) -> PgResult<Vec<KeyVec>> {
+    use crate::exec::Found;
+    match b {
+        Found::Index(index, ranges) => {
+            let mut keys: Vec<KeyVec> = Vec::new();
+            // (only the keys are of interest)
+            let none = vec![false; t.columns.len()];
+            match t.indexes.iter().find(|i| i.name == *index) {
+                None => {
+                    for r in ranges {
+                        keys.extend(storage.scan_range_some(txn, t.oid, r, Some(&none))?.into_iter().map(|r| KeyVec(r.0)));
+                    }
+                }
+                Some(i) if i.method() == crate::brin::BRIN => {
+                    let types = cat.index_rules.get(cat, t, i)?.types.clone();
+                    for part in crate::brin::search(storage, txn, i, &types, ranges)? {
+                        keys.extend(storage.scan_range_some(txn, t.oid, &part, Some(&none))?.into_iter().map(|r| KeyVec(r.0)));
+                    }
+                }
+                Some(i) => {
+                    let classes = if i.method() == crate::opclasscmds::GIN { cat.index_rules.get(cat, t, i)?.classes(i) } else { vec![] };
+                    for r in ranges {
+                        if classes.is_empty() {
+                            keys.extend(storage.scan_range(txn, i.oid, r)?.into_iter().map(|(mut e, _)| KeyVec(e.split_off(i.columns.len()))));
+                        } else {
+                            keys.extend(crate::gin::search(storage, txn, i.oid, &classes, &r.search)?.into_iter().map(KeyVec));
+                        }
+                    }
+                }
+            }
+            keys.sort();
+            keys.dedup();
+            counts.push(keys.len() as u64);
+            crate::stats::by_index(index_oid(t, index), keys.len());
+            Ok(keys)
+        }
+        Found::Or(parts) => {
+            let mut keys = Vec::new();
+            for p in parts {
+                keys.extend(keys_of_bitmap(storage, txn, cat, t, p, counts)?);
+            }
+            keys.sort();
+            keys.dedup();
+            Ok(keys)
+        }
+        Found::And(parts) => {
+            let mut keys: Option<Vec<KeyVec>> = None;
+            for p in parts {
+                let next = keys_of_bitmap(storage, txn, cat, t, p, counts)?;
+                keys = Some(match keys {
+                    None => next,
+                    Some(mut had) => {
+                        let mut other = next.into_iter().peekable();
+                        had.retain(|k| {
+                            while other.next_if(|o| o < k).is_some() {}
+                            other.peek() == Some(k)
+                        });
+                        had
+                    }
+                });
+                // (MultiExecBitmapAnd(): the others are not read then)
+                if keys.as_ref().is_some_and(|k| k.is_empty()) {
+                    break;
+                }
+            }
+            Ok(keys.unwrap_or_default())
+        }
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn rows_by_bitmap(storage: &Storage, txn: &Txn, cat: &Catalog, t: &Table, b: &crate::exec::Found, keep: Option<&[bool]>) -> PgResult<(Vec<(Vec<Datum>, Row)>, Vec<u64>)> {
+    let mut counts = Vec::new();
+    let keys = keys_of_bitmap(storage, txn, cat, t, b, &mut counts)?;
+    let mut out = Vec::with_capacity(keys.len());
+    for KeyVec(pk) in keys {
+        if let Some(row) = storage.get_some(txn, t.oid, &pk, keep)? {
+            out.push((pk, row));
+        }
+    }
+    Ok((out, counts))
 }
 
 impl Session {
@@ -5640,7 +5732,7 @@ fn plan_statement(b: &mut Binder, cat: &Catalog, info: &SessionInfo, stmt: &Stat
         let qual = optimizer::scan_qual(qual, cat, ps);
         let choice = optimizer::best_index(cat, t, &qual, ps);
         let input = match choice {
-            Some(ch) => Plan::IndexScan { table: t.name.clone(), index: ch.index, ranges: ch.ranges, rel: r, order: ch.order, only: false },
+            Some(ch) => Plan::IndexScan { table: t.name.clone(), index: ch.index, ranges: ch.ranges, rel: r, order: ch.order, only: false, tree: ch.tree },
             None => scan,
         };
         Ok(Query { plan: Plan::Filter { input: Box::new(input), qual }, columns: vec![] })
@@ -7231,6 +7323,10 @@ fn matching_rows(
         Some(ch) => {
             let mut seen = BTreeSet::new();
             let mut out = Vec::new();
+            if let Some(tree) = &ch.tree {
+                let found = crate::exec::eval_bitmap(&tree.root, &ctx, None)?;
+                out = rows_by_bitmap(storage, txn, cat, t, &found, None)?.0;
+            }
             for r in &ch.ranges {
                 if let Some(kr) = crate::exec::eval_range(r, &ctx, None)? {
                     let found = rows_by_index(storage, txn, cat, t, &ch.index, &kr, None)?;

@@ -481,7 +481,9 @@ pub enum Plan {
     CteScan { id: usize, up: usize, correlated: bool, rows: Option<f64>, rel: std::sync::Arc<Rel> },
     /// Scan of the table's primary-key tree restricted to key ranges
     /// (one per IN-list value); the original WHERE stays as a Filter above.
-    IndexScan { table: String, index: String, ranges: Vec<KeyRangeExpr>, rel: std::sync::Arc<Rel>, order: ScanOrder, only: bool },
+    /// `tree`: a bitmap scan by several indexes (or by one that not the
+    /// whole condition is for); `index` and `ranges` are empty then
+    IndexScan { table: String, index: String, ranges: Vec<KeyRangeExpr>, rel: std::sync::Arc<Rel>, order: ScanOrder, only: bool, tree: Option<std::sync::Arc<BitmapTree>> },
     /// Nested loop whose inner side is a primary-key lookup with keys
     /// computed from the outer row (a parameterized index scan).
     IndexNestLoop {
@@ -786,6 +788,110 @@ pub struct KeyRangeExpr {
     pub checks: Vec<CheckExpr>,
     /// what a GiST index is searched for
     pub search: Vec<crate::gist::SearchExpr>,
+}
+
+impl KeyRangeExpr {
+    pub fn exprs(&self) -> impl Iterator<Item = &BExpr> {
+        self.prefix.iter().chain(self.lower.iter().chain(&self.upper).map(|b| &b.0)).chain(self.search.iter().map(|s| &s.value)).chain(self.checks.iter().flat_map(|c| &c.values))
+    }
+
+    pub fn map(&self, e: &dyn Fn(&BExpr) -> BExpr) -> KeyRangeExpr {
+        let es = |v: &[BExpr]| v.iter().map(e).collect::<Vec<BExpr>>();
+        let bound = |b: &Option<(BExpr, bool)>| b.as_ref().map(|(x, i)| (e(x), *i));
+        KeyRangeExpr {
+            prefix: es(&self.prefix),
+            lower: bound(&self.lower),
+            upper: bound(&self.upper),
+            not_null: self.not_null,
+            nulls: self.nulls,
+            checks: self.checks.iter().map(|c| CheckExpr { values: es(&c.values), ..c.clone() }).collect(),
+            search: self.search.iter().map(|s| crate::gist::SearchExpr { value: e(&s.value), ..s.clone() }).collect(),
+        }
+    }
+}
+
+/// A bitmap heap scan: the rows that `root` finds, in the table's order
+#[derive(Debug, Clone, PartialEq)]
+pub struct BitmapTree {
+    pub root: Bitmap,
+    /// what is true of these rows (bitmapqualorig)
+    pub recheck: Vec<BExpr>,
+    /// how many pages the indexes have
+    pub pages: f64,
+}
+
+/// BitmapIndexScan, BitmapAnd and BitmapOr
+#[derive(Debug, Clone, PartialEq)]
+pub enum Bitmap {
+    Index(BitmapIndex),
+    /// `cost`, `share`: what it is expected to cost, and to find of the
+    /// table (cost_bitmap_tree_node())
+    And { parts: Vec<Bitmap>, cost: f64, share: f64 },
+    Or { parts: Vec<Bitmap>, cost: f64, share: f64 },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BitmapIndex {
+    pub index: String,
+    pub ranges: Vec<KeyRangeExpr>,
+    /// the conditions that the ranges are made of
+    pub conds: Vec<BExpr>,
+    /// those of them that it only checks in part (LIKE)
+    pub lossy: Vec<BExpr>,
+    /// what the predicate of the index says besides
+    pub pred: Vec<BExpr>,
+    pub cost: f64,
+    /// with what it takes to put the entries into the bitmap
+    pub whole: f64,
+    pub share: f64,
+}
+
+impl Bitmap {
+    /// (cost, share)
+    pub fn cost(&self) -> (f64, f64) {
+        match self {
+            Bitmap::Index(i) => (i.whole, i.share),
+            Bitmap::And { cost, share, .. } | Bitmap::Or { cost, share, .. } => (*cost, *share),
+        }
+    }
+
+    pub fn indexes<'b>(&'b self, f: &mut dyn FnMut(&'b BitmapIndex)) {
+        match self {
+            Bitmap::Index(i) => f(i),
+            Bitmap::And { parts, .. } | Bitmap::Or { parts, .. } => parts.iter().for_each(|p| p.indexes(f)),
+        }
+    }
+
+    /// The conditions that all rows are checked for, though indexes checked
+    /// them in part
+    pub fn lossy(&self) -> Vec<&BExpr> {
+        match self {
+            Bitmap::Index(i) => i.lossy.iter().collect(),
+            Bitmap::And { parts, .. } => parts.iter().flat_map(|p| p.lossy()).collect(),
+            Bitmap::Or { .. } => vec![],
+        }
+    }
+
+    fn map(&self, e: &dyn Fn(&BExpr) -> BExpr) -> Bitmap {
+        let all = |v: &[Bitmap]| v.iter().map(|p| p.map(e)).collect();
+        match self {
+            Bitmap::Index(i) => Bitmap::Index(BitmapIndex { ranges: i.ranges.iter().map(|r| r.map(e)).collect(), conds: i.conds.iter().map(e).collect(), pred: i.pred.iter().map(e).collect(), lossy: i.lossy.iter().map(e).collect(), ..i.clone() }),
+            Bitmap::And { parts, cost, share } => Bitmap::And { parts: all(parts), cost: *cost, share: *share },
+            Bitmap::Or { parts, cost, share } => Bitmap::Or { parts: all(parts), cost: *cost, share: *share },
+        }
+    }
+}
+
+impl BitmapTree {
+    pub fn exprs(&self) -> Vec<&BExpr> {
+        let mut v = Vec::new();
+        self.root.indexes(&mut |i| v.extend(i.ranges.iter().flat_map(|r| r.exprs())));
+        v
+    }
+
+    pub fn map(&self, e: &dyn Fn(&BExpr) -> BExpr) -> BitmapTree {
+        BitmapTree { root: self.root.map(e), recheck: self.recheck.iter().map(e).collect(), pages: self.pages }
+    }
 }
 
 /// A condition on a column of an index that does not say where to start:

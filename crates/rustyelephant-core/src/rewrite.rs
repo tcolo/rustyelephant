@@ -850,9 +850,9 @@ pub(crate) fn rewrite_plans(p: &Plan, depth: usize, leaf: &Leaf, node: &Node) ->
         Plan::Trim { input, width } => Plan::Trim { input: b(input), width: *width },
         Plan::LockRows { input, marks, alone } => Plan::LockRows { input: b(input), marks: marks.clone(), alone: *alone },
         Plan::RecursiveUnion { id, all, nonrec, rec } => Plan::RecursiveUnion { id: *id, all: *all, nonrec: b(nonrec), rec: b(rec) },
-        Plan::IndexScan { table, index, ranges, rel, order, only } => {
-            let ranges = ranges.iter().map(|r| KeyRangeExpr { prefix: es(&r.prefix), lower: bound(&r.lower), upper: bound(&r.upper), not_null: r.not_null, nulls: r.nulls, checks: r.checks.iter().map(|c| CheckExpr { values: es(&c.values), ..c.clone() }).collect(), search: r.search.iter().map(|s| crate::gist::SearchExpr { value: e(&s.value), ..s.clone() }).collect() }).collect();
-            Plan::IndexScan { table: table.clone(), index: index.clone(), ranges, rel: rel.clone(), order: *order, only: *only }
+        Plan::IndexScan { table, index, ranges, rel, order, only, tree } => {
+            let ranges = ranges.iter().map(|r| r.map(&e)).collect();
+            Plan::IndexScan { table: table.clone(), index: index.clone(), ranges, rel: rel.clone(), order: *order, only: *only, tree: tree.as_ref().map(|t| Arc::new(t.map(&e))) }
         }
         Plan::PartNestLoop(j) => Plan::PartNestLoop(Box::new(crate::plan::PartNestLoop {
             left: rewrite_plans(&j.left, depth, leaf, node),

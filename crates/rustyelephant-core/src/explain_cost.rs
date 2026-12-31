@@ -735,8 +735,8 @@ impl<'a> Coster<'a> {
         }
         let r = self.est.rels[rel].clone();
         let conds = prop(ex, "Index Cond");
-        let conds = if ex.sname == "Bitmap Heap Scan" { prop(&ex.children[0], "Index Cond") } else { conds };
-        let all: Vec<&Node> = conds.iter().copied().chain(&ex.filter).chain(&ex.implied).collect();
+        let conds = if ex.tree.is_some() { vec![] } else if ex.sname == "Bitmap Heap Scan" { prop(&ex.children[0], "Index Cond") } else { conds };
+        let all: Vec<&Node> = if ex.tree.is_some() { ex.whole.iter().collect() } else { conds.iter().copied().chain(&ex.filter).chain(&ex.implied).collect() };
         // those that use the outer side of the nested loop are not this
         // relation's own
         let joins = |n: &Node| {
@@ -757,7 +757,10 @@ impl<'a> Coster<'a> {
         let filter = self.exprs(&ex.filter);
         let loops = outer.map_or(1.0, |o| o.loops);
         let mut bitmap = None;
-        let c = if ex.sname == "Seq Scan" {
+        let tree = ex.tree;
+        let c = if let Some((cost, share, pages)) = tree {
+            self.conf.bitmap_scan(size, cost, pages, share, self.exprs(&ex.whole), loops, rows)
+        } else if ex.sname == "Seq Scan" {
             self.conf.seq_scan(size, self.conf.cpu_tuple, filter, rows)
         } else {
             let index = ex.index.clone().or_else(|| ex.children.first().and_then(|c| c.index.clone())).unwrap_or_default();
@@ -833,7 +836,7 @@ impl<'a> Coster<'a> {
                     _ => false,
                 });
                 let cor = keys.iter().filter(|k| used(k)).map(|k| self.est.correlation(k).abs()).fold(0.0, f64::max);
-                let (cost, part) = self.conf.brin(size.1, crate::brin::pages_per_range(more), crate::brin::width(more, keys.len()), share, cor, args, loops);
+                let (cost, part) = self.conf.brin(size.1, crate::brin::pages_per_range(more), crate::brin::width(more, &keys.iter().map(|k| self.est.width(k) as f64).collect::<Vec<_>>()), share, cor, args, loops);
                 share = part;
                 cost
             } else {
@@ -855,6 +858,16 @@ impl<'a> Coster<'a> {
         };
         if let Some(b) = bitmap {
             ex.children[0].cost = b;
+        }
+        if tree.is_some() {
+            fn costs(ex: &mut Ex, tuples: f64) {
+                if let Some((cost, share, _)) = ex.tree {
+                    let whole = ex.sname != "Bitmap Index Scan";
+                    ex.cost = Cost { startup: if whole { cost } else { 0.0 }, total: cost, rows: clamp_row_est(share * tuples), width: 0 };
+                }
+                ex.children.iter_mut().for_each(|c| costs(c, tuples));
+            }
+            ex.children.iter_mut().for_each(|c| costs(c, r.tuples));
         }
         ex.cost = self.project(c, target);
         [rel].into()

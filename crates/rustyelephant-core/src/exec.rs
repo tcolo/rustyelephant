@@ -53,6 +53,12 @@ pub trait RowSource {
         }
         Ok(out)
     }
+    /// the rows that a bitmap has, in the table's order, and how many each of
+    /// its indexes has found
+    fn bitmap(&self, table: &str, _b: &Found, _keep: Option<&[bool]>) -> PgResult<(Vec<Row>, Vec<u64>)> {
+        // (the plan checks the conditions once more)
+        Ok((self.scan(table)?, vec![]))
+    }
     /// some of the rows of a range in the order of the index, or from its
     /// end, and the range that is left
     fn index_some(&self, table: &str, index: &str, range: &KeyRange, back: bool, _n: usize, keep: Option<&[bool]>) -> PgResult<(Vec<Row>, Option<KeyRange>)> {
@@ -100,6 +106,28 @@ impl RowSource for NoRows {
     fn index_scan(&self, table: &str, _: &str, _: &KeyRange, _: Option<&[bool]>) -> PgResult<Vec<Row>> {
         self.scan(table)
     }
+}
+
+/// A bitmap whose values are known: the ranges of each index
+pub enum Found {
+    Index(String, Vec<KeyRange>),
+    And(Vec<Found>),
+    Or(Vec<Found>),
+}
+
+pub fn eval_bitmap(b: &Bitmap, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Found> {
+    let all = |v: &[Bitmap]| v.iter().map(|p| eval_bitmap(p, ctx, outer)).collect::<PgResult<Vec<Found>>>();
+    Ok(match b {
+        Bitmap::Index(i) => {
+            let mut ranges = Vec::new();
+            for r in &i.ranges {
+                ranges.extend(eval_range(r, ctx, outer)?);
+            }
+            Found::Index(i.index.clone(), ranges)
+        }
+        Bitmap::And { parts, .. } => Found::And(all(parts)?),
+        Bitmap::Or { parts, .. } => Found::Or(all(parts)?),
+    })
 }
 
 /// Evaluate a key range for one execution; None if a bound is NULL
@@ -913,22 +941,19 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
                 (rows, next) = ctx.rows.scan_next(table, k, 500, keep)?;
             }
         }
-        Plan::IndexScan { table, index, ranges, order, only, rel } => {
+        Plan::IndexScan { table, rel, tree: Some(tree), .. } => {
+            let found = eval_bitmap(&tree.root, ctx, outer)?;
+            let (rows, counts) = ctx.rows.bitmap(table, &found, rel.keep.as_deref())?;
+            if let Some(instr) = ctx.instr {
+                // (an AND stops with the first empty part)
+                let mut counts = counts.into_iter();
+                bitmap_counts(&tree.root, &found, &mut counts, instr);
+            }
+            push_all(rows, sink)
+        }
+        Plan::IndexScan { table, index, ranges, order, only, rel, tree: None } => {
             let keep = rel.keep.as_deref();
-            let mut evaluated = Vec::new();
-            for r in ranges {
-                if let Some(kr) = eval_range(r, ctx, outer)? {
-                    evaluated.push(kr);
-                }
-            }
-            if evaluated.len() > 1 {
-                // IN (1, 1, 2): scan each distinct key once, in key order
-                evaluated.sort_by(|a, b| match (&a.lo, &b.lo) {
-                    (Some((x, _)), Some((y, _))) => Key(x.clone()).cmp(&Key(y.clone())),
-                    _ => Ordering::Equal,
-                });
-                evaluated.dedup();
-            }
+            let mut evaluated = found_ranges(ranges, ctx, outer)?;
             let count = |i: Instr| {
                 if let Some(instr) = ctx.instr {
                     instr.add(node_key(p), i);
@@ -1673,6 +1698,9 @@ impl RowSource for OneRow<'_> {
     fn index_scan_all(&self, table: &str, index: &str, ranges: &[KeyRange], keep: Option<&[bool]>) -> PgResult<Vec<Row>> {
         if table == self.table { Ok(vec![self.row.clone()]) } else { self.others.index_scan_all(table, index, ranges, keep) }
     }
+    fn bitmap(&self, table: &str, b: &Found, keep: Option<&[bool]>) -> PgResult<(Vec<Row>, Vec<u64>)> {
+        if table == self.table { Ok((vec![self.row.clone()], vec![])) } else { self.others.bitmap(table, b, keep) }
+    }
     fn index_some(&self, table: &str, index: &str, range: &KeyRange, back: bool, n: usize, keep: Option<&[bool]>) -> PgResult<(Vec<Row>, Option<KeyRange>)> {
         if table == self.table { Ok((vec![self.row.clone()], None)) } else { self.others.index_some(table, index, range, back, n, keep) }
     }
@@ -1809,6 +1837,125 @@ impl PartialEq for PathKey<'_> {
 
 /// make_pathkeys_for_sortclauses() / append_pathkeys(): constants and
 /// repeated expressions are redundant
+/// What each node of a bitmap has found, for EXPLAIN ANALYZE
+fn bitmap_counts(b: &Bitmap, f: &Found, counts: &mut dyn Iterator<Item = u64>, instr: &Instrumentation) {
+    match (b, f) {
+        (Bitmap::Index(i), Found::Index(_, ranges)) => {
+            if let Some(n) = counts.next() {
+                instr.add(i as *const BitmapIndex as usize, Instr { loops: 1, rows: n, searches: ranges.len() as u64, ..Default::default() });
+            }
+        }
+        (Bitmap::And { parts, .. }, Found::And(found)) | (Bitmap::Or { parts, .. }, Found::Or(found)) => {
+            instr.add(b as *const Bitmap as usize, Instr { loops: 1, ..Default::default() });
+            for (p, f) in parts.iter().zip(found) {
+                bitmap_counts(p, f, counts, instr);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// An ordered index scan, with conditions and a select list over it, that
+/// gives its rows one at a time: a merge join stops in the middle of it
+struct Steps<'p> {
+    /// from the scan outwards
+    nodes: Vec<&'p Plan>,
+    ranges: std::vec::IntoIter<KeyRange>,
+    now: Option<KeyRange>,
+    rows: std::vec::IntoIter<Row>,
+    batch: usize,
+    /// how many rows each node has given
+    counts: Vec<u64>,
+    searches: u64,
+    heap: u64,
+}
+
+impl<'p> Steps<'p> {
+    /// None: it is something else
+    fn new(p: &'p Plan, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Option<Steps<'p>>> {
+        let (mut nodes, mut below) = (vec![p], p);
+        let ranges = loop {
+            match below {
+                Plan::Filter { input, .. } => below = input,
+                Plan::Project { input, exprs } if !exprs.iter().any(BExpr::returns_set) => below = input,
+                Plan::IndexScan { ranges, order: ScanOrder::Forward | ScanOrder::Backward, tree: None, .. } => break ranges,
+                _ => return Ok(None),
+            }
+            nodes.push(below);
+        };
+        nodes.reverse();
+        let mut found = found_ranges(ranges, ctx, outer)?;
+        let searches = found.len() as u64;
+        if matches!(below, Plan::IndexScan { order: ScanOrder::Backward, .. }) {
+            found.reverse();
+        }
+        let counts = vec![0; nodes.len()];
+        Ok(Some(Steps { nodes, ranges: found.into_iter(), now: None, rows: vec![].into_iter(), batch: 10, counts, searches, heap: 0 }))
+    }
+
+    fn next(&mut self, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Option<Row>> {
+        let Plan::IndexScan { table, index, order, only, rel, .. } = self.nodes[0] else { unreachable!("an index scan") };
+        'rows: loop {
+            let Some(mut row) = self.rows.next() else {
+                let Some(r) = self.now.take().or_else(|| self.ranges.next()) else { return Ok(None) };
+                crate::interrupt::check_for_interrupts()?;
+                let back = *order == ScanOrder::Backward;
+                let rows;
+                (rows, self.now) = if *only {
+                    let (rows, next, there) = ctx.rows.index_only(table, index, &r, back, self.batch)?;
+                    self.heap += if there { rows.len() as u64 } else { 0 };
+                    (rows, next)
+                } else {
+                    ctx.rows.index_some(table, index, &r, back, self.batch, rel.keep.as_deref())?
+                };
+                self.rows = rows.into_iter();
+                self.batch = (self.batch * 4).min(1000);
+                continue;
+            };
+            self.counts[0] += 1;
+            for (k, node) in self.nodes.iter().enumerate().skip(1) {
+                match node {
+                    Plan::Filter { qual, .. } => {
+                        if !is_true(Some(qual), &row, ctx, outer)? {
+                            continue 'rows;
+                        }
+                    }
+                    Plan::Project { exprs, .. } => row = exprs.iter().map(|e| eval(e, &row, ctx, outer)).collect::<PgResult<_>>()?,
+                    _ => unreachable!("as in new()"),
+                }
+                self.counts[k] += 1;
+            }
+            return Ok(Some(row));
+        }
+    }
+
+    /// (for EXPLAIN ANALYZE)
+    fn count(&self, ctx: &ExecCtx, total: std::time::Duration) {
+        let Some(instr) = ctx.instr else { return };
+        for (k, node) in self.nodes.iter().enumerate() {
+            let (searches, heap) = if k == 0 { (self.searches, self.heap) } else { (0, 0) };
+            instr.add(node_key(node), Instr { loops: 1, rows: self.counts[k], total, searches, heap, ..Default::default() });
+        }
+    }
+}
+
+/// The ranges of an index scan, each once and in their order
+fn found_ranges(ranges: &[KeyRangeExpr], ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Vec<KeyRange>> {
+    let mut found = Vec::new();
+    for r in ranges {
+        found.extend(eval_range(r, ctx, outer)?);
+    }
+    if found.len() > 1 {
+        // IN (1, 1, 2): scan each distinct key once, in key order
+        found.sort_by(|a, b| match (&a.lo, &b.lo) {
+            (Some((x, _)), Some((y, _))) => Key(x.clone()).cmp(&Key(y.clone())),
+            _ => Ordering::Equal,
+        });
+        found.dedup();
+    }
+    Ok(found)
+}
+
 /// Do the first rows of it come early, and are they the same if it runs
 /// again?
 fn starts_early(p: &Plan) -> bool {
@@ -3074,6 +3221,10 @@ fn merge_join(
         next: Option<(Option<Vec<Datum>>, Row)>,
         rest: StoreReader,
     }
+    // (read as far as it is needed, if that is possible)
+    let started = ctx.instr.and_then(|i| i.now());
+    let steps = std::cell::RefCell::new(Steps::new(right, ctx, outer)?);
+    let lazy = steps.borrow().is_some();
     // (the rows without a match, once the left side is past them)
     let leave = |g: Option<(Store, Vec<bool>)>, sink: &mut Sink| -> PgResult<bool> {
         let (Some((rows, joined)), true) = (g, fill_right) else { return Ok(true) };
@@ -3088,7 +3239,11 @@ fn merge_join(
     };
     let advance = |i: &mut Inner| -> PgResult<()> {
         crate::interrupt::check_for_interrupts()?;
-        i.next = match i.rest.next()? {
+        let next = match &mut *steps.borrow_mut() {
+            Some(s) => s.next(ctx, outer)?,
+            None => i.rest.next()?,
+        };
+        i.next = match next {
             Some(r) => Some((key(&r, true)?, r)),
             None => None,
         };
@@ -3098,6 +3253,7 @@ fn merge_join(
     // `last`: no row of the left side has a greater key
     let load = |last: Option<&[Datum]>| -> PgResult<Inner> {
         let rows = match last {
+            _ if lazy => Store::new(work_mem),
             None => stored(right, ctx, outer)?,
             Some(last) => {
                 let mut rows = Store::new(work_mem);
@@ -3182,65 +3338,71 @@ fn merge_join(
         }
         if !matched && fill_left { sink(null_extend(lr, right_width)) } else { Ok(true) }
     };
-    let mut inner: Option<Inner> = None;
-    // the first rows of the left side: if there are no more, the right one is
-    // only read up to their last key
-    const FEW: usize = 1000;
-    let mut first: Vec<Row> = Vec::new();
-    let mut more = run(left, ctx, outer, &mut |lr| {
-        if let Some(i) = &mut inner {
-            return step(i, lr, sink);
-        }
-        first.push(lr);
-        if first.len() < FEW && !fill_right {
-            return Ok(true);
-        }
-        let i = inner.insert(load(None)?);
-        for lr in first.drain(..) {
-            if !step(i, lr, sink)? {
-                return Ok(false);
+    let done = (|| -> PgResult<bool> {
+        let mut inner: Option<Inner> = None;
+        // the first rows of the left side: if there are no more, the right one is
+        // only read up to their last key
+        const FEW: usize = 1000;
+        let mut first: Vec<Row> = Vec::new();
+        let mut more = run(left, ctx, outer, &mut |lr| {
+            if let Some(i) = &mut inner {
+                return step(i, lr, sink);
+            }
+            first.push(lr);
+            if first.len() < FEW && !fill_right && !lazy {
+                return Ok(true);
+            }
+            let i = inner.insert(load(None)?);
+            for lr in first.drain(..) {
+                if !step(i, lr, sink)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })?;
+        if inner.is_none() && !first.is_empty() {
+            let mut last = None;
+            for lr in first.iter().rev() {
+                last = key(lr, false)?;
+                if last.is_some() {
+                    break;
+                }
+            }
+            let i = inner.insert(match &last {
+                Some(last) => load(Some(last))?,
+                // (nothing joins with NULLs)
+                None => Inner { key: vec![], group: None, next: None, rest: Store::new(work_mem).into_reader()? },
+            });
+            for lr in first {
+                more = step(i, lr, sink)?;
+                if !more {
+                    break;
+                }
             }
         }
-        Ok(true)
-    })?;
-    if inner.is_none() && !first.is_empty() {
-        let mut last = None;
-        for lr in first.iter().rev() {
-            last = key(lr, false)?;
-            if last.is_some() {
-                break;
-            }
+        more |= ended.get();
+        if !more || !fill_right {
+            return Ok(more);
         }
-        let i = inner.insert(match &last {
-            Some(last) => load(Some(last))?,
-            // (nothing joins with NULLs)
-            None => Inner { key: vec![], group: None, next: None, rest: Store::new(work_mem).into_reader()? },
-        });
-        for lr in first {
-            more = step(i, lr, sink)?;
-            if !more {
-                break;
-            }
-        }
-    }
-    more |= ended.get();
-    if !more || !fill_right {
-        return Ok(more);
-    }
-    let mut i = match inner {
-        Some(i) => i,
-        None => load(None)?,
-    };
-    if !leave(i.group.take(), sink)? {
-        return Ok(false);
-    }
-    while let Some((_, row)) = i.next.take() {
-        if !sink(alone(row))? {
+        let mut i = match inner {
+            Some(i) => i,
+            None => load(None)?,
+        };
+        if !leave(i.group.take(), sink)? {
             return Ok(false);
         }
-        advance(&mut i)?;
+        while let Some((_, row)) = i.next.take() {
+            if !sink(alone(row))? {
+                return Ok(false);
+            }
+            advance(&mut i)?;
+        }
+        Ok(true)
+    })()?;
+    if let Some(s) = &*steps.borrow() {
+        s.count(ctx, started.map(|t| t.elapsed()).unwrap_or_default());
     }
-    Ok(true)
+    Ok(done)
 }
 
 /// The right side of a hash join: the rows of one batch, and files with

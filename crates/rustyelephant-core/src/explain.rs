@@ -412,6 +412,11 @@ struct Ex {
     looked_up: bool,
     /// a LATERAL item, or Memoize over one
     lateral: bool,
+    /// a bitmap of several indexes: what it costs, which share of the table
+    /// it has and how many pages the indexes have
+    tree: Option<(f64, f64, f64)>,
+    /// all conditions of such a scan
+    whole: Vec<Node>,
     /// for so many, if that is known (Plan::IndexNestLoop)
     loops: Option<f64>,
     /// what the parts of an Append check that is looked up: conditions of
@@ -1612,8 +1617,102 @@ impl Explainer<'_> {
 
     /// Filter(IndexScan): the conditions the index served, and the others
     fn filtered_index_scan(&mut self, p: &Plan, input: &Plan, qual: &BExpr, env: &Env) -> Shown {
-        let Plan::IndexScan { table, index, ranges, rel, order, only } = input else { unreachable!() };
+        let Plan::IndexScan { index, rel, order, only, tree, .. } = input else { unreachable!() };
         let s = self.scan(input, "Index Scan", "Relation Name", rel);
+        if let Some(tree) = tree {
+            return self.bitmap_scan(p, input, qual, tree, s, env);
+        }
+        let (conds, original, pred, rest) = self.index_conds(input, qual, &s.out, env);
+        let mut s = self.index_scan(input, index, s, conds, original, pred, rest, (*order != ScanOrder::Table).then_some(*only), env);
+        s.ex.backward = *order == ScanOrder::Backward;
+        s.ex.key = node_key(p);
+        s.ex.removed.push((node_key(input), node_key(p)));
+        self.take_subs(&mut s.ex);
+        s
+    }
+
+    /// A bitmap heap scan by several indexes
+    fn bitmap_scan(&mut self, p: &Plan, input: &Plan, qual: &BExpr, tree: &BitmapTree, s: Shown, env: &Env) -> Shown {
+        let mut ex = s.ex;
+        ex.pname = "Bitmap Heap Scan".into();
+        ex.sname = "Bitmap Heap Scan";
+        let lossy: Vec<Node> = tree.root.lossy().into_iter().map(|q| self.expr(q, &s.out, env)).collect();
+        let mut recheck = self.rechecks(&tree.root, &s.out, env);
+        recheck.retain(|n| !lossy.contains(n));
+        ex.whole = conjuncts(qual).into_iter().map(|q| self.expr(q, &s.out, env)).collect();
+        ex.props.push(("Recheck Cond", Prop::Scan(recheck)));
+        // (the conditions that these do not imply)
+        let known: Vec<&BExpr> = tree.recheck.iter().collect();
+        let by_cost = crate::optimizer::order_quals(qual.clone(), false, false);
+        let mut rest: Vec<&BExpr> = conjuncts(qual).into_iter().filter(|q| !known.contains(q) && !(!crate::optimizer::has_volatile(q) && crate::predtest::implied_by(std::slice::from_ref(q), &known))).collect();
+        rest.sort_by_key(|q| conjuncts(&by_cost).iter().position(|x| x == q));
+        ex.filter = rest.into_iter().map(|q| self.expr(q, &s.out, env)).collect();
+        let child = self.bitmap(input, &tree.root, &s.out, env);
+        ex.children.push(child);
+        let (cost, share) = tree.root.cost();
+        ex.tree = Some((cost, share, tree.pages));
+        ex.key = node_key(p);
+        ex.removed.push((node_key(input), node_key(p)));
+        self.take_subs(&mut ex);
+        Shown { ex, out: s.out, pending: None, trimmed: false }
+    }
+
+    /// create_bitmap_subplan(): what is true of the rows of a bitmap
+    fn rechecks(&mut self, b: &Bitmap, out: &[Node], env: &Env) -> Vec<Node> {
+        match b {
+            Bitmap::Index(i) => i.conds.iter().chain(&i.pred).map(|q| self.expr(q, out, env)).collect(),
+            Bitmap::And { parts, .. } => {
+                let mut v: Vec<Node> = Vec::new();
+                for p in parts {
+                    for n in self.rechecks(p, out, env) {
+                        if !v.contains(&n) {
+                            v.push(n);
+                        }
+                    }
+                }
+                v
+            }
+            Bitmap::Or { parts, .. } => {
+                let mut arms = Vec::new();
+                for p in parts {
+                    let mut all = self.rechecks(p, out, env);
+                    match all.len() {
+                        0 => return vec![],
+                        1 => arms.push(all.remove(0)),
+                        _ => arms.push(Node::BoolExpr { op: crate::nodes::BoolOp::And, args: all }),
+                    }
+                }
+                vec![Node::BoolExpr { op: crate::nodes::BoolOp::Or, args: arms }]
+            }
+        }
+    }
+
+    fn bitmap(&mut self, input: &Plan, b: &Bitmap, out: &[Node], env: &Env) -> Ex {
+        let Plan::IndexScan { table, rel, .. } = input else { unreachable!() };
+        let (cost, share) = b.cost();
+        match b {
+            Bitmap::Index(i) => {
+                let one = Plan::IndexScan { table: table.clone(), index: i.index.clone(), ranges: i.ranges.clone(), rel: rel.clone(), order: ScanOrder::Table, only: false, tree: None };
+                let conds = match i.conds.iter().cloned().reduce(|a, b| BExpr::And(Box::new(a), Box::new(b))) {
+                    Some(q) => self.index_conds(&one, &q, out, env).0,
+                    None => vec![],
+                };
+                let key = i as *const BitmapIndex as usize;
+                Ex { index: Some(i.index.clone()), props: vec![("Index Cond", Prop::Scan(conds))], is_scan: true, no_output: true, scan_key: key, key, tree: Some((i.cost, share, 0.0)), ..Ex::new("Bitmap Index Scan", input) }
+            }
+            Bitmap::And { parts, .. } | Bitmap::Or { parts, .. } => {
+                let children = parts.iter().map(|p| self.bitmap(input, p, out, env)).collect();
+                let name = if matches!(b, Bitmap::And { .. }) { "BitmapAnd" } else { "BitmapOr" };
+                Ex { children, no_output: true, projects: false, members: true, key: b as *const Bitmap as usize, tree: Some((cost, share, -1.0)), ..Ex::new(name, input) }
+            }
+        }
+    }
+
+    /// The conditions of an index scan: those that the index served, the same
+    /// as the query has them, what its predicate adds, and the others
+    #[allow(clippy::type_complexity)]
+    fn index_conds(&mut self, input: &Plan, qual: &BExpr, out: &[Node], env: &Env) -> (Vec<Node>, Vec<Node>, Vec<Node>, Vec<Node>) {
+        let Plan::IndexScan { table, index, ranges, order, .. } = input else { unreachable!() };
         let t = self.cat.scanned(table).expect("a table");
         let (cols, pred) = crate::optimizer::index_keys(self.cat, t, index);
         let method = t.index_method(index);
@@ -1669,7 +1768,7 @@ impl Explainer<'_> {
                 c => Some((c, true)),
             };
             if let (Some((k, _)), Some((x, v)), true) = (hit, equal, r0.search.is_empty()) {
-                let args = vec![self.expr(x, &s.out, env), Node::Const { ty: crate::pgcat::BOOLOID, typmod: -1, value: Datum::Bool(v) }];
+                let args = vec![self.expr(x, out, env), Node::Const { ty: crate::pgcat::BOOLOID, typmod: -1, value: Datum::Bool(v) }];
                 let o = pgcat::parse_oper::oper("=", crate::pgcat::BOOLOID, crate::pgcat::BOOLOID);
                 let n = Node::OpExpr { opno: o.map_or(0, |o| o.oid), ret: crate::pgcat::BOOLOID, args };
                 conds.push((k, n.clone(), Some(n)));
@@ -1679,21 +1778,21 @@ impl Explainer<'_> {
             if hit.is_none() && !pred.is_empty() && crate::predtest::implied_by(std::slice::from_ref(c), &pred.iter().collect::<Vec<_>>()) {
                 continue;
             }
-            let n = self.expr(c, &s.out, env);
+            let n = self.expr(c, out, env);
             match hit {
                 // (a bitmap scan checks the row as the query has it)
                 Some((k, _)) if *order == ScanOrder::Table && matches!(written.bare(), BExpr::RowCompare { .. }) && c != written.bare() => {
                     conds.push((k, n, None));
-                    rest.push((rank(written), self.expr(written, &s.out, env)));
+                    rest.push((rank(written), self.expr(written, out, env)));
                 }
                 Some((k, left)) => {
-                    let original = if matches!(written.bare(), BExpr::Or(..)) { self.expr(written, &s.out, env) } else { n.clone() };
+                    let original = if matches!(written.bare(), BExpr::Or(..)) { self.expr(written, out, env) } else { n.clone() };
                     conds.push((k, Self::commute(n, left), Some(original)));
                 }
                 None => {
                     for (k, key) in cols.iter().enumerate().filter(|_| method == crate::opclasscmds::BTREE) {
                         for m in crate::optimizer::derived(t, index, c, k, key).iter().filter(|m| served(m).is_some()) {
-                            conds.push((k, self.expr(m, &s.out, env), None));
+                            conds.push((k, self.expr(m, out, env), None));
                         }
                     }
                     rest.push((rank(written), n));
@@ -1709,13 +1808,8 @@ impl Explainer<'_> {
         let conds = conds.into_iter().map(|c| c.1).collect();
         // (what the conditions say already is not checked twice)
         let found: Vec<&BExpr> = conjuncts(qual).into_iter().filter(|c| served(c).is_some()).collect();
-        let pred = pred.iter().filter(|p| !crate::predtest::implied_by(std::slice::from_ref(p), &found)).map(|p| self.expr(p, &s.out, env)).collect();
-        let mut s = self.index_scan(input, index, s, conds, original, pred, rest, (*order != ScanOrder::Table).then_some(*only), env);
-        s.ex.backward = *order == ScanOrder::Backward;
-        s.ex.key = node_key(p);
-        s.ex.removed.push((node_key(input), node_key(p)));
-        self.take_subs(&mut s.ex);
-        s
+        let pred = pred.iter().filter(|p| !crate::predtest::implied_by(std::slice::from_ref(p), &found)).map(|p| self.expr(p, out, env)).collect();
+        (conds, original, pred, rest)
     }
 
     fn join_name(ex: &mut Ex, kind: &str, join: JoinType) {

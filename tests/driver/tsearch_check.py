@@ -155,7 +155,13 @@ def functions(t, rnd, n):
     return out
 
 
+# (all types of tokens: after a thesaurus' word before a token it is not
+# asked about, LexizeExec() keeps tmpRes and uses it later, freed)
 SETUP = """
+set client_min_messages = warning;
+drop text search configuration if exists thes_c, ispell_c, syn_c;
+drop text search dictionary if exists ispell_d, hunspell_d, long_d, num_d, syn_d, thes_d;
+drop table if exists ts_t, ts_k cascade;
 set client_min_messages = notice;
 create temp table ts_alias (t tsquery, s tsquery);
 insert into ts_alias values ('new & york', 'big & apple | nyc'), ('cat', 'feline'), ('a | b', '!c'), ('fat', '');
@@ -166,8 +172,6 @@ create text search dictionary num_d (template = ispell, dictfile = hunspell_samp
 create text search dictionary syn_d (template = synonym, synonyms = synonym_sample);
 create text search dictionary thes_d (template = thesaurus, dictfile = thesaurus_sample, dictionary = english_stem);
 create text search configuration thes_c (copy = english);
-# (all types of tokens: after a thesaurus' word before a token it is not
-# asked about, LexizeExec() keeps tmpRes and uses it later, freed)
 alter text search configuration thes_c alter mapping for asciiword, asciihword, hword_asciipart, word, hword, hword_part, hword_numpart, numhword, numword, uint, int, float, sfloat, version, email, host, url, url_path, file with syn_d, thes_d, english_stem;
 create text search configuration ispell_c (copy = simple);
 alter text search configuration ispell_c alter mapping for asciiword, word with long_d, ispell_d, english_stem;

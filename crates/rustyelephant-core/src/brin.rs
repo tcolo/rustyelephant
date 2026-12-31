@@ -110,8 +110,9 @@ pub fn pages_per_range(more: Option<&IndexMore>) -> f64 {
     more.and_then(|m| m.with.iter().find(|o| o.name == "pages_per_range")?.value.as_deref()?.trim().parse().ok()).unwrap_or(128.0)
 }
 
-/// About how many bytes PostgreSQL's entry of a range has
-pub fn width(more: Option<&IndexMore>, types: usize) -> f64 {
+/// About how many bytes PostgreSQL's entry of a range has, for columns of
+/// these widths
+pub fn width(more: Option<&IndexMore>, columns: &[f64]) -> f64 {
     let per_range = pages_per_range(more);
     let of = |k: usize| {
         let o = more.and_then(|m| m.options.get(k));
@@ -125,10 +126,10 @@ pub fn width(more: Option<&IndexMore>, types: usize) -> f64 {
             let d = if d < 0.0 { -d * most } else { d }.max(16.0).min(most);
             -(d * number("false_positive_rate", 0.01).ln()) / 0.4804530139182014 / 8.0
         } else {
-            16.0
+            2.0 * columns[k]
         }
     };
-    24.0 + (0..types).map(of).sum::<f64>()
+    12.0 + (0..columns.len()).map(of).sum::<f64>()
 }
 
 // ----------------------------------------------------------------------

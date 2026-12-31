@@ -440,6 +440,8 @@ impl<'a> Planner<'a> {
             both: self.both,
             lost: false,
             again: HashMap::new(),
+            loop_now: std::cell::Cell::new(1.0),
+            looks: Default::default(),
             loops: Some(self.loops.clone().unwrap_or_else(|| Rc::new((0..n).map(|l| (0..n).map(|i| self.loop_rows(l, i)).collect()).collect()))),
             leaves,
             known: classes.len(),
@@ -741,7 +743,7 @@ impl<'a> Planner<'a> {
                 Some((c, order, ranges)) => {
                     let only = c.only && order != ScanOrder::Table;
                     let quals = all.into_iter().enumerate().filter(|(k, _)| !only || !c.implied.contains(k)).map(|q| q.1).collect();
-                    optimizer::filter(Plan::IndexScan { table: table.clone(), index: c.name.clone(), ranges, rel, order, only }, quals)
+                    optimizer::filter(Plan::IndexScan { table: table.clone(), index: c.name.clone(), ranges, rel, order, only, tree: None }, quals)
                 }
             };
             // (without partitions, a part is known by its number)
@@ -1191,12 +1193,13 @@ impl<'a> Planner<'a> {
         };
         match &p.kind {
             Kind::Dummy(rels) => (0..self.leaves.len()).filter(|i| rels & bit(*i) != 0).for_each(leaf),
-            Kind::Whole(i) | Kind::Index { leaf: i, .. } => leaf(*i),
+            Kind::Whole(i) | Kind::Index { leaf: i, .. } | Kind::Bitmap { leaf: i, .. } => leaf(*i),
             Kind::Unique { input, .. } => self.scan_order(input, picks, out),
             Kind::Join(j) => {
                 self.scan_order(&j.outer, picks, out);
                 match &j.how {
                     How::Lookup { look, .. } => out.push([&[look.leaf], &picks[look.leaf][..], &[0]].concat()),
+                    How::Bitmap { look, .. } => out.push([&[look.leaf], &picks[look.leaf][..], &[0]].concat()),
                     How::Spread { spread, .. } => {
                         let l = spread.leaf;
                         if spread.parts.len() > 1 {

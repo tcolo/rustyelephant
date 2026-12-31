@@ -302,6 +302,8 @@ impl Config {
         let pages = 1.0 + map + (ranges * width / 8192.0).ceil();
         let least = (ranges * share).ceil();
         let found = if correlation.abs() < 1e-10 { ranges } else { (least / correlation.abs()).min(ranges) };
+        // (brinGetStats() leaves out one page of the map)
+        let map = map - 1.0;
         let startup = self.seq_page * map * loops + args.startup + args.per_tuple;
         let total = startup + self.random_page * (pages - map) * loops + 0.1 * self.cpu_operator * found * per_range;
         ((startup, total), (found / ranges).clamp(0.0, 1.0))
