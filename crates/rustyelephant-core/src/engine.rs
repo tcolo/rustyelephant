@@ -821,6 +821,11 @@ fn read_settings(settings: &BTreeMap<String, String>) -> Settings {
         secured: false,
         exact: false,
         generic: settings.get("plan_cache_mode").is_some_and(|v| v == "force_generic_plan"),
+        exclusion: match settings.get("constraint_exclusion").map(|v| v.to_lowercase()).as_deref() {
+            Some("on" | "true" | "yes" | "1") => crate::constraint_exclusion::Exclusion::On,
+            Some("off" | "false" | "no" | "0") => crate::constraint_exclusion::Exclusion::Off,
+            _ => crate::constraint_exclusion::Exclusion::Partition,
+        },
         config: crate::costsize::Config::new(&|k| settings.get(k).cloned()),
         enable: optimizer::Enable {
             seqscan: on("enable_seqscan"),

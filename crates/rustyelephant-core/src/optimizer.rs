@@ -28,6 +28,7 @@ pub struct Settings {
     /// plan_cache_mode = force_generic_plan: the plan of a prepared statement
     /// is made without the values of its parameters
     pub generic: bool,
+    pub exclusion: crate::constraint_exclusion::Exclusion,
     /// of a statement that is kept
     pub choices: Option<std::sync::Arc<Choices>>,
 }
@@ -61,7 +62,7 @@ pub struct Enable {
 impl Default for Settings {
     fn default() -> Self {
         let enable = Enable { seqscan: true, indexscan: true, bitmapscan: true, nestloop: true, hashjoin: true, mergejoin: true, material: true, sort: true, indexonlyscan: true, hashagg: true, incsort: true, memoize: true, selfjoin: true, groupkeys: true, distinctkeys: true, partwise_join: false, partwise_agg: false, pruning: true };
-        Settings { secured: false, exact: false, generic: false, config: crate::costsize::Config::new(&|_| None), enable, choices: None }
+        Settings { secured: false, exact: false, generic: false, exclusion: Default::default(), config: crate::costsize::Config::new(&|_| None), enable, choices: None }
     }
 }
 
@@ -1027,6 +1028,9 @@ fn filter_append(a: Append, qual: BExpr, cat: &Catalog, s: &Settings, columns: &
         };
         let gone = if s.enable.pruning { prune_now(&a, &known) } else { vec![] };
         a.parts.retain(|p| !gone.contains(&p.oid));
+        if crate::constraint_exclusion::is_excluded(cat, s, &Plan::SeqScan { table: a.rel.name.clone(), rel: a.rel.clone() }, &down, false) {
+            a.parts.clear();
+        }
         // what is left to find out when it runs
         // (with all keys of a hash or a range: also those known now)
         for step in &mut a.steps {
@@ -1047,6 +1051,9 @@ fn filter_append(a: Append, qual: BExpr, cat: &Catalog, s: &Settings, columns: &
                         })
                     })
                     .collect();
+                if crate::constraint_exclusion::is_excluded(cat, s, &p.plan, &quals, true) {
+                    return AppendPart { plan: Plan::OneTimeFilter { input: Box::new(p.plan), qual: BExpr::Const(Datum::Bool(false)) }, ..p };
+                }
                 let want = Want { columns: part_columns(&p, width, &columns), ..Want::default() };
                 AppendPart { plan: optimize_with(filter(p.plan, quals), cat, s, &want).0, ..p }
             })
@@ -1638,6 +1645,17 @@ fn push_rows(input: Plan, quals: Vec<BExpr>) -> Plan {
 
 /// canonicalize_qual() and negate_clause(): NOT goes down to the
 /// comparisons
+/// canonicalize_qual() of a CHECK constraint, which NULL satisfies: only
+/// NOT is moved down
+pub(crate) fn simplify_check(e: BExpr) -> BExpr {
+    match e {
+        BExpr::And(a, b) => BExpr::And(Box::new(simplify_check(*a)), Box::new(simplify_check(*b))),
+        BExpr::Or(a, b) => BExpr::Or(Box::new(simplify_check(*a)), Box::new(simplify_check(*b))),
+        BExpr::Not(x) => negate(*x),
+        e => e,
+    }
+}
+
 pub(crate) fn simplify_qual(e: BExpr) -> BExpr {
     match e {
         BExpr::And(a, b) => BExpr::And(Box::new(simplify_qual(*a)), Box::new(simplify_qual(*b))),

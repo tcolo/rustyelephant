@@ -1941,7 +1941,8 @@ impl<'a> Planner<'a> {
             let q = optimizer::and_all(quals).expect("there are some");
             let q = optimizer::null_tests(optimizer::simplify_qual(q), &self.leaves[i].plan, self.cat);
             let q = optimizer::expr(q, self.cat, self.s);
-            if conjuncts(&q).iter().any(|c| matches!(c.bare(), BExpr::Const(Datum::Null | Datum::Bool(false)))) {
+            let all: Vec<BExpr> = conjuncts(&q).into_iter().cloned().collect();
+            if all.iter().any(|c| matches!(c.bare(), BExpr::Const(Datum::Null | Datum::Bool(false)))) || crate::constraint_exclusion::is_excluded(self.cat, self.s, &self.leaves[i].plan, &all, false) {
                 self.leaves[i].plan = Plan::OneTimeFilter { input: Box::new(self.leaves[i].plan.clone()), qual: BExpr::Const(Datum::Bool(false)) };
                 self.est.rels[i].rows = 1.0;
                 return Rel::dummy(bit(i));

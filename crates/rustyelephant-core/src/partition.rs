@@ -923,6 +923,21 @@ pub fn conjuncts(e: &BExpr) -> Vec<&BExpr> {
 // pg_get_partition_constraintdef()
 // ----------------------------------------------------------------------
 
+/// RelationGetPartitionQual(), over the table's row
+pub fn constraint(cat: &Catalog, info: &SessionInfo, t: &Table) -> Vec<BExpr> {
+    let mut made = Vec::new();
+    for c in constraint_conditions(cat, info, t).unwrap_or_default().iter().filter(|c| !c.starts_with("satisfies_hash_partition")) {
+        let mut b = Binder::plain(cat, info);
+        b.push_table_scope(t, None);
+        if let Ok(e) = crate::parser::parse_expr(c)
+            && let Ok(e) = b.bind_bool(&e, "CHECK")
+        {
+            made.push(e);
+        }
+    }
+    made
+}
+
 /// RelationGetPartitionQual(), as the conditions of a SQL expression
 fn constraint_conditions(cat: &Catalog, info: &SessionInfo, t: &Table) -> PgResult<Vec<String>> {
     let Some(p) = t.parents.first().filter(|_| t.bound.is_some()).and_then(|o| cat.table_by_oid(*o)) else { return Ok(vec![]) };

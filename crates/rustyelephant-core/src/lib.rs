@@ -27,6 +27,7 @@ pub mod datetime_ops;
 pub mod ast;
 pub mod catalog;
 pub mod conflict;
+pub mod constraint_exclusion;
 pub mod copy;
 pub mod costsize;
 pub mod engine;

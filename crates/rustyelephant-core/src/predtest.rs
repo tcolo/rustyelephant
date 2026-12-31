@@ -1,6 +1,9 @@
 //! optimizer/util/predtest.c: does the truth of some conditions imply that
-//! a predicate is true? (Strong implication: predicate_implied_by() with
-//! weak = false.) Answers "no" when it cannot tell.
+//! a predicate is true, or refute it? Answers "no" when it cannot tell.
+//!
+//! Strong implication: if the clause is true, the predicate is. Weak: if the
+//! clause is not false, the predicate is not, either. Strong refutation: if
+//! the clause is true, the predicate is false. Weak: it is not true.
 //!
 //! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
 //! Portions Copyright (c) 1994, Regents of the University of California
@@ -23,26 +26,86 @@ pub fn implied_by(predicates: &[BExpr], clauses: &[&BExpr]) -> bool {
     predicates.iter().all(|p| list_implies(clauses, p))
 }
 
+/// predicate_refuted_by(): do the `clauses` together refute the `predicates`,
+/// taken together?
+pub fn refuted_by(predicates: &[BExpr], clauses: &[BExpr], weak: bool) -> bool {
+    let all = |v: &[BExpr]| crate::optimizer::and_all(v.to_vec());
+    let (Some(p), Some(c)) = (all(predicates), all(clauses)) else { return false };
+    refutes(&c, &p, weak)
+}
+
+/// extract_not_arg(): what is not true if this is
+fn not_arg(e: &BExpr) -> Option<&BExpr> {
+    match e.bare() {
+        BExpr::Not(x) => Some(x),
+        BExpr::IsBool { expr, value: Some(true), negated: true } | BExpr::IsBool { expr, value: Some(false) | None, negated: false } => Some(expr),
+        _ => None,
+    }
+}
+
+/// extract_strong_not_arg(): what is false if this is true
+fn strong_not_arg(e: &BExpr) -> Option<&BExpr> {
+    match e.bare() {
+        BExpr::Not(x) | BExpr::IsBool { expr: x, value: Some(false), negated: false } => Some(x),
+        _ => None,
+    }
+}
+
+/// predicate_refuted_by_recurse()
+fn refutes(clause: &BExpr, pred: &BExpr, weak: bool) -> bool {
+    match (classify(clause), classify(pred)) {
+        (Class::And(c), Class::And(p)) => p.iter().any(|p| refutes(clause, p, weak)) || c.iter().any(|c| refutes(c, pred, weak)),
+        (Class::And(_) | Class::Or(_), Class::Or(p)) => p.iter().all(|p| refutes(clause, p, weak)),
+        (Class::And(c), Class::Atom) => not_arg(pred).is_some_and(|n| implies(clause, n, false)) || c.iter().any(|c| refutes(c, pred, weak)),
+        (Class::Or(c), Class::And(p)) => c.iter().all(|c| p.iter().any(|p| refutes(c, p, weak))),
+        (Class::Or(c), Class::Atom) => not_arg(pred).is_some_and(|n| implies(clause, n, false)) || c.iter().all(|c| refutes(c, pred, weak)),
+        (Class::Atom, p) => {
+            // (if the predicate implies A, and this is NOT A)
+            strong_not_arg(clause).is_some_and(|n| implies(pred, n, !weak))
+                || match p {
+                    Class::And(p) => p.iter().any(|p| refutes(clause, p, weak)),
+                    Class::Or(p) => p.iter().all(|p| refutes(clause, p, weak)),
+                    Class::Atom => not_arg(pred).is_some_and(|n| implies(clause, n, false)) || refutes_simply(clause, pred, weak),
+                }
+        }
+    }
+}
+
+/// predicate_refuted_by_simple_clause()
+fn refutes_simply(clause: &BExpr, pred: &BExpr, weak: bool) -> bool {
+    let (clause, pred) = (clause.bare(), pred.bare());
+    if clause == pred {
+        return false;
+    }
+    match (clause, pred) {
+        (BExpr::IsNull { expr: a, negated: x }, BExpr::IsNull { expr: b, negated: y }) if a == b && x != y => true,
+        (BExpr::IsNull { expr, negated: false }, p) => weak && strict_for(p, expr, true),
+        (c, BExpr::IsNull { expr, negated: false }) => strict_for(c, expr, true),
+        (_, BExpr::IsNull { .. }) => false,
+        _ => operators(clause, pred, true, weak),
+    }
+}
+
 /// An AND list as the clause
 fn list_implies(clauses: &[&BExpr], pred: &BExpr) -> bool {
     match classify(pred) {
         Class::And(items) => items.iter().all(|p| list_implies(clauses, p)),
-        Class::Or(items) => items.iter().any(|p| list_implies(clauses, p)) || clauses.iter().any(|c| implies(c, pred)),
-        Class::Atom => clauses.iter().any(|c| implies(c, pred)),
+        Class::Or(items) => items.iter().any(|p| list_implies(clauses, p)) || clauses.iter().any(|c| implies(c, pred, false)),
+        Class::Atom => clauses.iter().any(|c| implies(c, pred, false)),
     }
 }
 
 /// predicate_implied_by_recurse()
-fn implies(clause: &BExpr, pred: &BExpr) -> bool {
+fn implies(clause: &BExpr, pred: &BExpr, weak: bool) -> bool {
     match (classify(clause), classify(pred)) {
-        (Class::And(_), Class::And(p)) => p.iter().all(|p| implies(clause, p)),
-        (Class::And(c), Class::Or(p)) => p.iter().any(|p| implies(clause, p)) || c.iter().any(|c| implies(c, pred)),
-        (Class::And(c), Class::Atom) => c.iter().any(|c| implies(c, pred)),
-        (Class::Or(c), Class::Or(p)) => c.iter().all(|c| p.iter().any(|p| implies(c, p))),
-        (Class::Or(c), _) => c.iter().all(|c| implies(c, pred)),
-        (Class::Atom, Class::And(p)) => p.iter().all(|p| implies(clause, p)),
-        (Class::Atom, Class::Or(p)) => p.iter().any(|p| implies(clause, p)),
-        (Class::Atom, Class::Atom) => simple(clause, pred),
+        (Class::And(_), Class::And(p)) => p.iter().all(|p| implies(clause, p, weak)),
+        (Class::And(c), Class::Or(p)) => p.iter().any(|p| implies(clause, p, weak)) || c.iter().any(|c| implies(c, pred, weak)),
+        (Class::And(c), Class::Atom) => c.iter().any(|c| implies(c, pred, weak)),
+        (Class::Or(c), Class::Or(p)) => c.iter().all(|c| p.iter().any(|p| implies(c, p, weak))),
+        (Class::Or(c), _) => c.iter().all(|c| implies(c, pred, weak)),
+        (Class::Atom, Class::And(p)) => p.iter().all(|p| implies(clause, p, weak)),
+        (Class::Atom, Class::Or(p)) => p.iter().any(|p| implies(clause, p, weak)),
+        (Class::Atom, Class::Atom) => simple(clause, pred, weak),
     }
 }
 
@@ -69,17 +132,18 @@ fn classify(e: &BExpr) -> Class<'_> {
 }
 
 /// predicate_implied_by_simple_clause()
-fn simple(clause: &BExpr, pred: &BExpr) -> bool {
+fn simple(clause: &BExpr, pred: &BExpr, weak: bool) -> bool {
     let (clause, pred) = (clause.bare(), pred.bare());
     if clause == pred {
         return true;
     }
-    if let BExpr::IsNull { expr, negated: true } = pred
+    if !weak
+        && let BExpr::IsNull { expr, negated: true } = pred
         && strict_for(clause, expr, true)
     {
         return true;
     }
-    operators(clause, pred)
+    operators(clause, pred, false, weak)
 }
 
 /// Casts that change neither the order of the values nor which are NULL
@@ -148,6 +212,26 @@ fn same_operands(clause: CmpOp, pred: CmpOp) -> bool {
     matches!((clause, pred), (Lt, Lt | Le | Ne) | (Le, Le) | (Eq, Le | Eq | Ge) | (Ge, Ge) | (Gt, Ge | Gt | Ne) | (Ne, Ne))
 }
 
+/// RC_refutes_table
+fn same_operands_refute(clause: CmpOp, pred: CmpOp) -> bool {
+    use CmpOp::*;
+    matches!((clause, pred), (Lt, Eq | Ge | Gt) | (Le, Gt) | (Eq, Lt | Gt | Ne) | (Ge, Lt) | (Gt, Lt | Le | Eq) | (Ne, Eq))
+}
+
+/// RC_refute_table
+fn refuting_op(clause: CmpOp, pred: CmpOp) -> Option<CmpOp> {
+    use CmpOp::*;
+    Some(match (clause, pred) {
+        (Lt, Eq | Ge | Gt) | (Le, Gt) | (Eq, Gt) => Ge,
+        (Le, Eq | Ge) | (Eq, Ge) => Gt,
+        (Eq, Lt) | (Ge, Lt) | (Gt, Lt | Le | Eq) => Le,
+        (Eq, Le) | (Ge, Le | Eq) => Lt,
+        (Eq, Eq) => Ne,
+        (Eq, Ne) | (Ne, Eq) => Eq,
+        _ => return None,
+    })
+}
+
 /// RC_implic_table: the test on "predicate's constant op clause's constant"
 fn test_op(clause: CmpOp, pred: CmpOp) -> Option<CmpOp> {
     use CmpOp::*;
@@ -170,7 +254,8 @@ fn test_op(clause: CmpOp, pred: CmpOp) -> Option<CmpOp> {
 }
 
 /// operator_predicate_proof()
-fn operators(clause: &BExpr, pred: &BExpr) -> bool {
+fn operators(clause: &BExpr, pred: &BExpr, refute: bool, weak: bool) -> bool {
+    let same_operands = if refute { same_operands_refute } else { same_operands };
     let (BExpr::Cmp { op: c, left: cl, right: cr }, BExpr::Cmp { op: p, left: pl, right: pr }) = (clause, pred) else { return false };
     let same = |a: &BExpr, b: &BExpr| core(a) == core(b);
     if same(pl, cl) && same(pr, cr) {
@@ -190,12 +275,14 @@ fn operators(clause: &BExpr, pred: &BExpr) -> bool {
     } else {
         return false;
     };
-    let (Some(a), Some(b), Some(test)) = (value(pconst), value(cconst), test_op(c, p)) else { return false };
-    // a clause with a NULL constant is never true
-    if b.is_null() {
-        return true;
+    if let (Some(a), Some(b)) = (value(pconst), value(cconst))
+        && (a.is_null() || b.is_null())
+    {
+        // a clause with a NULL constant is never true, nor is it false
+        return if b.is_null() { !weak || refute || a.is_null() } else { weak };
     }
-    if a.is_null() || !comparable(&a, &b) {
+    let (Some(a), Some(b), Some(test)) = (value(pconst), value(cconst), if refute { refuting_op(c, p) } else { test_op(c, p) }) else { return false };
+    if !comparable(&a, &b) {
         return false;
     }
     holds(test, compare_datums(&a, &b))
