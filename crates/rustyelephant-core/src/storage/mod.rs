@@ -27,7 +27,7 @@ pub mod toast;
 pub mod wal;
 
 use std::sync::Arc;
-use btree::{BlockNo, Body, Btrees, Downlink, LeafTuple, Oxid, PageId, TreeId, TupleHdr, UndoLoc};
+use btree::{BlockNo, Body, Btrees, Downlink, LeafTuple, Oxid, PageId, Shared, TreeId, TupleHdr, UndoLoc, Walk};
 use codec::{Key, Reader};
 pub use locks::{LockInfo, LockMode, LockTarget};
 use locks::{Blocker, Locks};
@@ -38,7 +38,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Condvar, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use wal::{OpLog, Synced, WalOp, WalRecord, WalWriter};
 
 /// Tree holding the system catalog (table definitions).
@@ -480,9 +480,36 @@ fn columns_differ(a: &Row, b: &Row, cols: &[usize]) -> bool {
     codec::cmp_keys(&pick(a), &pick(b)) != Ordering::Equal
 }
 
-pub struct Storage {
-    inner: Mutex<Inner>,
+/// Something changed that others may wait for. Who waits looks at the number
+/// while he has the storage, and then waits until there is another one
+#[derive(Default)]
+struct Signal {
+    changes: Mutex<u64>,
     cv: Condvar,
+}
+
+impl Signal {
+    fn now(&self) -> u64 {
+        *self.changes.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn notify_all(&self) {
+        *self.changes.lock().unwrap_or_else(|p| p.into_inner()) += 1;
+        self.cv.notify_all();
+    }
+
+    /// (not with the storage locked)
+    fn wait(&self, seen: u64, most: std::time::Duration) {
+        let g = self.changes.lock().unwrap_or_else(|p| p.into_inner());
+        drop(self.cv.wait_timeout_while(g, most, |n| *n == seen));
+    }
+}
+
+pub struct Storage {
+    /// Readers share it, as long as what they need is in memory; see
+    /// [`Storage::look`]
+    inner: RwLock<Inner>,
+    cv: Signal,
     /// what size() found (locked after `inner`)
     sizes: Mutex<HashMap<TreeId, Known>>,
     /// the messages between sessions (locked after `inner`)
@@ -578,6 +605,7 @@ fn some_of(row: &Row, keep: Option<&[bool]>) -> Row {
 /// What a scan reads, for the predicate locks
 enum Read<'a> {
     Tree,
+    Part(KeyRange),
     Range(&'a KeyRange),
     Key(&'a [crate::types::Datum]),
 }
@@ -603,6 +631,7 @@ impl Inner {
         self.predicates.may_read(id)?;
         match what {
             Read::Tree => self.predicates.lock_tree(id, tree),
+            Read::Part(r) => self.predicates.lock_range(id, tree, KeyRange { after: None, ..r }),
             Read::Range(r) => self.predicates.lock_range(id, tree, KeyRange { after: None, ..r.clone() }),
             Read::Key(k) => self.predicates.lock_key(id, tree, k),
         }
@@ -997,24 +1026,72 @@ impl Storage {
             }
         }
         inner.first_oxid = inner.next_oxid.max(4);
-        Ok(Storage { inner: Mutex::new(inner), cv: Condvar::new(), sizes: Default::default(), notifications: Default::default() })
+        Ok(Storage { inner: RwLock::new(inner), cv: Signal::default(), sizes: Default::default(), notifications: Default::default() })
     }
 
-    fn lock(&self) -> MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    /// Have the storage alone. (Nobody may ask for it twice, or for this
+    /// while he shares it)
+    fn lock(&self) -> RwLockWriteGuard<'_, Inner> {
+        self.inner.write().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Read it together with others
+    fn share(&self) -> RwLockReadGuard<'_, Inner> {
+        self.inner.read().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Look at the trees together with others, or alone if a page has to be
+    /// loaded for it: then `f` starts again. It gets the last commit, too
+    fn look<T>(&self, f: impl Fn(&mut dyn Walk, Versions, Csn) -> PgResult<T>) -> PgResult<T> {
+        {
+            let g = self.share();
+            match f(&mut Shared(&g.bt), g.versions(), g.last_csn) {
+                Err(e) if btree::is_absent(&e) => {}
+                r => return r,
+            }
+        }
+        let mut g = self.lock();
+        let last = g.last_csn;
+        let (bt, v) = g.split();
+        f(bt, v, last)
+    }
+
+    /// The same for what a transaction reads of a tree. `f` adds the
+    /// transactions whose versions it passed over to the set, if there is
+    /// one; `what` says what it has read
+    fn read<'k, T>(&self, txn: &Txn, tree: TreeId, what: impl FnOnce(&T) -> Read<'k>, f: impl Fn(&mut dyn Walk, Versions, Option<&mut BTreeSet<Oxid>>) -> PgResult<T>) -> PgResult<T> {
+        let there = |bt: &Btrees| if bt.has_tree(tree) { Ok(()) } else { Err(PgError::new("XX000", format!("storage tree {tree} does not exist"))) };
+        if !matches!(txn.serial.get(), Serial::Tracked(_)) {
+            return self.look(|bt, v, _| {
+                there(bt.here())?;
+                f(bt, v, None)
+            });
+        }
+        // (what is read has to be noted)
+        let mut g = self.lock();
+        there(&g.bt)?;
+        let Some(id) = g.tracked(txn, tree) else {
+            let (bt, v) = g.split();
+            return f(bt, v, None);
+        };
+        let mut passed = BTreeSet::new();
+        let (bt, v) = g.split();
+        let r = f(bt, v, Some(&mut passed))?;
+        g.has_read(id, tree, what(&r), passed)?;
+        Ok(r)
     }
 
     pub fn is_persistent(&self) -> bool {
-        self.lock().dir.is_some()
+        self.share().dir.is_some()
     }
 
     /// The data directory, if there is one
     pub fn directory(&self) -> Option<PathBuf> {
-        self.lock().dir.clone()
+        self.share().dir.clone()
     }
 
     pub fn stats(&self) -> Stats {
-        let g = self.lock();
+        let g = self.share();
         Stats {
             checkpoint: g.chkp,
             pages_in_memory: g.bt.page_count(),
@@ -1111,7 +1188,10 @@ impl Storage {
                 if let Some(safe) = g.predicates.wait_safe(id) {
                     break safe;
                 }
-                g = self.cv.wait_timeout(g, std::time::Duration::from_millis(50)).unwrap_or_else(|p| p.into_inner()).0;
+                let seen = self.cv.now();
+                drop(g);
+                self.cv.wait(seen, std::time::Duration::from_millis(50));
+                g = self.lock();
                 crate::interrupt::check_for_interrupts_locked()?;
             };
             g.predicates.release(id, false);
@@ -1223,7 +1303,7 @@ impl Storage {
         if called.is_empty() {
             return Ok(false);
         }
-        let t = self.lock().bt.get(tree, key)?;
+        let t = self.look(|bt, _, _| bt.get(tree, key))?;
         Ok(t.is_some_and(|t| t.hdr.xact == txn.oxid() && t.hdr.undo >= txn.started.get() && called.iter().any(|(a, b)| (*a..*b).contains(&t.hdr.undo))))
     }
 
@@ -1231,7 +1311,7 @@ impl Storage {
     /// may be one of a function that another statement calls; what this
     /// returns is for [`Storage::leave_statement`]
     pub fn enter_statement(&self, txn: &Txn) -> Caller {
-        let g = self.lock();
+        let g = self.share();
         let head = g.undo.base + g.undo.recs.len() as u64;
         let caller = Caller { from: head, hide: txn.hide.get(), started: txn.started.get(), changes: txn.done.borrow().undo.len() };
         txn.started.set(head);
@@ -1243,7 +1323,7 @@ impl Storage {
     /// it did, the functions they called included
     /// (CommandCounterIncrement)
     pub fn next_statement(&self, txn: &Txn) {
-        let g = self.lock();
+        let g = self.share();
         txn.started.set(g.undo.base + g.undo.recs.len() as u64);
         txn.hide.set(UndoLoc::MAX);
     }
@@ -1258,7 +1338,7 @@ impl Storage {
     pub fn leave_statement(&self, txn: &Txn, c: Caller) {
         let wrote = txn.done.borrow().undo.len() != c.changes;
         if wrote {
-            let g = self.lock();
+            let g = self.share();
             txn.called.borrow_mut().push((c.from, g.undo.base + g.undo.recs.len() as u64));
         }
         txn.started.set(c.started);
@@ -1279,20 +1359,22 @@ impl Storage {
         if txn.hide.get() == UndoLoc::MAX {
             return Ok(None);
         }
-        let mut g = self.lock();
-        let t = g.bt.get(tree, key)?.filter(|t| t.hdr.xact == txn.oxid() && t.hdr.undo >= txn.hide.get());
-        let mut r = t.map(|t| (!t.hdr.deleted).then_some(t.row));
-        if let Some(Some(r)) = &mut r {
-            g.whole(tree, key, r, None)?;
-        }
-        Ok(r)
+        self.look(|bt, _, _| {
+            let t = bt.get(tree, key)?.filter(|t| t.hdr.xact == txn.oxid() && t.hdr.undo >= txn.hide.get());
+            let mut r = t.map(|t| (!t.hdr.deleted).then_some(t.row));
+            if let Some(Some(r)) = &mut r {
+                toast::whole(bt, tree, key, r, None)?;
+            }
+            Ok(r)
+        })
     }
 
     /// Has a transaction that the snapshot does not show changed this tuple?
     pub fn newer_than_seen(&self, txn: &Txn, tree: TreeId, key: &[crate::types::Datum]) -> PgResult<bool> {
-        let mut g = self.lock();
-        let Some(t) = g.bt.get(tree, key)? else { return Ok(false) };
-        Ok(t.hdr.xact != txn.oxid() && matches!(g.xstate(t.hdr.xact), XState::Committed(c) if c > txn.snapshot.get()))
+        self.look(|bt, v, _| {
+            let Some(t) = bt.get(tree, key)? else { return Ok(false) };
+            Ok(t.hdr.xact != txn.oxid() && matches!(v.xstate(t.hdr.xact), XState::Committed(c) if c > txn.snapshot.get()))
+        })
     }
 
     pub fn mark(&self, txn: &Txn) -> Mark {
@@ -1387,20 +1469,19 @@ impl Storage {
         if txn.done.borrow().wrote.contains(&tree) {
             return None;
         }
-        let last = self.lock().last_write.get(&tree).copied().unwrap_or(0);
+        let last = self.share().last_write.get(&tree).copied().unwrap_or(0);
         (last <= txn.snapshot.get()).then_some(last)
     }
 
     /// The csn of the last commit that wrote to a tree
     pub fn last_written(&self, tree: TreeId) -> Csn {
-        self.lock().last_write.get(&tree).copied().unwrap_or(0)
+        self.share().last_write.get(&tree).copied().unwrap_or(0)
     }
 
     /// That, and how many pages with rows a tree has
     pub fn leaves(&self, tree: TreeId) -> (Csn, usize) {
-        let mut g = self.lock();
-        let n = if g.bt.has_tree(tree) { g.bt.leaves(tree, None).map_or(0, |l| l.1) } else { 0 };
-        (g.last_write.get(&tree).copied().unwrap_or(0), n)
+        let n = self.look(|bt, _, _| if bt.here().has_tree(tree) { bt.leaves(tree, None).map(|l| l.1) } else { Ok(0) }).unwrap_or(0);
+        (self.last_written(tree), n)
     }
 
     /// Would commit() fail because of concurrent DDL, with what the
@@ -1589,7 +1670,10 @@ impl Storage {
                 }
                 pause = pause.min(left);
             }
-            g = self.cv.wait_timeout(g, std::time::Duration::from_millis(pause)).unwrap_or_else(|p| p.into_inner()).0;
+            let seen = self.cv.now();
+            drop(g);
+            self.cv.wait(seen, std::time::Duration::from_millis(pause));
+            g = self.lock();
             r = crate::interrupt::check_for_interrupts_locked();
             rounds += 1;
             if r.is_ok() && rounds % 20 == 0 {
@@ -1701,25 +1785,17 @@ impl Storage {
 
     /// All rows of a tree visible to the transaction, in key order.
     pub fn scan(&self, txn: &Txn, tree: TreeId) -> PgResult<Vec<(Key, Row)>> {
-        let mut g = self.lock();
-        if !g.bt.has_tree(tree) {
-            return Err(PgError::new("XX000", format!("storage tree {tree} does not exist")));
-        }
-        let serial = g.tracked(txn, tree);
-        let mut passed = BTreeSet::new();
-        let (bt, v) = g.split();
-        let mut out = Vec::new();
-        bt.for_each(tree, &mut |t| {
-            if serial.is_some() {
-                v.passed(t, txn.own(), txn.snapshot.get(), &mut passed);
-            }
-            out.extend(v.read_version(t, txn.own(), txn.snapshot.get()).map(|r| (t.key.clone(), r)));
-        })?;
-        if let Some(id) = serial {
-            g.has_read(id, tree, Read::Tree, passed)?;
-        }
-        g.whole_rows(tree, out.iter_mut().map(|(k, r)| (&*k, r)))?;
-        Ok(out)
+        self.read(txn, tree, |_| Read::Tree, |bt, v, mut passed| {
+            let mut out: Vec<(Key, Row)> = Vec::new();
+            bt.for_each(tree, &mut |t| {
+                if let Some(p) = &mut passed {
+                    v.passed(t, txn.own(), txn.snapshot.get(), p);
+                }
+                out.extend(v.read_version(t, txn.own(), txn.snapshot.get()).map(|r| (t.key.clone(), r)));
+            })?;
+            toast::whole_rows(bt, tree, out.iter_mut().map(|(k, r)| (&*k, r)))?;
+            Ok(out)
+        })
     }
 
     /// The first `n` tuples of a tree: their visible rows, and the last
@@ -1727,68 +1803,60 @@ impl Storage {
     /// (of the columns `keep`; the others are NULL)
     pub fn scan_first(&self, txn: &Txn, tree: TreeId, after: Option<Key>, n: usize, keep: Option<&[bool]>) -> PgResult<(Vec<Row>, Option<Key>)> {
         let range = KeyRange { lo: after.map(|k| (k, false)), ..Default::default() };
-        let mut g = self.lock();
-        if !g.bt.has_tree(tree) {
-            return Err(PgError::new("XX000", format!("storage tree {tree} does not exist")));
-        }
-        let serial = g.tracked(txn, tree);
-        let mut passed = BTreeSet::new();
-        let (bt, v) = g.split();
-        let (mut seen, mut out, mut last) = (0, Vec::with_capacity(n), None);
-        // the rows with large values, and how much memory those take
-        let (mut large, mut weight) = (vec![], 0);
-        bt.for_each_range_while(tree, &range, &mut |t| {
-            seen += 1;
-            if serial.is_some() {
-                v.passed(t, txn.own(), txn.snapshot.get(), &mut passed);
-            }
-            if let Some(r) = v.version(t, txn.own(), txn.snapshot.get()) {
-                let w = toast::weight(r, keep);
-                if w > 0 {
-                    large.push((out.len(), t.key.clone()));
-                    weight += w;
+        // (heap_beginscan() locks the relation)
+        self.read(txn, tree, |_| Read::Tree, |bt, v, mut passed| {
+            let (mut seen, mut out, mut last) = (0, Vec::with_capacity(n), None);
+            // the rows with large values, and how much memory those take
+            let (mut large, mut weight) = (vec![], 0);
+            bt.for_each_range_while(tree, &range, &mut |t| {
+                seen += 1;
+                if let Some(p) = &mut passed {
+                    v.passed(t, txn.own(), txn.snapshot.get(), p);
                 }
-                out.push(some_of(r, keep));
+                if let Some(r) = v.version(t, txn.own(), txn.snapshot.get()) {
+                    let w = toast::weight(r, keep);
+                    if w > 0 {
+                        large.push((out.len(), t.key.clone()));
+                        weight += w;
+                    }
+                    out.push(some_of(r, keep));
+                }
+                let more = seen < n && weight < MOST_AT_ONCE;
+                if !more {
+                    last = Some(t.key.clone());
+                }
+                more
+            })?;
+            for (i, k) in large {
+                toast::whole(bt, tree, &k, &mut out[i], None)?;
             }
-            let more = seen < n && weight < MOST_AT_ONCE;
-            if !more {
-                last = Some(t.key.clone());
-            }
-            more
-        })?;
-        if let Some(id) = serial {
-            // (heap_beginscan() locks the relation)
-            g.has_read(id, tree, Read::Tree, passed)?;
-        }
-        for (i, k) in large {
-            g.whole(tree, &k, &mut out[i], None)?;
-        }
-        Ok((out, last))
+            Ok((out, last))
+        })
     }
 
     /// The least and the greatest value, not NULL, of the first column of a
     /// tree's keys, as they are now
     pub fn ends(&self, tree: TreeId) -> Option<(crate::types::Datum, crate::types::Datum)> {
-        let mut g = self.lock();
-        if !g.bt.has_tree(tree) {
-            return None;
-        }
-        let (mut first, mut last) = (None, None);
-        g.bt.for_each_range_while(tree, &KeyRange::default(), &mut |t| {
-            if !t.hdr.deleted {
-                first = t.key.first().cloned();
+        self.look(|bt, _, _| {
+            if !bt.here().has_tree(tree) {
+                return Ok(None);
             }
-            first.is_none()
+            let (mut first, mut last) = (None, None);
+            bt.for_each_range_while(tree, &KeyRange::default(), &mut |t| {
+                if !t.hdr.deleted {
+                    first = t.key.first().cloned();
+                }
+                first.is_none()
+            })?;
+            bt.for_each_back(tree, &KeyRange::default(), true, &mut |t| {
+                if !t.hdr.deleted {
+                    last = t.key.first().cloned();
+                }
+                last.is_none()
+            })?;
+            Ok(first.zip(last))
         })
-        .ok()?;
-        g.bt.for_each_back(tree, &KeyRange::default(), true, &mut |t| {
-            if !t.hdr.deleted {
-                last = t.key.first().cloned();
-            }
-            last.is_none()
-        })
-        .ok()?;
-        first.zip(last)
+        .ok()?
     }
 
     /// How large a tree is: `measure` looks at each of its first rows and
@@ -1797,6 +1865,32 @@ impl Storage {
     /// (not if `exact`)
     pub fn size(&self, tree: TreeId, exact: bool, measure: &mut dyn FnMut(Option<&Row>) -> (f64, f64)) -> Option<(f64, f64)> {
         const MOST: usize = 30000;
+        // is it known, and still about right?
+        let kept = |k: &Known, write: Csn, leaves: usize| {
+            if k.leaves == leaves && (k.write == write || leaves >= 8) {
+                return Some((k.rows, k.pages));
+            }
+            let share = leaves as f64 / k.leaves as f64;
+            (k.leaves >= 16 && (0.8..1.25).contains(&share)).then_some((k.rows * share, k.pages * share))
+        };
+        if !exact {
+            let g = self.share();
+            if !g.bt.has_tree(tree) {
+                return None;
+            }
+            let write = g.last_write.get(&tree).copied().unwrap_or(0);
+            let known = self.sizes.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(k) = known.get(&tree) {
+                if k.write == write {
+                    return Some((k.rows, k.pages));
+                }
+                if let Ok((_, leaves)) = Shared(&g.bt).leaves(tree, None)
+                    && let Some(size) = kept(k, write, leaves)
+                {
+                    return Some(size);
+                }
+            }
+        }
         let mut g = self.lock();
         if !g.bt.has_tree(tree) {
             return None;
@@ -1807,14 +1901,8 @@ impl Storage {
             return Some((k.rows, k.pages));
         }
         let leaves = g.bt.leaves(tree, None).ok()?.1;
-        if !exact && let Some(k) = known.get(&tree) {
-            if k.leaves == leaves && (k.write == write || leaves >= 8) {
-                return Some((k.rows, k.pages));
-            }
-            let share = leaves as f64 / k.leaves as f64;
-            if k.leaves >= 16 && (0.8..1.25).contains(&share) {
-                return Some((k.rows * share, k.pages * share));
-            }
+        if !exact && let Some(size) = known.get(&tree).and_then(|k| kept(k, write, leaves)) {
+            return Some(size);
         }
         let (mut n, mut last) = (0, None);
         g.bt.for_each_range_while(tree, &KeyRange::default(), &mut |t| {
@@ -1841,47 +1929,42 @@ impl Storage {
     /// Some rows of a range, at its start or (`back`) at its end, in that
     /// order; and the key to go on from if there may be more
     pub fn scan_some(&self, txn: &Txn, tree: TreeId, range: &KeyRange, back: bool, n: usize, keep: Option<&[bool]>) -> PgResult<(Vec<(Key, Row)>, Option<Key>)> {
-        let mut g = self.lock();
-        if !g.bt.has_tree(tree) {
-            return Err(PgError::new("XX000", format!("storage tree {tree} does not exist")));
-        }
-        let serial = g.tracked(txn, tree);
-        let mut passed = BTreeSet::new();
-        let (bt, v) = g.split();
-        let (mut seen, mut out, mut last, mut weight) = (0, Vec::new(), None, 0);
-        let mut each = |t: &btree::LeafTuple| {
-            seen += 1;
-            if serial.is_some() {
-                v.passed(t, txn.own(), txn.snapshot.get(), &mut passed);
-            }
-            if let Some(r) = v.version(t, txn.own(), txn.snapshot.get()) {
-                weight += toast::weight(r, keep);
-                out.push((t.key.clone(), toast::without(r, keep)));
-            }
-            let more = seen < n && weight < MOST_AT_ONCE;
-            if !more {
-                last = Some(t.key.clone());
-            }
-            more
-        };
         let near = crate::gist::by_distance(&range.search);
-        if near {
-            bt.for_each_near(tree, range, &mut each)?;
-        } else if back {
-            bt.for_each_back(tree, range, false, &mut each)?;
-        } else {
-            bt.for_each_range_while(tree, range, &mut each)?;
-        }
-        if let Some(id) = serial {
+        let what = |(_, last): &(Vec<(Key, Row)>, Option<Key>)| {
             // as far as it went
             let mut part = range.clone();
-            if let (Some(k), false) = (&last, near) {
+            if let (Some(k), false) = (last, near) {
                 *(if back { &mut part.lo } else { &mut part.hi }) = Some((k.clone(), true));
             }
-            g.has_read(id, tree, Read::Range(&part), passed)?;
-        }
-        g.whole_rows(tree, out.iter_mut().map(|(k, r)| (&*k, r)))?;
-        Ok((out, last))
+            Read::Part(part)
+        };
+        self.read(txn, tree, what, |bt, v, mut passed| {
+            let (mut seen, mut out, mut last, mut weight) = (0, Vec::new(), None, 0);
+            let mut each = |t: &btree::LeafTuple| {
+                seen += 1;
+                if let Some(p) = &mut passed {
+                    v.passed(t, txn.own(), txn.snapshot.get(), p);
+                }
+                if let Some(r) = v.version(t, txn.own(), txn.snapshot.get()) {
+                    weight += toast::weight(r, keep);
+                    out.push((t.key.clone(), toast::without(r, keep)));
+                }
+                let more = seen < n && weight < MOST_AT_ONCE;
+                if !more {
+                    last = Some(t.key.clone());
+                }
+                more
+            };
+            if near {
+                bt.for_each_near(tree, range, &mut each)?;
+            } else if back {
+                bt.for_each_back(tree, range, false, &mut each)?;
+            } else {
+                bt.for_each_range_while(tree, range, &mut each)?;
+            }
+            toast::whole_rows(bt, tree, out.iter_mut().map(|(k, r)| (&*k, r)))?;
+            Ok((out, last))
+        })
     }
 
     /// Visible rows whose keys follow `key`.
@@ -1897,25 +1980,17 @@ impl Storage {
 
     /// The same; large values of other columns than `keep` can be NULL
     pub fn scan_range_some(&self, txn: &Txn, tree: TreeId, range: &codec::KeyRange, keep: Option<&[bool]>) -> PgResult<Vec<(Key, Row)>> {
-        let mut g = self.lock();
-        if !g.bt.has_tree(tree) {
-            return Err(PgError::new("XX000", format!("storage tree {tree} does not exist")));
-        }
-        let serial = g.tracked(txn, tree);
-        let mut passed = BTreeSet::new();
-        let (bt, v) = g.split();
-        let mut out = Vec::new();
-        bt.for_each_range(tree, range, &mut |t| {
-            if serial.is_some() {
-                v.passed(t, txn.own(), txn.snapshot.get(), &mut passed);
-            }
-            out.extend(v.version(t, txn.own(), txn.snapshot.get()).map(|r| (t.key.clone(), toast::without(r, keep))));
-        })?;
-        if let Some(id) = serial {
-            g.has_read(id, tree, Read::Range(range), passed)?;
-        }
-        g.whole_rows(tree, out.iter_mut().map(|(k, r)| (&*k, r)))?;
-        Ok(out)
+        self.read(txn, tree, |_| Read::Range(range), |bt, v, mut passed| {
+            let mut out: Vec<(Key, Row)> = Vec::new();
+            bt.for_each_range(tree, range, &mut |t| {
+                if let Some(p) = &mut passed {
+                    v.passed(t, txn.own(), txn.snapshot.get(), p);
+                }
+                out.extend(v.version(t, txn.own(), txn.snapshot.get()).map(|r| (t.key.clone(), toast::without(r, keep))));
+            })?;
+            toast::whole_rows(bt, tree, out.iter_mut().map(|(k, r)| (&*k, r)))?;
+            Ok(out)
+        })
     }
 
     pub fn get(&self, txn: &Txn, tree: TreeId, key: &[crate::types::Datum]) -> PgResult<Option<Row>> {
@@ -1924,20 +1999,19 @@ impl Storage {
 
     /// The same; large values of other columns than `keep` can be NULL
     pub fn get_some(&self, txn: &Txn, tree: TreeId, key: &[crate::types::Datum], keep: Option<&[bool]>) -> PgResult<Option<Row>> {
-        let mut g = self.lock();
-        let t = g.bt.get(tree, key)?;
-        if let Some(id) = g.tracked(txn, tree) {
-            let mut passed = BTreeSet::new();
-            if let Some(t) = &t {
-                g.versions().passed(t, txn.own(), txn.snapshot.get(), &mut passed);
+        self.read(txn, tree, |_| Read::Key(key), |bt, v, passed| {
+            let l = bt.locate(tree, key)?;
+            let Ok(i) = l.pos else { return Ok(None) };
+            let t = bt.here().tuple(l.leaf, i);
+            if let Some(p) = passed {
+                v.passed(t, txn.own(), txn.snapshot.get(), p);
             }
-            g.has_read(id, tree, Read::Key(key), passed)?;
-        }
-        let mut r = t.and_then(|t| g.versions().version(&t, txn.own(), txn.snapshot.get()).map(|r| toast::without(r, keep)));
-        if let Some(r) = &mut r {
-            g.whole(tree, key, r, None)?;
-        }
-        Ok(r)
+            let mut r = v.version(t, txn.own(), txn.snapshot.get()).map(|r| toast::without(r, keep));
+            if let Some(r) = &mut r {
+                toast::whole(bt, tree, key, r, None)?;
+            }
+            Ok(r)
+        })
     }
 
     /// Latest versions regardless of snapshot, for uniqueness checks:
@@ -1952,12 +2026,11 @@ impl Storage {
     }
 
     fn latest(&self, txn: &Txn, tree: TreeId, range: Option<&KeyRange>) -> PgResult<Vec<(Key, Row, Option<Oxid>)>> {
-        Self::latest_in(&mut self.lock(), txn, tree, range)
+        self.look(|bt, v, _| Self::latest_in(bt, v, txn, tree, range))
     }
 
-    fn latest_in(g: &mut Inner, txn: &Txn, tree: TreeId, range: Option<&KeyRange>) -> PgResult<Vec<(Key, Row, Option<Oxid>)>> {
-        let (bt, v) = g.split();
-        let mut out = Vec::new();
+    fn latest_in(bt: &mut dyn Walk, v: Versions, txn: &Txn, tree: TreeId, range: Option<&KeyRange>) -> PgResult<Vec<(Key, Row, Option<Oxid>)>> {
+        let mut out: Vec<(Key, Row, Option<Oxid>)> = Vec::new();
         let mut add = |t: &LeafTuple| {
             if t.hdr.xact == txn.oxid() {
                 if !t.hdr.deleted {
@@ -1981,7 +2054,7 @@ impl Storage {
             Some(r) => bt.for_each_range(tree, r, &mut add)?,
             None => bt.for_each(tree, &mut add)?,
         }
-        g.whole_rows(tree, out.iter_mut().map(|(k, r, _)| (&*k, r)))?;
+        toast::whole_rows(bt, tree, out.iter_mut().map(|(k, r, _)| (&*k, r)))?;
         Ok(out)
     }
 
@@ -2043,32 +2116,30 @@ impl Storage {
     /// (ri_PerformCheck's detectNewRows). A row that a running transaction
     /// has deleted comes with that transaction's id.
     pub fn scan_committed(&self, txn: &Txn, tree: TreeId) -> PgResult<Vec<(Key, Row, Option<Oxid>)>> {
-        let mut g = self.lock();
-        if !g.bt.has_tree(tree) {
-            return Err(PgError::new("XX000", format!("storage tree {tree} does not exist")));
-        }
-        let last = g.last_csn;
-        let (bt, v) = g.split();
-        let mut out = Vec::new();
-        bt.for_each(tree, &mut |t| {
-            if let Some(r) = v.read_version(t, txn.own(), last) {
-                let doubt = (t.hdr.deleted && t.hdr.xact != txn.oxid() && v.xstate(t.hdr.xact) == XState::InProgress).then_some(t.hdr.xact);
-                out.push((t.key.clone(), r, doubt));
+        self.look(|bt, v, last| {
+            if !bt.here().has_tree(tree) {
+                return Err(PgError::new("XX000", format!("storage tree {tree} does not exist")));
             }
-        })?;
-        g.whole_rows(tree, out.iter_mut().map(|(k, r, _)| (&*k, r)))?;
-        Ok(out)
+            let mut out: Vec<(Key, Row, Option<Oxid>)> = Vec::new();
+            bt.for_each(tree, &mut |t| {
+                if let Some(r) = v.read_version(t, txn.own(), last) {
+                    let doubt = (t.hdr.deleted && t.hdr.xact != txn.oxid() && v.xstate(t.hdr.xact) == XState::InProgress).then_some(t.hdr.xact);
+                    out.push((t.key.clone(), r, doubt));
+                }
+            })?;
+            toast::whole_rows(bt, tree, out.iter_mut().map(|(k, r, _)| (&*k, r)))?;
+            Ok(out)
+        })
     }
 
     /// The rows of a tree as everybody but this transaction sees them
     pub fn scan_others(&self, tree: TreeId) -> PgResult<Vec<Row>> {
-        let mut g = self.lock();
-        let last = g.last_csn;
-        let (bt, v) = g.split();
-        let mut out = Vec::new();
-        bt.for_each(tree, &mut |t| out.extend(v.read_version(t, (Oxid::MAX, UndoLoc::MAX), last).map(|r| (t.key.clone(), r))))?;
-        g.whole_rows(tree, out.iter_mut().map(|(k, r)| (&*k, r)))?;
-        Ok(out.into_iter().map(|(_, r)| r).collect())
+        self.look(|bt, v, last| {
+            let mut out: Vec<(Key, Row)> = Vec::new();
+            bt.for_each(tree, &mut |t| out.extend(v.read_version(t, (Oxid::MAX, UndoLoc::MAX), last).map(|r| (t.key.clone(), r))))?;
+            toast::whole_rows(bt, tree, out.iter_mut().map(|(k, r)| (&*k, r)))?;
+            Ok(out.into_iter().map(|(_, r)| r).collect())
+        })
     }
 
     /// Ask the caller to wait for `holder`, as a conflicting write does.
@@ -2232,7 +2303,8 @@ impl Storage {
     pub fn insert_unless(&self, txn: &Txn, tree: TreeId, key: Key, row: Row, range: &KeyRange, large: Large) -> PgResult<Result<Write, (Key, Option<Oxid>)>> {
         crate::interrupt::check_for_interrupts()?;
         let mut g = self.lock();
-        if let Some((k, _, holder)) = Self::latest_in(&mut g, txn, tree, Some(range))?.into_iter().min_by_key(|x| x.2.is_some()) {
+        let (bt, v) = g.split();
+        if let Some((k, _, holder)) = Self::latest_in(bt, v, txn, tree, Some(range))?.into_iter().min_by_key(|x| x.2.is_some()) {
             if holder.is_none() {
                 g.will_write(txn, tree, Some(&key), None)?;
             }

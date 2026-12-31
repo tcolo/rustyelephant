@@ -57,11 +57,19 @@ counters: the WAL is replayed on startup.
 | TOAST | Each table with large values has a second tree for them. A row of more than 2 kB has its largest values compressed (PostgreSQL's pglz); if that is not enough, they move to the TOAST tree in chunks of 2 kB, keyed by primary key, column, version and number of the chunk. Chunks go through the undo log and the WAL like rows, before their row, so rollback, snapshots and recovery need nothing else. An update that leaves a large value alone does not touch its chunks. Scans read only the large values of the columns that a query needs. `STORAGE`, `COMPRESSION pglz` and `toast_tuple_target` work as in PostgreSQL (`toast.rs`, `pglz.rs`). |
 | System trees | Table and index definitions live in a catalog tree, so CREATE, DROP and TRUNCATE TABLE and CREATE and DROP INDEX are transactional. |
 
+**Reads run side by side:** several sessions walk the trees at the same time
+under a shared lock. Only a write, a commit, a checkpoint and a read that has to
+load a page from disk have the storage alone, each for one step of its work; so
+do the reads of a serializable transaction, which have to be noted. With 3
+million rows on two cores, two sessions with the same query take as long as one
+(before: 1.1 to 2.5 times as long). A session that writes beside two busy readers
+gets less of the processors than before (630 updates a second instead of 817).
+
 Data directory layout: `control`, `trees/<oid>.data` (8 KB blocks with CRC-32C),
 `trees/<oid>.<checkpoint>.map` and `wal/<checkpoint>.wal`.
 
 **Not ported from OrioleDB yet:**
-- lock-free page reads (one engine-wide lock for now)
+- lock-free page reads (one engine-wide reader-writer lock for now: reads share it, see below)
 - page chunks and high keys
 - persisting the undo log (checkpoint images hold committed versions only, so recovery is plain redo)
 - compression of pages

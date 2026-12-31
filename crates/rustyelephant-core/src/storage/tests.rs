@@ -780,3 +780,125 @@ fn large_values_against_a_model() {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+/// Two reads are in the trees at the same time
+#[test]
+fn reads_run_side_by_side() {
+    let s = mem();
+    setup(&s, 100);
+    let both = std::sync::Barrier::new(2);
+    std::thread::scope(|t| {
+        for _ in 0..2 {
+            t.spawn(|| {
+                s.look(|_, _, _| {
+                    both.wait();
+                    Ok(())
+                })
+            });
+        }
+    });
+}
+
+/// Readers with few pages in memory, while others write, roll back, and
+/// make checkpoints that throw pages out: each sees one state, in which the
+/// sum of the numbers is what it always is, whichever way it reads
+#[test]
+fn readers_against_writers_with_few_pages() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+    const ROWS: i64 = 3000;
+    let dir = tmpdir("side-by-side");
+    let s = Storage::open(Some(&dir), Options { max_pages: 25, sync_commit: false, ..Options::default() }).unwrap();
+    setup(&s, 100);
+    // (now and then a value that is too large for its row)
+    let text = |i: i64, v: i64| if i % 100 == 0 { noise((i * 7 + v) as u64, 9000) } else { "x".repeat(60) };
+    let new = |i: i64, v: i64| vec![Datum::Int8(i), Datum::Text(text(i, v).as_str().into()), Datum::Int8(v)];
+    let w = s.begin();
+    for i in 0..ROWS {
+        s.write(&w, 100, k(i), WriteMode::Insert, Some(new(i, 10))).unwrap();
+    }
+    s.commit(w).unwrap();
+    s.checkpoint().unwrap();
+    let (stop, reads) = (AtomicBool::new(false), AtomicU64::new(0));
+    let random = |seed: &mut u64, n: i64| {
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((*seed >> 33) % n as u64) as i64
+    };
+    std::thread::scope(|t| {
+        let writers: Vec<_> = (0..2u64)
+            .map(|n| {
+                let (s, new) = (&s, &new);
+                t.spawn(move || {
+                    let mut seed = 100 + n;
+                    for round in 0..250 {
+                        // move something from one row to another
+                        let (a, b) = (random(&mut seed, ROWS), random(&mut seed, ROWS));
+                        let w = s.begin();
+                        let step = |i: i64, by: i64| -> PgResult<()> {
+                            let v = s.get(&w, 100, &k(i))?.unwrap()[2].as_i64().unwrap() + by;
+                            s.write(&w, 100, k(i), WriteMode::Update, Some(new(i, v))).map(drop)
+                        };
+                        let done = a != b && step(a, 1).and_then(|_| step(b, -1)).is_ok();
+                        if done && round % 5 != 0 { s.commit(w).unwrap() } else { s.abort(w).unwrap() }
+                        if round % 20 == 0 {
+                            s.checkpoint().unwrap();
+                        }
+                    }
+                })
+            })
+            .collect();
+        for n in 0..3 {
+            let (s, stop, reads) = (&s, &stop, &reads);
+            t.spawn(move || {
+                let mut round = n;
+                while !stop.load(SeqCst) || round < 9 {
+                    let r = s.begin();
+                    let mut rows: Vec<Row> = Vec::new();
+                    match round % 3 {
+                        0 => rows = s.scan(&r, 100).unwrap().into_iter().map(|x| x.1).collect(),
+                        1 => {
+                            let mut after = None;
+                            loop {
+                                let (some, last) = s.scan_first(&r, 100, after, 700, None).unwrap();
+                                rows.extend(some);
+                                after = last;
+                                if after.is_none() {
+                                    break;
+                                }
+                            }
+                        }
+                        _ => {
+                            let mut range = KeyRange::default();
+                            loop {
+                                let (some, last) = s.scan_some(&r, 100, &range, true, 500, None).unwrap();
+                                rows.extend(some.into_iter().map(|x| x.1));
+                                let Some(k) = last else { break };
+                                range.hi = Some((k, false));
+                            }
+                            rows.reverse();
+                        }
+                    }
+                    assert_eq!(rows.len() as i64, ROWS);
+                    assert_eq!(rows.iter().map(|r| r[2].as_i64().unwrap()).sum::<i64>(), ROWS * 10);
+                    for (i, row) in rows.iter().enumerate() {
+                        assert_eq!(row[0].as_i64(), Some(i as i64));
+                        assert_eq!(row[1].to_text().unwrap(), text(i as i64, row[2].as_i64().unwrap()));
+                    }
+                    for i in [0, 100, 1234, 2999] {
+                        assert_eq!(s.get(&r, 100, &k(i)).unwrap().as_ref(), Some(&rows[i as usize]));
+                    }
+                    s.commit(r).unwrap();
+                    reads.fetch_add(1, SeqCst);
+                    round += 1;
+                }
+            });
+        }
+        let ends: Vec<_> = writers.into_iter().map(|w| w.join()).collect();
+        stop.store(true, SeqCst);
+        ends.into_iter().for_each(|e| e.unwrap());
+    });
+    assert!(reads.load(SeqCst) >= 9);
+    // pages were read from disk again and again
+    assert!(s.stats().pages_loaded > 1000, "{} pages loaded", s.stats().pages_loaded);
+    drop(s);
+    fs::remove_dir_all(&dir).unwrap();
+}

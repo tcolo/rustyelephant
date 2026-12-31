@@ -25,6 +25,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 pub const BLCKSZ: usize = 8192;
 const PAGE_HEADER: usize = 16;
@@ -33,6 +34,9 @@ const MAGIC: u32 = 0x4C45_524F; // "OREL"
 const FLAG_LEAF: u16 = 0x0004;
 /// Largest tuple accepted: a page must hold at least two of them.
 pub const MAX_TUPLE: usize = PAGE_USABLE / 2 - 32;
+
+/// (Page::filled)
+const UNKNOWN: usize = usize::MAX;
 
 pub type PageId = usize;
 pub type BlockNo = u32;
@@ -105,19 +109,20 @@ pub struct Page {
     /// modified since that image was written
     pub dirty: bool,
     /// what size() found, until something may change
-    filled: std::cell::Cell<Option<usize>>,
+    filled: AtomicUsize,
 }
 
 impl Page {
     fn new(body: Body, block: Option<BlockNo>) -> Page {
-        Page { body, block, dirty: block.is_none(), filled: Default::default() }
+        Page { body, block, dirty: block.is_none(), filled: AtomicUsize::new(UNKNOWN) }
     }
     fn size(&self) -> usize {
-        if let Some(n) = self.filled.get() {
+        let n = self.filled.load(Relaxed);
+        if n != UNKNOWN {
             return n;
         }
         let n = self.count();
-        self.filled.set(Some(n));
+        self.filled.store(n, Relaxed);
         n
     }
     fn count(&self) -> usize {
@@ -182,6 +187,363 @@ fn corrupt(what: &str) -> PgError {
     PgError::new("XX001", format!("invalid page in block: {what}"))
 }
 
+/// The SQLSTATE of what a reader is told that shares the trees with others:
+/// a page is not in memory, and only who has them alone can load it
+const ABSENT: &str = "absent";
+
+fn absent() -> PgError {
+    PgError::new(ABSENT, "page is not in memory")
+}
+
+pub fn is_absent(e: &PgError) -> bool {
+    e.sqlstate == ABSENT
+}
+
+/// The ways through a tree, for those who have it alone and load the pages
+/// that they need, and for those who read it with others ([`Shared`])
+pub trait Walk {
+    fn here(&self) -> &Btrees;
+
+    /// Resolve the root downlink to an in-memory page.
+    fn root_page(&mut self, tree: TreeId) -> PgResult<PageId>;
+
+    /// Resolve child `idx` of an inner page
+    fn child(&mut self, tree: TreeId, parent: PageId, idx: usize) -> PgResult<PageId>;
+
+    /// The union of what is below a child, in each column (gistunion())
+    fn union_of(&mut self, tree: TreeId, pid: PageId, idx: usize) -> PgResult<&[Union]>;
+
+    /// Descend to the leaf that holds `key`; returns the path of (inner page, child index).
+    fn descend(&mut self, tree: TreeId, key: &[crate::types::Datum]) -> PgResult<(Vec<(PageId, usize)>, PageId)> {
+        let mut path = Vec::new();
+        let mut pid = self.root_page(tree)?;
+        loop {
+            let idx = match &self.here().page(pid).body {
+                Body::Leaf(_) => return Ok((path, pid)),
+                Body::Inner { keys, .. } => keys.partition_point(|k| cmp_keys(k, key) != Ordering::Greater),
+            };
+            path.push((pid, idx));
+            pid = self.child(tree, pid, idx)?;
+        }
+    }
+
+    fn locate(&mut self, tree: TreeId, key: &[crate::types::Datum]) -> PgResult<Located> {
+        let (path, leaf) = self.descend(tree, key)?;
+        let pos = match &self.here().page(leaf).body {
+            Body::Leaf(items) => items.binary_search_by(|t| cmp_keys(&t.key, key)),
+            _ => unreachable!(),
+        };
+        Ok(Located { path, leaf, pos })
+    }
+
+    /// The leaf tuples of a range in reverse key order, until `f` returns
+    /// false. `values`: without those whose first column is NULL
+    fn for_each_back(&mut self, tree: TreeId, range: &codec::KeyRange, values: bool, f: &mut dyn FnMut(&LeafTuple) -> bool) -> PgResult<()> {
+        let root = self.root_page(tree)?;
+        self.visit_back(tree, root, range, values, f).map(|_| ())
+    }
+
+    fn visit_back(&mut self, tree: TreeId, pid: PageId, range: &codec::KeyRange, values: bool, f: &mut dyn FnMut(&LeafTuple) -> bool) -> PgResult<bool> {
+        crate::interrupt::check_for_interrupts_locked()?;
+        let null = |k: &Key| values && k.first().is_some_and(|d| d.is_null());
+        let wanted: Vec<usize> = match &self.here().page(pid).body {
+            Body::Leaf(items) => {
+                let end = match &range.hi {
+                    Some((b, _)) => items.partition_point(|t| codec::cmp_prefix(&t.key, b) != Ordering::Greater),
+                    None => items.len(),
+                };
+                for t in items[..end].iter().rev().filter(|t| !null(&t.key)) {
+                    if let Some((b, _)) = &range.lo
+                        && codec::cmp_prefix(&t.key, b) == Ordering::Less
+                    {
+                        break;
+                    }
+                    if range.contains(&t.key) && !f(t) {
+                        return Ok(false);
+                    }
+                }
+                return Ok(true);
+            }
+            Body::Inner { keys, children, .. } => (0..children.len())
+                .filter(|&i| i == 0 || !null(&keys[i - 1]))
+                .filter(|&i| range.may_overlap(if i == 0 { None } else { Some(&keys[i - 1]) }, keys.get(i)))
+                .collect(),
+        };
+        for i in wanted.into_iter().rev() {
+            if !range.search.is_empty() && !gist::may_match(self.union_of(tree, pid, i)?, &range.search) {
+                continue;
+            }
+            let c = self.child(tree, pid, i)?;
+            if !self.visit_back(tree, c, range, values, f)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// How many leaves there are up to the one of a key, and altogether
+    fn leaves(&mut self, tree: TreeId, key: Option<&[crate::types::Datum]>) -> PgResult<(usize, usize)> {
+        let root = self.root_page(tree)?;
+        self.count_leaves(tree, root, key)
+    }
+
+    fn count_leaves(&mut self, tree: TreeId, pid: PageId, key: Option<&[crate::types::Datum]>) -> PgResult<(usize, usize)> {
+        let (level, n, at) = match &self.here().page(pid).body {
+            Body::Leaf(_) => return Ok((1, 1)),
+            Body::Inner { level, keys, children } => (*level, children.len(), key.map_or(children.len(), |key| keys.partition_point(|k| cmp_keys(k, key) != Ordering::Greater))),
+        };
+        if level <= 1 {
+            return Ok(((at + 1).min(n), n));
+        }
+        let (mut before, mut all) = (0, 0);
+        for i in 0..n {
+            let c = self.child(tree, pid, i)?;
+            let (b, a) = self.count_leaves(tree, c, if i == at { key } else { None })?;
+            before += if i < at { a } else if i == at { b } else { 0 };
+            all += a;
+        }
+        Ok((before, all))
+    }
+
+    fn get(&mut self, tree: TreeId, key: &[crate::types::Datum]) -> PgResult<Option<LeafTuple>> {
+        let l = self.locate(tree, key)?;
+        Ok(l.pos.ok().map(|i| self.here().tuple(l.leaf, i).clone()))
+    }
+
+    /// Visit every leaf tuple in key order (loading pages as needed).
+    fn for_each(&mut self, tree: TreeId, f: &mut dyn FnMut(&LeafTuple)) -> PgResult<()> {
+        let root = self.root_page(tree)?;
+        self.visit(tree, root, f)
+    }
+
+    /// Visit the leaf tuples whose keys fall in `range`, pruning subtrees
+    /// by their separator keys (only pages that can match are loaded).
+    fn for_each_range(&mut self, tree: TreeId, range: &codec::KeyRange, f: &mut dyn FnMut(&LeafTuple)) -> PgResult<()> {
+        self.for_each_range_while(tree, range, &mut |t| {
+            f(t);
+            true
+        })
+    }
+
+    /// The same, until `f` returns false.
+    fn for_each_range_while(&mut self, tree: TreeId, range: &codec::KeyRange, f: &mut dyn FnMut(&LeafTuple) -> bool) -> PgResult<()> {
+        let root = self.root_page(tree)?;
+        self.visit_range(tree, root, range, f).map(|_| ())
+    }
+
+    fn visit_range(&mut self, tree: TreeId, pid: PageId, range: &codec::KeyRange, f: &mut dyn FnMut(&LeafTuple) -> bool) -> PgResult<bool> {
+        crate::interrupt::check_for_interrupts_locked()?;
+        let wanted: Vec<usize> = match &self.here().page(pid).body {
+            Body::Leaf(items) => {
+                // binary search to the first candidate, stop past the upper bound
+                let start = match &range.lo {
+                    Some((b, _)) => items.partition_point(|t| codec::cmp_prefix(&t.key, b) == Ordering::Less),
+                    None => 0,
+                };
+                for t in &items[start..] {
+                    if let Some((b, _)) = &range.hi {
+                        if codec::cmp_prefix(&t.key, b) == Ordering::Greater {
+                            break;
+                        }
+                    }
+                    if range.contains(&t.key) && !f(t) {
+                        return Ok(false);
+                    }
+                }
+                return Ok(true);
+            }
+            Body::Inner { keys, children, .. } => (0..children.len())
+                .filter(|&i| range.may_overlap(if i == 0 { None } else { Some(&keys[i - 1]) }, keys.get(i)))
+                .collect(),
+        };
+        for i in wanted {
+            if !range.search.is_empty() && !gist::may_match(self.union_of(tree, pid, i)?, &range.search) {
+                continue;
+            }
+            let c = self.child(tree, pid, i)?;
+            if !self.visit_range(tree, c, range, f)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The entries that match in the order of their distances
+    /// (getNextNearest()): of all pages and entries that are known, the
+    /// nearest one is next. Entries of the same distance are in the order of
+    /// the tree, which makes it possible to go on after one of them
+    fn for_each_near(&mut self, tree: TreeId, range: &codec::KeyRange, f: &mut dyn FnMut(&LeafTuple) -> bool) -> PgResult<()> {
+        struct Near {
+            ranks: Vec<gist::Rank>,
+            /// of an entry: its place on the page, and its key
+            entry: Option<(usize, Key)>,
+            page: PageId,
+        }
+        impl Ord for Near {
+            // (the heap has the greatest one first)
+            fn cmp(&self, o: &Near) -> Ordering {
+                gist::cmp_ranks(&o.ranks, &self.ranks).then_with(|| match (&self.entry, &o.entry) {
+                    (None, None) => Ordering::Equal,
+                    (None, _) => Ordering::Greater,
+                    (_, None) => Ordering::Less,
+                    (Some(a), Some(b)) => cmp_keys(&b.1, &a.1),
+                })
+            }
+        }
+        impl PartialOrd for Near {
+            fn partial_cmp(&self, o: &Near) -> Option<Ordering> {
+                Some(self.cmp(o))
+            }
+        }
+        impl PartialEq for Near {
+            fn eq(&self, o: &Near) -> bool {
+                self.cmp(o).is_eq()
+            }
+        }
+        impl Eq for Near {}
+
+        let mut heap = std::collections::BinaryHeap::new();
+        heap.push(Near { ranks: vec![], entry: None, page: self.root_page(tree)? });
+        while let Some(next) = heap.pop() {
+            crate::interrupt::check_for_interrupts_locked()?;
+            let pid = next.page;
+            if let Some((i, _)) = next.entry {
+                if !f(self.here().tuple(pid, i)) {
+                    return Ok(());
+                }
+                continue;
+            }
+            let n = match &self.here().page(pid).body {
+                Body::Leaf(items) => {
+                    for (i, t) in items.iter().enumerate().filter(|(_, t)| range.contains(&t.key)) {
+                        let ranks = gist::ranks(&t.key, &range.search);
+                        let seen = range.after.as_ref().is_some_and(|(r, k)| gist::cmp_ranks(&ranks, r).then_with(|| cmp_keys(&t.key, k)).is_le());
+                        if !seen {
+                            heap.push(Near { ranks, entry: Some((i, t.key.clone())), page: pid });
+                        }
+                    }
+                    0
+                }
+                Body::Inner { children, .. } => children.len(),
+            };
+            for i in 0..n {
+                let u = self.union_of(tree, pid, i)?;
+                if !gist::may_match(u, &range.search) {
+                    continue;
+                }
+                let ranks = gist::page_ranks(u, &range.search);
+                let page = self.child(tree, pid, i)?;
+                heap.push(Near { ranks, entry: None, page });
+            }
+        }
+        Ok(())
+    }
+
+    fn visit(&mut self, tree: TreeId, pid: PageId, f: &mut dyn FnMut(&LeafTuple)) -> PgResult<()> {
+        crate::interrupt::check_for_interrupts_locked()?;
+        let n = match &self.here().page(pid).body {
+            Body::Leaf(items) => {
+                items.iter().for_each(|t| f(t));
+                return Ok(());
+            }
+            Body::Inner { children, .. } => children.len(),
+        };
+        for i in 0..n {
+            let c = self.child(tree, pid, i)?;
+            self.visit(tree, c, f)?;
+        }
+        Ok(())
+    }
+}
+
+/// Trees that several read at the same time: nothing in them changes
+pub struct Shared<'a>(pub &'a Btrees);
+
+impl Walk for Shared<'_> {
+    fn here(&self) -> &Btrees {
+        self.0
+    }
+
+    fn root_page(&mut self, tree: TreeId) -> PgResult<PageId> {
+        match self.0.trees[&tree].root {
+            Downlink::Mem(p) => Ok(p),
+            Downlink::Disk(_) => Err(absent()),
+        }
+    }
+
+    fn child(&mut self, _tree: TreeId, parent: PageId, idx: usize) -> PgResult<PageId> {
+        match &self.0.page(parent).body {
+            Body::Inner { children, .. } => match children[idx] {
+                Downlink::Mem(p) => Ok(p),
+                Downlink::Disk(_) => Err(absent()),
+            },
+            Body::Leaf(_) => unreachable!(),
+        }
+    }
+
+    fn union_of(&mut self, _tree: TreeId, pid: PageId, idx: usize) -> PgResult<&[Union]> {
+        self.0.unions.get(&pid).and_then(|v| v[idx].as_deref()).ok_or_else(absent)
+    }
+}
+
+impl Walk for Btrees {
+    fn here(&self) -> &Btrees {
+        self
+    }
+
+    /// Resolve the root downlink to an in-memory page.
+    fn root_page(&mut self, tree: TreeId) -> PgResult<PageId> {
+        match self.trees[&tree].root {
+            Downlink::Mem(p) => Ok(p),
+            Downlink::Disk(b) => {
+                let p = self.load(tree, b)?;
+                self.trees.get_mut(&tree).unwrap().root = Downlink::Mem(p);
+                Ok(p)
+            }
+        }
+    }
+
+    /// Resolve child `idx` of an inner page, loading it from storage if needed.
+    fn child(&mut self, tree: TreeId, parent: PageId, idx: usize) -> PgResult<PageId> {
+        let dl = match &self.page(parent).body {
+            Body::Inner { children, .. } => children[idx],
+            Body::Leaf(_) => unreachable!(),
+        };
+        match dl {
+            Downlink::Mem(p) => Ok(p),
+            Downlink::Disk(b) => {
+                let p = self.load(tree, b)?;
+                if let Body::Inner { children, .. } = &mut self.page_mut(parent).body {
+                    children[idx] = Downlink::Mem(p);
+                }
+                Ok(p)
+            }
+        }
+    }
+
+    /// The union of what is below a child, in each column (gistunion())
+    fn union_of(&mut self, tree: TreeId, pid: PageId, idx: usize) -> PgResult<&[Union]> {
+        if self.unions.get(&pid).is_none_or(|v| v[idx].is_none()) {
+            let c = self.child(tree, pid, idx)?;
+            let mut all = Vec::new();
+            let n = match &self.page(c).body {
+                Body::Leaf(items) => {
+                    items.iter().for_each(|t| gist::add_key(&mut all, &t.key));
+                    0
+                }
+                Body::Inner { children, .. } => children.len(),
+            };
+            for i in 0..n {
+                gist::join(&mut all, self.union_of(tree, c, i)?);
+            }
+            let Body::Inner { children, .. } = &self.page(pid).body else { unreachable!() };
+            let n = children.len();
+            self.unions.entry(pid).or_insert_with(|| vec![None; n])[idx] = Some(all);
+        }
+        Ok(self.unions[&pid][idx].as_deref().unwrap_or(&[]))
+    }
+}
+
 impl Btrees {
     pub fn new(dir: Option<PathBuf>) -> Self {
         Btrees { dir, ..Default::default() }
@@ -213,7 +575,7 @@ impl Btrees {
 
     pub fn page_mut(&mut self, id: PageId) -> &mut Page {
         let p = self.pages[id].as_mut().expect("page in pool");
-        p.filled.set(None);
+        *p.filled.get_mut() = UNKNOWN;
         p
     }
 
@@ -288,132 +650,6 @@ impl Btrees {
         f.write_all_at(data, block as u64 * BLCKSZ as u64).map_err(io_err)
     }
 
-    /// Resolve the root downlink to an in-memory page.
-    fn root_page(&mut self, tree: TreeId) -> PgResult<PageId> {
-        match self.trees[&tree].root {
-            Downlink::Mem(p) => Ok(p),
-            Downlink::Disk(b) => {
-                let p = self.load(tree, b)?;
-                self.trees.get_mut(&tree).unwrap().root = Downlink::Mem(p);
-                Ok(p)
-            }
-        }
-    }
-
-    /// Resolve child `idx` of an inner page, loading it from storage if needed.
-    fn child(&mut self, tree: TreeId, parent: PageId, idx: usize) -> PgResult<PageId> {
-        let dl = match &self.page(parent).body {
-            Body::Inner { children, .. } => children[idx],
-            Body::Leaf(_) => unreachable!(),
-        };
-        match dl {
-            Downlink::Mem(p) => Ok(p),
-            Downlink::Disk(b) => {
-                let p = self.load(tree, b)?;
-                if let Body::Inner { children, .. } = &mut self.page_mut(parent).body {
-                    children[idx] = Downlink::Mem(p);
-                }
-                Ok(p)
-            }
-        }
-    }
-
-    // ------------------------------------------------------------------
-    // Search
-    // ------------------------------------------------------------------
-
-    /// Descend to the leaf that holds `key`; returns the path of (inner page, child index).
-    fn descend(&mut self, tree: TreeId, key: &[crate::types::Datum]) -> PgResult<(Vec<(PageId, usize)>, PageId)> {
-        let mut path = Vec::new();
-        let mut pid = self.root_page(tree)?;
-        loop {
-            let idx = match &self.page(pid).body {
-                Body::Leaf(_) => return Ok((path, pid)),
-                Body::Inner { keys, .. } => keys.partition_point(|k| cmp_keys(k, key) != Ordering::Greater),
-            };
-            path.push((pid, idx));
-            pid = self.child(tree, pid, idx)?;
-        }
-    }
-
-    pub fn locate(&mut self, tree: TreeId, key: &[crate::types::Datum]) -> PgResult<Located> {
-        let (path, leaf) = self.descend(tree, key)?;
-        let pos = match &self.page(leaf).body {
-            Body::Leaf(items) => items.binary_search_by(|t| cmp_keys(&t.key, key)),
-            _ => unreachable!(),
-        };
-        Ok(Located { path, leaf, pos })
-    }
-
-    /// The leaf tuples of a range in reverse key order, until `f` returns
-    /// false. `values`: without those whose first column is NULL
-    pub fn for_each_back(&mut self, tree: TreeId, range: &codec::KeyRange, values: bool, f: &mut dyn FnMut(&LeafTuple) -> bool) -> PgResult<()> {
-        let root = self.root_page(tree)?;
-        self.visit_back(tree, root, range, values, f).map(|_| ())
-    }
-
-    fn visit_back(&mut self, tree: TreeId, pid: PageId, range: &codec::KeyRange, values: bool, f: &mut dyn FnMut(&LeafTuple) -> bool) -> PgResult<bool> {
-        crate::interrupt::check_for_interrupts_locked()?;
-        let null = |k: &Key| values && k.first().is_some_and(|d| d.is_null());
-        let wanted: Vec<usize> = match &self.page(pid).body {
-            Body::Leaf(items) => {
-                let end = match &range.hi {
-                    Some((b, _)) => items.partition_point(|t| codec::cmp_prefix(&t.key, b) != Ordering::Greater),
-                    None => items.len(),
-                };
-                for t in items[..end].iter().rev().filter(|t| !null(&t.key)) {
-                    if let Some((b, _)) = &range.lo
-                        && codec::cmp_prefix(&t.key, b) == Ordering::Less
-                    {
-                        break;
-                    }
-                    if range.contains(&t.key) && !f(t) {
-                        return Ok(false);
-                    }
-                }
-                return Ok(true);
-            }
-            Body::Inner { keys, children, .. } => (0..children.len())
-                .filter(|&i| i == 0 || !null(&keys[i - 1]))
-                .filter(|&i| range.may_overlap(if i == 0 { None } else { Some(&keys[i - 1]) }, keys.get(i)))
-                .collect(),
-        };
-        for i in wanted.into_iter().rev() {
-            if !range.search.is_empty() && !gist::may_match(self.union_of(tree, pid, i)?, &range.search) {
-                continue;
-            }
-            let c = self.child(tree, pid, i)?;
-            if !self.visit_back(tree, c, range, values, f)? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
-    /// How many leaves there are up to the one of a key, and altogether
-    pub fn leaves(&mut self, tree: TreeId, key: Option<&[crate::types::Datum]>) -> PgResult<(usize, usize)> {
-        let root = self.root_page(tree)?;
-        self.count_leaves(tree, root, key)
-    }
-
-    fn count_leaves(&mut self, tree: TreeId, pid: PageId, key: Option<&[crate::types::Datum]>) -> PgResult<(usize, usize)> {
-        let (level, n, at) = match &self.page(pid).body {
-            Body::Leaf(_) => return Ok((1, 1)),
-            Body::Inner { level, keys, children } => (*level, children.len(), key.map_or(children.len(), |key| keys.partition_point(|k| cmp_keys(k, key) != Ordering::Greater))),
-        };
-        if level <= 1 {
-            return Ok(((at + 1).min(n), n));
-        }
-        let (mut before, mut all) = (0, 0);
-        for i in 0..n {
-            let c = self.child(tree, pid, i)?;
-            let (b, a) = self.count_leaves(tree, c, if i == at { key } else { None })?;
-            before += if i < at { a } else if i == at { b } else { 0 };
-            all += a;
-        }
-        Ok((before, all))
-    }
-
     pub fn tuple(&self, leaf: PageId, i: usize) -> &LeafTuple {
         match &self.page(leaf).body {
             Body::Leaf(items) => &items[i],
@@ -430,184 +666,12 @@ impl Btrees {
             Body::Leaf(items) => items[i] = t,
             _ => unreachable!(),
         }
-        p.filled.set(Some(filled));
+        *p.filled.get_mut() = filled;
     }
 
     /// Is there too much in a page?
     pub fn overfull(&self, leaf: PageId) -> bool {
         self.page(leaf).size() > PAGE_USABLE
-    }
-
-    pub fn get(&mut self, tree: TreeId, key: &[crate::types::Datum]) -> PgResult<Option<LeafTuple>> {
-        let l = self.locate(tree, key)?;
-        Ok(l.pos.ok().map(|i| self.tuple(l.leaf, i).clone()))
-    }
-
-    /// Visit every leaf tuple in key order (loading pages as needed).
-    pub fn for_each(&mut self, tree: TreeId, f: &mut dyn FnMut(&LeafTuple)) -> PgResult<()> {
-        let root = self.root_page(tree)?;
-        self.visit(tree, root, f)
-    }
-
-    /// Visit the leaf tuples whose keys fall in `range`, pruning subtrees
-    /// by their separator keys (only pages that can match are loaded).
-    pub fn for_each_range(&mut self, tree: TreeId, range: &codec::KeyRange, f: &mut dyn FnMut(&LeafTuple)) -> PgResult<()> {
-        self.for_each_range_while(tree, range, &mut |t| {
-            f(t);
-            true
-        })
-    }
-
-    /// The same, until `f` returns false.
-    pub fn for_each_range_while(&mut self, tree: TreeId, range: &codec::KeyRange, f: &mut dyn FnMut(&LeafTuple) -> bool) -> PgResult<()> {
-        let root = self.root_page(tree)?;
-        self.visit_range(tree, root, range, f).map(|_| ())
-    }
-
-    fn visit_range(&mut self, tree: TreeId, pid: PageId, range: &codec::KeyRange, f: &mut dyn FnMut(&LeafTuple) -> bool) -> PgResult<bool> {
-        crate::interrupt::check_for_interrupts_locked()?;
-        let wanted: Vec<usize> = match &self.page(pid).body {
-            Body::Leaf(items) => {
-                // binary search to the first candidate, stop past the upper bound
-                let start = match &range.lo {
-                    Some((b, _)) => items.partition_point(|t| codec::cmp_prefix(&t.key, b) == Ordering::Less),
-                    None => 0,
-                };
-                for t in &items[start..] {
-                    if let Some((b, _)) = &range.hi {
-                        if codec::cmp_prefix(&t.key, b) == Ordering::Greater {
-                            break;
-                        }
-                    }
-                    if range.contains(&t.key) && !f(t) {
-                        return Ok(false);
-                    }
-                }
-                return Ok(true);
-            }
-            Body::Inner { keys, children, .. } => (0..children.len())
-                .filter(|&i| range.may_overlap(if i == 0 { None } else { Some(&keys[i - 1]) }, keys.get(i)))
-                .collect(),
-        };
-        for i in wanted {
-            if !range.search.is_empty() && !gist::may_match(self.union_of(tree, pid, i)?, &range.search) {
-                continue;
-            }
-            let c = self.child(tree, pid, i)?;
-            if !self.visit_range(tree, c, range, f)? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
-    /// The entries that match in the order of their distances
-    /// (getNextNearest()): of all pages and entries that are known, the
-    /// nearest one is next. Entries of the same distance are in the order of
-    /// the tree, which makes it possible to go on after one of them
-    pub fn for_each_near(&mut self, tree: TreeId, range: &codec::KeyRange, f: &mut dyn FnMut(&LeafTuple) -> bool) -> PgResult<()> {
-        struct Near {
-            ranks: Vec<gist::Rank>,
-            /// of an entry: its place on the page, and its key
-            entry: Option<(usize, Key)>,
-            page: PageId,
-        }
-        impl Ord for Near {
-            // (the heap has the greatest one first)
-            fn cmp(&self, o: &Near) -> Ordering {
-                gist::cmp_ranks(&o.ranks, &self.ranks).then_with(|| match (&self.entry, &o.entry) {
-                    (None, None) => Ordering::Equal,
-                    (None, _) => Ordering::Greater,
-                    (_, None) => Ordering::Less,
-                    (Some(a), Some(b)) => cmp_keys(&b.1, &a.1),
-                })
-            }
-        }
-        impl PartialOrd for Near {
-            fn partial_cmp(&self, o: &Near) -> Option<Ordering> {
-                Some(self.cmp(o))
-            }
-        }
-        impl PartialEq for Near {
-            fn eq(&self, o: &Near) -> bool {
-                self.cmp(o).is_eq()
-            }
-        }
-        impl Eq for Near {}
-
-        let mut heap = std::collections::BinaryHeap::new();
-        heap.push(Near { ranks: vec![], entry: None, page: self.root_page(tree)? });
-        while let Some(next) = heap.pop() {
-            crate::interrupt::check_for_interrupts_locked()?;
-            let pid = next.page;
-            if let Some((i, _)) = next.entry {
-                if !f(self.tuple(pid, i)) {
-                    return Ok(());
-                }
-                continue;
-            }
-            let n = match &self.page(pid).body {
-                Body::Leaf(items) => {
-                    for (i, t) in items.iter().enumerate().filter(|(_, t)| range.contains(&t.key)) {
-                        let ranks = gist::ranks(&t.key, &range.search);
-                        let seen = range.after.as_ref().is_some_and(|(r, k)| gist::cmp_ranks(&ranks, r).then_with(|| cmp_keys(&t.key, k)).is_le());
-                        if !seen {
-                            heap.push(Near { ranks, entry: Some((i, t.key.clone())), page: pid });
-                        }
-                    }
-                    0
-                }
-                Body::Inner { children, .. } => children.len(),
-            };
-            for i in 0..n {
-                let u = self.union_of(tree, pid, i)?;
-                if !gist::may_match(u, &range.search) {
-                    continue;
-                }
-                let ranks = gist::page_ranks(u, &range.search);
-                let page = self.child(tree, pid, i)?;
-                heap.push(Near { ranks, entry: None, page });
-            }
-        }
-        Ok(())
-    }
-
-    /// The union of what is below a child, in each column (gistunion())
-    fn union_of(&mut self, tree: TreeId, pid: PageId, idx: usize) -> PgResult<&[Union]> {
-        if self.unions.get(&pid).is_none_or(|v| v[idx].is_none()) {
-            let c = self.child(tree, pid, idx)?;
-            let mut all = Vec::new();
-            let n = match &self.page(c).body {
-                Body::Leaf(items) => {
-                    items.iter().for_each(|t| gist::add_key(&mut all, &t.key));
-                    0
-                }
-                Body::Inner { children, .. } => children.len(),
-            };
-            for i in 0..n {
-                gist::join(&mut all, self.union_of(tree, c, i)?);
-            }
-            let Body::Inner { children, .. } = &self.page(pid).body else { unreachable!() };
-            let n = children.len();
-            self.unions.entry(pid).or_insert_with(|| vec![None; n])[idx] = Some(all);
-        }
-        Ok(self.unions[&pid][idx].as_deref().unwrap_or(&[]))
-    }
-
-    fn visit(&mut self, tree: TreeId, pid: PageId, f: &mut dyn FnMut(&LeafTuple)) -> PgResult<()> {
-        crate::interrupt::check_for_interrupts_locked()?;
-        let n = match &self.page(pid).body {
-            Body::Leaf(items) => {
-                items.iter().for_each(|t| f(t));
-                return Ok(());
-            }
-            Body::Inner { children, .. } => children.len(),
-        };
-        for i in 0..n {
-            let c = self.child(tree, pid, i)?;
-            self.visit(tree, c, f)?;
-        }
-        Ok(())
     }
 
     // ------------------------------------------------------------------
@@ -641,7 +705,7 @@ impl Btrees {
             let Body::Leaf(items) = &mut p.body else { unreachable!() };
             let last = pos == items.len();
             items.insert(pos, t);
-            p.filled.set(Some(filled));
+            *p.filled.get_mut() = filled;
             self.append = if !last {
                 None
             } else if tree & super::toast::TOAST != 0 {

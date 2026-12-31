@@ -26,7 +26,7 @@
 //! Portions Copyright (c) 2021-2026, Oriole DB Inc.
 //! Portions Copyright (c) 2025-2026, Supabase Inc.
 
-use super::btree::{LeafTuple, MAX_TUPLE, TreeId};
+use super::btree::{LeafTuple, MAX_TUPLE, TreeId, Walk};
 use super::codec::{self, Key, KeyRange};
 use super::{Inner, Row, Storage, Txn, WriteMode, pglz};
 use crate::error::{PgError, PgResult};
@@ -108,60 +108,64 @@ pub fn without(row: &Row, keep: Option<&[bool]>) -> Row {
     r
 }
 
+/// The encoded value
+fn raw(bt: &mut dyn Walk, tree: TreeId, key: &[Datum], col: usize, s: &Stored) -> PgResult<Vec<u8>> {
+    let read;
+    let bytes = match &s.at {
+        Place::Row(b) => b,
+        Place::Chunks { version, size } => {
+            if !bt.here().has_tree(tree | TOAST) {
+                return Err(missing(tree));
+            }
+            let mut b = Vec::with_capacity(*size as usize);
+            let mut next = 0;
+            bt.for_each_range(tree | TOAST, &range(prefix(key, col, Some(*version))), &mut |t| {
+                if let (Some(Datum::Int4(n)), Some(Datum::Bytea(d))) = (t.key.last(), t.row.first())
+                    && *n == next
+                {
+                    next += 1;
+                    b.extend_from_slice(d);
+                }
+            })?;
+            if b.len() != *size as usize {
+                return Err(missing(tree));
+            }
+            read = b;
+            &read
+        }
+    };
+    if !s.pglz {
+        return Ok(bytes.clone());
+    }
+    pglz::decompress(bytes, s.raw as usize).ok_or_else(|| missing(tree))
+}
+
+/// Put the large values of a row back (of the columns `cols`, if given)
+pub(super) fn whole(bt: &mut dyn Walk, tree: TreeId, key: &[Datum], row: &mut Row, cols: Option<&[usize]>) -> PgResult<()> {
+    for i in 0..row.len() {
+        if let Datum::Stored(s) = &row[i]
+            && cols.is_none_or(|c| c.contains(&i))
+        {
+            let s = s.clone();
+            let raw = raw(bt, tree, key, i, &s)?;
+            row[i] = codec::decode_datum(&mut codec::Reader::new(&raw)).ok_or_else(|| missing(tree))?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn whole_rows<'r>(bt: &mut dyn Walk, tree: TreeId, rows: impl Iterator<Item = (&'r Key, &'r mut Row)>) -> PgResult<()> {
+    for (k, r) in rows {
+        if r.iter().any(is_stored) {
+            whole(bt, tree, k, r, None)?;
+        }
+    }
+    Ok(())
+}
+
 impl Inner {
-    /// The encoded value
-    fn raw(&mut self, tree: TreeId, key: &[Datum], col: usize, s: &Stored) -> PgResult<Vec<u8>> {
-        let read;
-        let bytes = match &s.at {
-            Place::Row(b) => b,
-            Place::Chunks { version, size } => {
-                if !self.bt.has_tree(tree | TOAST) {
-                    return Err(missing(tree));
-                }
-                let mut b = Vec::with_capacity(*size as usize);
-                let mut next = 0;
-                self.bt.for_each_range(tree | TOAST, &range(prefix(key, col, Some(*version))), &mut |t| {
-                    if let (Some(Datum::Int4(n)), Some(Datum::Bytea(d))) = (t.key.last(), t.row.first())
-                        && *n == next
-                    {
-                        next += 1;
-                        b.extend_from_slice(d);
-                    }
-                })?;
-                if b.len() != *size as usize {
-                    return Err(missing(tree));
-                }
-                read = b;
-                &read
-            }
-        };
-        if !s.pglz {
-            return Ok(bytes.clone());
-        }
-        pglz::decompress(bytes, s.raw as usize).ok_or_else(|| missing(tree))
-    }
-
-    /// Put the large values of a row back (of the columns `cols`, if given)
     pub(super) fn whole(&mut self, tree: TreeId, key: &[Datum], row: &mut Row, cols: Option<&[usize]>) -> PgResult<()> {
-        for i in 0..row.len() {
-            if let Datum::Stored(s) = &row[i]
-                && cols.is_none_or(|c| c.contains(&i))
-            {
-                let s = s.clone();
-                let raw = self.raw(tree, key, i, &s)?;
-                row[i] = codec::decode_datum(&mut codec::Reader::new(&raw)).ok_or_else(|| missing(tree))?;
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) fn whole_rows<'r>(&mut self, tree: TreeId, rows: impl Iterator<Item = (&'r Key, &'r mut Row)>) -> PgResult<()> {
-        for (k, r) in rows {
-            if r.iter().any(is_stored) {
-                self.whole(tree, k, r, None)?;
-            }
-        }
-        Ok(())
+        whole(&mut self.bt, tree, key, row, cols)
     }
 
     /// Remove a tree and its TOAST tree from memory; their files
@@ -183,7 +187,7 @@ impl Storage {
                 {
                     let mut new = Vec::new();
                     codec::encode_datum(&mut new, d);
-                    if new.len() == s.raw as usize && g.raw(tree, key, i, s)? == new {
+                    if new.len() == s.raw as usize && raw(&mut g.bt, tree, key, i, s)? == new {
                         *d = o.clone();
                     }
                 }
