@@ -1112,7 +1112,7 @@ impl<'a> Planner<'a> {
             let l = leaf_of(&self.leaves, *c);
             (leaves.iter().position(|i| *i == l).expect("one of them"), c - self.leaves[l].offset)
         };
-        let joined = Joined { tables, columns: columns.iter().map(of).collect(), order: place, groups: false };
+        let joined = Joined { set: false, tables, columns: columns.iter().map(of).collect(), order: place, groups: false };
         let order = self.sort_keys(keys, rels, &columns);
         (Plan::Append(Box::new(Append { parts, rel: Arc::new(rel), tag: Tag::Oid, steps: vec![], removed: 0, joined: Some(Box::new(joined)), order, merge, within: false })), columns)
     }

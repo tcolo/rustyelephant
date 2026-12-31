@@ -265,7 +265,6 @@ pub fn optimize_with(p: Plan, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, S
     if let Some(done) = planner::plan(&p, cat, s, w) {
         return done;
     }
-    let limit = |limit: f64| Want { limit, ..Want::default() };
     let p = match p {
         Plan::SubqueryScan { query, rel } => {
             let order = order_of(&query.plan);
@@ -350,11 +349,8 @@ pub fn optimize_with(p: Plan, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, S
             let (input, sorted) = optimize_with(*input, cat, s, &Want { limit: rows_wanted(&limit, &offset, w.limit), ..w.clone() });
             return (Plan::Limit { input: Box::new(input), limit, offset }, sorted);
         }
-        Plan::SetOp { op, all, left, right } => {
-            let below = if op == crate::ast::SetOp::Union && all { limit(w.limit) } else { limit(0.0) };
-            let arm = |p: Plan| Box::new(optimize_with(p, cat, s, &below).0);
-            Plan::SetOp { op, all, left: arm(*left), right: arm(*right) }
-        }
+        Plan::SetOp { op: crate::ast::SetOp::Union, all, left, right, by } => return union(all, *left, *right, by, cat, s, w),
+        Plan::SetOp { op, all, left, right, by } => return intersect_except(op, all, *left, *right, by, cat, s, w),
         Plan::Trim { input, width } => {
             let mut below = w.clone();
             below.columns = Some(w.columns.clone().unwrap_or_else(|| (0..width).collect()));
@@ -568,7 +564,7 @@ fn by_partition(input: &Plan, group_keys: &[BExpr], aggs: &[AggSpec], cat: &Cata
                 plan => parts.push(AppendPart { plan, oid: 0, map: None, key: vec![] }),
             }
         }
-        let joined = Joined { tables: g.tables.clone(), columns: vec![], order: vec![], groups: true };
+        let joined = Joined { set: false, tables: g.tables.clone(), columns: vec![], order: vec![], groups: true };
         let rel = Rel { cols: vec![(String::new(), DataType::Text); width], ..Default::default() };
         let merge = !order.is_empty();
         Plan::Append(Box::new(Append { parts, rel: std::sync::Arc::new(rel), tag: Tag::Oid, steps: vec![], removed: 0, joined: Some(Box::new(joined)), order, merge, within: false }))
@@ -815,6 +811,136 @@ fn distinct(input: Plan, width: usize, cat: &Catalog, s: &Settings, w: &Want) ->
     }
     let b = Plan::Unique { input: Box::new(hashed.0), width };
     better(a, (b, Sorted { disabled: hashed.1.disabled, ..Default::default() }), w, cat, s)
+}
+
+/// Which columns of a subquery are constants?
+fn constant_columns(p: &Plan) -> Vec<usize> {
+    match p {
+        Plan::Project { exprs, .. } => exprs.iter().enumerate().filter(|(_, e)| is_const(e) || matches!(e, BExpr::ArrayCons { items, .. } if items.iter().all(is_const)) || matches!(constant(e), BExpr::Const(_)) || matches!(e, BExpr::Row(..) if e.columns_used().is_some_and(|c| c.is_empty()))).map(|e| e.0).collect(),
+        Plan::Trim { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } => constant_columns(input),
+        _ => vec![],
+    }
+}
+
+/// add_path() of two with the same order: compare_path_costs_fuzzily()
+fn cheaper(a: (Plan, Sorted), b: (Plan, Sorted), w: &Want, cat: &Catalog, s: &Settings) -> (Plan, Sorted) {
+    let (x, y) = (final_cost(&a.0, &a.1, w, cat, s), final_cost(&b.0, &b.1, w, cat, s));
+    let less = |x: f64, y: f64| y > x * 1.01;
+    let first = if x.0 != y.0 {
+        x.0 < y.0
+    } else if less(x.2, y.2) || less(y.2, x.2) {
+        x.2 < y.2
+    } else if less(x.1, y.1) || less(y.1, x.1) {
+        x.1 < y.1
+    } else {
+        x.2 <= y.2
+    };
+    if first { a } else { b }
+}
+
+/// generate_union_paths()
+#[allow(clippy::too_many_arguments)]
+fn union(all: bool, left: Plan, right: Plan, by: SetBy, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, Sorted) {
+    use crate::ast::SetOp::Union;
+    // plan_union_children()
+    fn arms(p: Plan, top: bool, out: &mut Vec<Plan>) {
+        // (a chain of three is a subquery with two of them)
+        fn chained(p: &Plan, top: bool) -> bool {
+            match p {
+                Plan::SetOp { op: Union, all, .. } => *all == top,
+                Plan::Project { input, exprs } => exprs.iter().enumerate().all(|(i, e)| *e == BExpr::Column(i)) && matches!(&**input, Plan::SubqueryScan { query, rel } if rel.alias == "*SELECT*" && query.columns.len() == exprs.len() && chained(&query.plan, top)),
+                _ => false,
+            }
+        }
+        match p {
+            Plan::Project { input, exprs } if chained(&Plan::Project { input: input.clone(), exprs: exprs.clone() }, top) => {
+                let Plan::SubqueryScan { query, .. } = *input else { unreachable!("tested") };
+                arms(query.plan, top, out)
+            }
+            Plan::SetOp { op: Union, all, left, right, .. } if all || all == top => {
+                arms(*left, top, out);
+                arms(*right, top, out);
+            }
+            p => out.push(p),
+        }
+    }
+    let mut parts = Vec::new();
+    arms(left, all, &mut parts);
+    arms(right, all, &mut parts);
+    let below = Want { limit: if all { w.limit } else { 0.0 }, ..Want::default() };
+    let cheapest: Vec<(Plan, Sorted)> = parts.iter().map(|p| optimize_with(p.clone(), cat, s, &below)).collect();
+    let disabled: u32 = cheapest.iter().map(|p| p.1.disabled).sum();
+    let mut chain = cheapest.into_iter().map(|p| p.0);
+    let first = chain.next().expect("two at least");
+    let n = parts.len();
+    let chain = |last: bool| chain.clone().enumerate().fold(first.clone(), |left, (i, right)| Plan::SetOp { op: Union, all: last || i + 2 < n, left: Box::new(left), right: Box::new(right), by });
+    // a Merge Append of all, and does one of them have the order anyway?
+    let merged = |order: &[SortKey]| {
+        let of = |p: &Plan| in_order(p.clone(), vec![], order, below.clone(), cat, s);
+        let parts: Vec<Ordered> = parts.iter().map(of).collect();
+        let there = parts.iter().any(|p| !matches!(&p.plan, Plan::Sort { presorted: 0, .. }));
+        let whole = parts.iter().all(|p| p.keys.len() == order.len());
+        let disabled = parts.iter().map(|p| p.disabled).sum::<u32>();
+        let parts = parts.into_iter().map(|p| AppendPart { plan: p.plan, oid: 0, map: None, key: vec![] }).collect();
+        let joined = Joined { set: true, tables: vec![], columns: vec![], order: vec![], groups: false };
+        let rel = Rel { cols: vec![(String::new(), DataType::Text); by.width], ..Default::default() };
+        let p = Append { parts, rel: std::sync::Arc::new(rel), tag: Tag::Oid, steps: vec![], removed: 0, joined: Some(Box::new(joined)), order: order.to_vec(), merge: true, within: false };
+        (Plan::Append(Box::new(p)), disabled, there, whole)
+    };
+    if all {
+        let plain = (chain(true), Sorted { disabled, ..Default::default() });
+        if w.order.is_empty() || !w.order.iter().all(|k| matches!(k.expr, BExpr::Column(c) if c < by.width)) {
+            return plain;
+        }
+        // (generate_orderedappend_paths())
+        let (p, disabled, there, _) = merged(&w.order);
+        return if there { better((p, Sorted { keys: w.order.len(), disabled, ..Default::default() }), plain, w, cat, s) } else { plain };
+    }
+    let hashed = (chain(false), Sorted { disabled: disabled + u32::from(!s.enable.hashagg), ..Default::default() });
+    if !by.sort {
+        return hashed;
+    }
+    let order: Vec<SortKey> = (0..by.width).map(|c| SortKey { expr: BExpr::Column(c), desc: false, nulls_first: false }).collect();
+    let once = |p: Plan, disabled: u32| (Plan::DistinctOn { input: Box::new(p), keys: (0..by.width).collect(), sorted: true }, Sorted { disabled, ..order_there(&order, &|_| false, w) });
+    let sort = Plan::Sort { input: Box::new(chain(true)), keys: order.clone(), presorted: 0, keep: None };
+    let mut sorted = once(sort, disabled + u32::from(!s.enable.sort));
+    // (a column with one value has no place in the order of a subquery)
+    if parts.iter().all(|p| constant_columns(p).is_empty())
+        && let (merge, there, _, true) = merged(&order)
+    {
+        sorted = cheaper(sorted, once(merge, there), w, cat, s);
+    }
+    if by.hash { better(sorted, hashed, w, cat, s) } else { sorted }
+}
+
+/// generate_nonunion_paths()
+#[allow(clippy::too_many_arguments)]
+fn intersect_except(op: crate::ast::SetOp, all: bool, left: Plan, right: Plan, by: SetBy, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, Sorted) {
+    let arm = |p: &Plan| optimize_with(p.clone(), cat, s, &Want::default());
+    let make = |l: Plan, r: Plan, sorted: bool| Plan::SetOp { op, all, left: Box::new(l), right: Box::new(r), by: SetBy { sorted, ..by } };
+    let (mut l, mut r) = ((arm(&left), left), (arm(&right), right));
+    // (the side with fewer groups comes first)
+    if op == crate::ast::SetOp::Intersect && crate::explain::set_op_swaps(cat, s, &make(l.0.0.clone(), r.0.0.clone(), false)) {
+        std::mem::swap(&mut l, &mut r);
+    }
+    let hashed = (make(l.0.0, r.0.0, false), Sorted { disabled: l.0.1.disabled + r.0.1.disabled + u32::from(!s.enable.hashagg), ..Default::default() });
+    if !by.sort {
+        return hashed;
+    }
+    let order: Vec<SortKey> = (0..by.width).map(|c| SortKey { expr: BExpr::Column(c), desc: false, nulls_first: false }).collect();
+    let side = |p: Plan| {
+        let fixed = constant_columns(&p);
+        let order: Vec<SortKey> = order.iter().enumerate().filter(|(i, _)| !fixed.contains(i)).map(|k| k.1.clone()).collect();
+        let o = in_order(p.clone(), vec![], &order, Want::default(), cat, s);
+        if o.keys.len() == order.len() {
+            return o;
+        }
+        let (plan, there) = optimize_with(p, cat, s, &Want::default());
+        Ordered { plan: Plan::Sort { input: Box::new(plan), keys: order, presorted: 0, keep: None }, exprs: vec![], keys: vec![], disabled: there.disabled + u32::from(!s.enable.sort) }
+    };
+    let (l, r) = (side(l.1), side(r.1));
+    let sorted = (make(l.plan, r.plan, true), Sorted { disabled: l.disabled + r.disabled, ..order_there(&order, &|_| false, w) });
+    if by.hash { better(sorted, hashed, w, cat, s) } else { sorted }
 }
 
 /// create_distinct_paths() for DISTINCT ON
@@ -1512,12 +1638,12 @@ fn push_into(p: Plan, quals: Vec<BExpr>) -> (Plan, Vec<BExpr>) {
             let (input, left) = push_into(*input, quals);
             (Plan::Unique { input: Box::new(input), width }, left)
         }
-        Plan::SetOp { op, all, left, right } => {
+        Plan::SetOp { op, all, left, right, by } => {
             let arm = |p: Plan| {
                 let (p, left) = push_into(p, quals.clone());
                 filter(p, left)
             };
-            (Plan::SetOp { op, all, left: Box::new(arm(*left)), right: Box::new(arm(*right)) }, vec![])
+            (Plan::SetOp { op, all, left: Box::new(arm(*left)), right: Box::new(arm(*right)), by }, vec![])
         }
         // (check_output_expressions(): not a condition on a set)
         Plan::Project { input, exprs } if !matches!(*input, Plan::WindowAgg { .. }) => {

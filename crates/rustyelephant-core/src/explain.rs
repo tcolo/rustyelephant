@@ -381,6 +381,8 @@ struct Ex {
     before: Vec<(&'static str, String, Ex)>,
     children: Vec<Ex>,
     members: bool,
+    /// INTERSECT: the other side has fewer groups
+    swap: bool,
     after: Vec<(&'static str, String, Ex)>,
     // what the costs come from (explain_cost.rs)
     cost: crate::costsize::Cost,
@@ -625,10 +627,10 @@ pub(crate) fn is_simple(p: &Plan) -> bool {
         match p {
             Plan::Filter { input, .. } | Plan::OneTimeFilter { input, .. } => flat(input),
             Plan::Project { input, exprs } => !exprs.iter().any(BExpr::returns_set) && flat(input),
+            Plan::Append(a) => !a.joined.as_ref().is_some_and(|j| j.set),
             Plan::Result
             | Plan::ValuesScan { .. }
             | Plan::SeqScan { .. }
-            | Plan::Append(_)
             | Plan::IndexScan { .. }
             | Plan::Values { .. }
             | Plan::FunctionScan { .. }
@@ -685,7 +687,7 @@ fn nested_union(p: &Plan) -> Option<&Plan> {
 /// Those compute the expressions of the target list themselves
 /// (apply_scanjoin_target_to_paths()).
 fn partitions(p: &Plan) -> bool {
-    matches!(p, Plan::Append(a) if !a.steps.is_empty() || a.joined.is_some())
+    matches!(p, Plan::Append(a) if !a.steps.is_empty() || a.joined.as_ref().is_some_and(|j| !j.set))
 }
 
 fn append_name(a: &crate::plan::Append) -> &'static str {
@@ -1170,6 +1172,11 @@ impl Explainer<'_> {
                 self.name_level(input, kept);
             }
             // (the partitions of one table come after those of another)
+            Plan::Append(a) if a.joined.as_ref().is_some_and(|j| j.set) => {
+                for p in &a.parts {
+                    self.name_level(nested_union(&p.plan).unwrap_or(&p.plan), kept);
+                }
+            }
             Plan::Append(a) if let Some(j) = &a.joined && j.groups => {
                 let mut all = Vec::new();
                 a.parts.iter().for_each(|p| crate::planner::scans(&p.plan, &mut all));
@@ -1721,7 +1728,7 @@ impl Explainer<'_> {
     /// The arms of a chain of UNION ALL
     fn append(&mut self, p: &Plan, env: &Env, out: &mut Vec<(Ex, Vec<Node>)>) {
         match p {
-            Plan::SetOp { op: SetOp::Union, all: true, left, right } => {
+            Plan::SetOp { op: SetOp::Union, all: true, left, right, .. } => {
                 self.append(left, env, out);
                 self.append(right, env, out);
             }
@@ -1762,6 +1769,20 @@ impl Explainer<'_> {
                 s
             }
             // (its columns are called as in the first part)
+            Plan::Append(a) if a.joined.as_ref().is_some_and(|j| j.set) => {
+                let (mut children, mut out) = (Vec::new(), Vec::new());
+                for c in &a.parts {
+                    self.rtable += 1;
+                    let (ex, o) = self.child(&c.plan, env);
+                    children.push(ex);
+                    if out.is_empty() {
+                        out = o;
+                    }
+                }
+                let mut ex = Ex { children, members: true, no_output: true, projects: false, ..Ex::new(append_name(a), p) };
+                self.append_order(a, &mut ex, &out, env);
+                shown(ex, out)
+            }
             Plan::Append(a) if a.joined.as_ref().is_some_and(|j| j.groups) => {
                 let (mut children, mut out) = (Vec::new(), Vec::new());
                 for c in &a.parts {
@@ -2437,7 +2458,7 @@ impl Explainer<'_> {
                 out.truncate(*width);
                 Shown { out, trimmed: true, ..s }
             }
-            Plan::SetOp { op: SetOp::Union, all, left, right } => {
+            Plan::SetOp { op: SetOp::Union, all, left, right, .. } => {
                 let mut arms = Vec::new();
                 if *all {
                     self.append(p, env, &mut arms);
@@ -2458,7 +2479,7 @@ impl Explainer<'_> {
                 let ex = Ex { pname: "HashAggregate".into(), strategy: Some("Hashed"), props: vec![("Group Key", Prop::Keys(keys))], children: vec![append], ..Ex::new("Aggregate", p) };
                 shown(ex, out)
             }
-            Plan::SetOp { op, all, left, right } => {
+            Plan::SetOp { op, all, left, right, by } => {
                 self.rtable += 2;
                 let (l, out) = self.child(left, env);
                 let (r, _) = self.child(right, env);
@@ -2468,7 +2489,8 @@ impl Explainer<'_> {
                     (_, false) => "Except",
                     (_, true) => "Except All",
                 };
-                let ex = Ex { pname: "HashSetOp".into(), strategy: Some("Hashed"), command: Some(command), children: vec![l, r], projects: false, ..Ex::new("SetOp", p) };
+                let (pname, strategy) = if by.sorted { ("SetOp", "Sorted") } else { ("HashSetOp", "Hashed") };
+                let ex = Ex { pname: pname.into(), strategy: Some(strategy), command: Some(command), children: vec![l, r], projects: false, ..Ex::new("SetOp", p) };
                 shown(ex, out)
             }
         }
@@ -3354,6 +3376,16 @@ pub struct Statement<'a> {
 /// What a plan of a query's FROM list would cost, and what is known of its
 /// columns
 pub fn estimate(cat: &Catalog, s: &crate::optimizer::Settings, p: &Plan, width: usize) -> (crate::costsize::Cost, Vec<(crate::selfuncs::ColInfo, DataType)>) {
+    let (ex, cols) = estimated(cat, s, p, width);
+    (ex.cost, cols)
+}
+
+/// Does the right side of an INTERSECT have fewer groups than the left one?
+pub fn set_op_swaps(cat: &Catalog, s: &crate::optimizer::Settings, p: &Plan) -> bool {
+    estimated(cat, s, p, 0).0.swap
+}
+
+fn estimated(cat: &Catalog, s: &crate::optimizer::Settings, p: &Plan, width: usize) -> (Ex, Vec<(crate::selfuncs::ColInfo, DataType)>) {
     let reg = Registry::default();
     let mut e = Explainer::new(cat, &reg, &[], &[], false);
     e.incsort = s.enable.incsort;
@@ -3366,7 +3398,7 @@ pub fn estimate(cat: &Catalog, s: &crate::optimizer::Settings, p: &Plan, width: 
     let mut c = cost::Coster::new(cat, s);
     c.node(&mut top.ex, None, 0.0);
     let cols = top.ex.output.iter().take(width).map(|n| (c.column_info(n), DataType::from_oid(expr_type(n)).unwrap_or(DataType::Text))).collect();
-    (top.ex.cost, cols)
+    (top.ex, cols)
 }
 
 /// ExplainOnePlan(): the rows of the result

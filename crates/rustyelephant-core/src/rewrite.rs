@@ -834,7 +834,7 @@ pub(crate) fn rewrite_plans(p: &Plan, depth: usize, leaf: &Leaf, node: &Node) ->
         Plan::DistinctOn { input, keys, sorted } => Plan::DistinctOn { input: b(input), keys: keys.clone(), sorted: *sorted },
         Plan::Sort { input, keys: k, presorted, keep } => Plan::Sort { input: b(input), keys: keys(k), presorted: *presorted, keep: keep.clone() },
         Plan::Limit { input, limit, offset } => Plan::Limit { input: b(input), limit: limit.as_ref().map(e), offset: offset.as_ref().map(e) },
-        Plan::SetOp { op, all, left, right } => Plan::SetOp { op: *op, all: *all, left: b(left), right: b(right) },
+        Plan::SetOp { op, all, left, right, by } => Plan::SetOp { op: *op, all: *all, left: b(left), right: b(right), by: *by },
         Plan::ValuesScan { rows } => Plan::ValuesScan { rows: rows.iter().map(|r| es(r)).collect() },
         Plan::FunctionScan { func, args, ordinality, rel } => Plan::FunctionScan { func: *func, args: es(args), ordinality: *ordinality, rel: rel.clone() },
         Plan::LateralFunction { left, func, args, ordinality, qual, outer, width, rel } => Plan::LateralFunction {

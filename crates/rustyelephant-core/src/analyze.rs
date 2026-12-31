@@ -1760,7 +1760,9 @@ impl<'a> Binder<'a> {
         }
         let lp = cast_side(left, &types)?;
         let rp = cast_side(right, &types)?;
-        let plan = Plan::SetOp { op, all, left: Box::new(lp), right: Box::new(rp) };
+        let can = |method: u32| types.iter().all(|t| has_method(self.catalog, t, method));
+        let by = crate::plan::SetBy { width: types.len(), hash: can(crate::opclasscmds::HASH), sort: can(crate::opclasscmds::BTREE), sorted: false };
+        let plan = Plan::SetOp { op, all, left: Box::new(lp), right: Box::new(rp), by };
         self.bind_result_order(plan, columns, s)
     }
 
@@ -5134,7 +5136,7 @@ pub(crate) fn has_order(ty: &DataType) -> bool {
 
 /// get_sort_group_operators(): json has no equality or ordering operator
 pub(crate) fn check_sortable(ty: &DataType, ordering: bool, loc: Option<usize>) -> PgResult<()> {
-    if has_order(ty) {
+    if has_order(ty) || !ordering && matches!(crate::pgtype::base_type(ty), t @ DataType::Basic(_) if type_is_hashable(&t)) {
         return Ok(());
     }
     let what = if ordering { "ordering" } else { "equality" };
@@ -7274,6 +7276,18 @@ impl Binder<'_> {
 }
 
 /// Does the type have a hash opclass? (bit, varbit and json have none)
+/// Can values of the type be hashed, or sorted (lookup_type_cache())?
+fn has_method(cat: &Catalog, t: &DataType, method: u32) -> bool {
+    match t {
+        DataType::Array(e) => has_method(cat, e, method),
+        // (cache_record_field_properties(): nobody knows what is in it)
+        DataType::Record => method == crate::opclasscmds::BTREE,
+        DataType::Composite(o) => cat.tables.values().find(|t| crate::pgtype::row_type(t.oid) == *o || t.oid == *o).is_none_or(|t| t.columns.iter().all(|c| has_method(cat, &c.ty, method))),
+        DataType::Unknown => true,
+        t => !matches!(crate::opclasscmds::default_class(method, t.oid()), Ok(None)),
+    }
+}
+
 fn type_is_hashable(t: &DataType) -> bool {
     match t {
         DataType::Bit(_) | DataType::Varbit(_) | DataType::Json | DataType::JsonPath | DataType::TsVector | DataType::TsQuery | DataType::Range(_) | DataType::Multirange(_) | DataType::Geo(_) => false,

@@ -521,7 +521,7 @@ fn walk(p: Plan) -> (Plan, Map) {
         Plan::Unique { input, width } => (Plan::Unique { input: Box::new(plain(*input)), width }, None),
         Plan::DistinctOn { input, keys, sorted } => (Plan::DistinctOn { input: Box::new(plain(*input)), keys, sorted }, None),
         Plan::Trim { input, width } => (Plan::Trim { input: Box::new(plain(*input)), width }, None),
-        Plan::SetOp { op, all, left, right } => (Plan::SetOp { op, all, left: Box::new(plain(*left)), right: Box::new(plain(*right)) }, None),
+        Plan::SetOp { op, all, left, right, by } => (Plan::SetOp { op, all, left: Box::new(plain(*left)), right: Box::new(plain(*right)), by }, None),
         Plan::With { ctes, input } => (Plan::With { ctes, input: Box::new(plain(*input)) }, None),
         Plan::RecursiveUnion { id, all, nonrec, rec } => (Plan::RecursiveUnion { id, all, nonrec: Box::new(plain(*nonrec)), rec: Box::new(plain(*rec)) }, None),
         p => (p, None),

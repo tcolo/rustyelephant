@@ -445,7 +445,7 @@ pub enum Plan {
     /// are not kept (None: all)
     Sort { input: Box<Plan>, keys: Vec<SortKey>, presorted: usize, keep: Kept },
     Limit { input: Box<Plan>, limit: Option<BExpr>, offset: Option<BExpr> },
-    SetOp { op: crate::ast::SetOp, all: bool, left: Box<Plan>, right: Box<Plan> },
+    SetOp { op: crate::ast::SetOp, all: bool, left: Box<Plan>, right: Box<Plan>, by: SetBy },
     /// precomputed rows (system catalog relations)
     Values { rows: Vec<Vec<Datum>>, rel: std::sync::Arc<Rel> },
     /// VALUES lists: one row of expressions each
@@ -650,6 +650,17 @@ pub enum Tag {
     Key,
 }
 
+/// How equal rows of a set operation are found
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct SetBy {
+    pub width: usize,
+    /// grouping_is_hashable(), grouping_is_sortable()
+    pub hash: bool,
+    pub sort: bool,
+    /// INTERSECT and EXCEPT: both sides are in the order of their columns
+    pub sorted: bool,
+}
+
 /// `Plan::PartNestLoop`
 #[derive(Debug, Clone, PartialEq)]
 pub struct PartNestLoop {
@@ -701,6 +712,8 @@ pub struct Append {
 /// The tables of a partitionwise join
 #[derive(Debug, Clone, PartialEq)]
 pub struct Joined {
+    /// the arms of a UNION
+    pub set: bool,
     /// the tables that the query names, and how many rows were expected in
     /// each, before and after its conditions
     pub tables: Vec<(std::sync::Arc<Rel>, f64, f64)>,

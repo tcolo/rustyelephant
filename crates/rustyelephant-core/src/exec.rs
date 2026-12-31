@@ -1555,7 +1555,7 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
             r.truncate(*width);
             sink(r)
         }),
-        Plan::SetOp { op: SetOp::Union, all, left, right } => {
+        Plan::SetOp { op: SetOp::Union, all, left, right, .. } => {
             let mut seen: Option<Seen> = None;
             for side in [left, right] {
                 let more = run(side, ctx, outer, &mut |r| match all {
@@ -1574,7 +1574,8 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
                 None => Ok(true),
             }
         }
-        Plan::SetOp { op, all, left, right } => {
+        // (in the order of the left side)
+        Plan::SetOp { op, all, left, right, .. } => {
             set_op(*op, *all, left, right, ctx, outer, sink)
         }
     }

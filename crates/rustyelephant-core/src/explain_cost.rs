@@ -550,7 +550,10 @@ impl<'a> Coster<'a> {
             }
             "Unique" => {
                 let keys: Vec<&Node> = ex.call.iter().map(strip_below).collect();
-                let n = self.est.num_groups(&keys, input.rows, &|n| set_rows(n, Some(&self.est)));
+                // (the rows of a UNION are all taken to be different)
+                let below = &ex.children[0];
+                let arms = below.members || below.sname == "Sort" && below.children[0].members;
+                let n = if arms { input.rows } else { self.est.num_groups(&keys, input.rows, &|n| set_rows(n, Some(&self.est))) };
                 Cost { total: input.total + conf.cpu_operator * input.rows * keys.len() as f64, rows: n, ..input }
             }
             "ProjectSet" => {
@@ -932,7 +935,14 @@ impl<'a> Coster<'a> {
         [rel].into()
     }
 
-    fn set_op(&mut self, ex: &Ex, target: &[Node]) -> Cost {
+    fn set_op(&mut self, ex: &mut Ex, target: &[Node]) -> Cost {
+        let mut swapped = false;
+        let c = self.set_op_cost(ex, target, &mut swapped);
+        ex.swap = swapped;
+        c
+    }
+
+    fn set_op_cost(&mut self, ex: &Ex, target: &[Node], swapped: &mut bool) -> Cost {
         let (l, r) = (&ex.children[0], &ex.children[1]);
         let grouped = |x: &Ex| {
             let mut x = x;
@@ -945,13 +955,19 @@ impl<'a> Coster<'a> {
         let command = ex.command.unwrap_or("");
         let (gl, gr) = (groups(l), groups(r));
         let (n, swap) = if command.starts_with("Intersect") { (gl.min(gr), gr < gl) } else { (gl, false) };
+        *swapped = swap;
         let (l, r) = if swap { (r.cost, l.cost) } else { (l.cost, r.cost) };
         let rows = match command {
             "Except All" => l.rows,
             "Intersect All" => l.rows.min(r.rows),
             _ => n,
         };
-        let startup = l.total + r.total + self.conf.cpu_operator * (l.rows + r.rows) * ex.output.len().max(target.len()) as f64;
+        let compare = self.conf.cpu_operator * (l.rows + r.rows) * ex.output.len().max(target.len()) as f64;
+        if ex.strategy == Some("Sorted") {
+            let total = l.total + r.total + compare + self.conf.cpu_operator * rows;
+            return Cost { startup: l.startup + r.startup, total, rows, width: target.iter().map(|n| type_width(expr_type(n), -1)).sum() };
+        }
+        let startup = l.total + r.total + compare;
         Cost { startup, total: startup + self.conf.cpu_operator * rows, rows, width: target.iter().map(|n| type_width(expr_type(n), -1)).sum() }
     }
 
