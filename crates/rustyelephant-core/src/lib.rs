@@ -92,6 +92,7 @@ pub mod pgtype;
 pub mod typecmds;
 pub mod plan;
 pub mod platform;
+pub mod plancache;
 pub mod planner;
 pub mod plpgsql;
 pub mod policy;

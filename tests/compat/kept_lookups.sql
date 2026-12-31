@@ -1,0 +1,34 @@
+-- prepared statements whose plans are kept: subqueries that find rows by an
+-- index, and partitions, are looked at again each time
+create table klo (id int, a int);
+insert into klo select i, i from generate_series(1, 5) i;
+create table klt (id int primary key, v int);
+insert into klt select i, i from generate_series(1, 3000) i;
+create table klp (k int, v int) partition by range (k);
+create table klp1 partition of klp for values from (0) to (100);
+create table klp2 partition of klp for values from (100) to (200);
+create index on klp (k);
+insert into klp select i % 200, i from generate_series(1, 2000) i;
+analyze klo;
+analyze klt;
+analyze klp;
+prepare kl1 as update klt set v = -v where id = (select max(id) from klo) returning *;
+prepare kl2(int) as delete from klt where id = (select max(a) + $1 from klo) returning *;
+prepare kl3 as select count(*), min(p.v), max(p.k) from klo o join klp p on p.k = o.a;
+prepare kl4(int) as select count(*), max(v) from klp where k in ((select max(a) from klo), $1);
+prepare kl5(int) as select * from klp where k = $1 and v < 500 order by v;
+execute kl1; execute kl2(10); execute kl3; execute kl4(7); execute kl5(150);
+execute kl1; execute kl2(10); execute kl3; execute kl4(7); execute kl5(5);
+insert into klo values (120, 130);
+execute kl1; execute kl2(10); execute kl3; execute kl4(null); execute kl5(null);
+update klo set a = a + 60;
+execute kl1; execute kl2(20); execute kl3; execute kl4(131); execute kl5(199);
+create table klp3 partition of klp for values from (200) to (300);
+insert into klp values (250, 1);
+execute kl3; execute kl4(250); execute kl5(250);
+drop index klp_k_idx;
+execute kl3; execute kl4(250); execute kl5(250);
+delete from klo;
+execute kl1; execute kl2(1); execute kl3; execute kl4(1);
+deallocate all;
+drop table klo, klt, klp;

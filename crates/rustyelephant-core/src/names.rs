@@ -498,7 +498,7 @@ pub fn no_schema(s: &str) -> PgError {
 
 /// The schema that a name is marked with, if that does not exist
 pub fn missing_schema<'k>(cat: &Catalog, k: &'k str) -> Option<&'k str> {
-    explicit(k).filter(|s| !matches!(*s, NOWHERE | "pg_catalog" | "information_schema" | "pg_toast") && !cat.schemas.contains_key(*s))
+    explicit(k).filter(|s| !matches!(*s, NOWHERE | "pg_catalog" | "information_schema" | "pg_toast") && if *s == TEMP { !schema_exists(TEMP) } else { !cat.schemas.contains_key(*s) })
 }
 
 /// RangeVarGetCreationNamespace(): the key of something to be made

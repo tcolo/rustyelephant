@@ -653,6 +653,12 @@ Different from PostgreSQL:
 - **EXPLAIN:** Conflict Resolution, Conflict Arbiter Indexes and Conflict Filter.
 - **`DO SELECT FOR UPDATE / NO KEY UPDATE / SHARE / KEY SHARE`** locks the existing row.
 
+## Sessions and commits
+
+- **A session is a thread,** as it is a process in PostgreSQL: it reads the client's messages, runs the statements and sends the answers (`connection.rs`). Answers are collected and go out after `ReadyForQuery`, for a `Flush`, or when there is much of them, not message by message.
+- **Clients that are gone** are noticed within 100 ms, and their statement is cancelled. PostgreSQL does that if `client_connection_check_interval` is set.
+- **Group commit:** a commit is written to the log at once, but waits for the disk without holding up others. Commits that come in the meantime go to the disk together. They become visible when they are on it, in their order.
+
 ## Transaction isolation
 
 - **READ COMMITTED**, the default: every statement sees what is committed when it starts, table definitions included. A statement that meets a row changed or locked by another transaction waits for it, then runs again from its start with a new snapshot; what the transaction did before stays. Deferred constraints are checked against the latest state at COMMIT. READ UNCOMMITTED is the same, as in PostgreSQL.
@@ -894,6 +900,7 @@ PostgreSQL 19. Drivers and ORMs can introspect the database the same way.
 
 110 views run from their definitions in `system_views.sql` and `information_schema.sql`, over ports of the functions that they call. `pg_views`, `\d+` and `\sv` show the definitions. Clients that need them work, such as psycopg's named cursors, which look into `pg_cursors`.
 
+- **Kept plans:** a prepared statement, of SQL or of the client's protocol, is analyzed and planned once, and again only when something changes that its plan depends on: a definition, the statistics, the role, a setting, or the size of its tables by a quarter. The planner does not look at the values of parameters, so all plans are what PostgreSQL calls generic ones. `INSERT`, `UPDATE`, `DELETE` and `MERGE` keep the resolved statement and how they find their rows.
 - **Cursors and prepared statements:** `pg_cursors` and `pg_prepared_statements` list those of SQL and of the client's protocol. A statement that the client prepared can be run with `EXECUTE`, and a cursor of `DECLARE` can be described as a portal. A `NO SCROLL` cursor does not go backward.
 - **Settings:** `pg_settings`, `SHOW ALL` and `pg_settings_get_flags()` know all 420 parameters of PostgreSQL 19 that it shows, with units, ranges, descriptions and where a value is from. `SET` checks every value as PostgreSQL does (`'64MB'`, `'1.5 h'`, enums, ranges) and refuses what needs a restart.
 - **Sessions:** `pg_stat_activity` has the client, state, statement, times, transaction number, and what a session waits for: a lock, the client, or `pg_sleep()`. Others' statements need `pg_read_all_stats`.
@@ -981,6 +988,8 @@ python3 tests/driver/function_check.py 5433 5440   # functions: extended protoco
 python3 tests/driver/plpgsql_check.py 5433 5440   # PL/pgSQL: notices and error fields, sessions with exception blocks, cancelling loops
 python3 tests/driver/procedure_check.py 5433 5440 1   # COMMIT and ROLLBACK in procedures: what other sessions see, waiting, pipelines, random procedures, busy sessions
 python3 tests/driver/serializable_check.py 5433 5440 1   # SERIALIZABLE: random transactions at the same time have to be those of some order, safe snapshots, busy sessions
+python3 tests/driver/plancache_check.py 5433 5440     # prepared statements after everything their plans depend on has changed
+python3 tests/driver/connection_check.py 5440          # many connections, clients that vanish or do not read, commits at the same time
 python3 tests/driver/modifying_with_check.py 5433 5440   # INSERT, UPDATE and DELETE in WITH: extended protocol, and a queue emptied by six sessions
 python3 tests/driver/read_committed_check.py 5433 5440   # READ COMMITTED blocks under concurrency, stress runs included
 python3 tests/driver/index_only_check.py 5433 5440 # index-only scans under changes and old snapshots

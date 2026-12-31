@@ -95,3 +95,9 @@ copy cp from stdin;
 x
 \.
 drop table cp;
+-- pg_temp in commands that change or drop something
+create temp table tt(a int); insert into pg_temp.tt values (1); select * from pg_temp.tt;
+create index on pg_temp.tt (a); alter table pg_temp.tt add b int; truncate pg_temp.tt; comment on table pg_temp.tt is 'x';
+create view pg_temp.vv as select 1; drop view pg_temp.vv; create temp sequence ss; drop sequence pg_temp.ss;
+drop index pg_temp.tt_a_idx; drop table pg_temp.tt; drop table if exists pg_temp.tt; drop table pg_temp.nope;
+create type pg_temp.ty as (a int); drop type pg_temp.ty; create function pg_temp.fu() returns int language sql as 'select 1'; select pg_temp.fu(); drop function pg_temp.fu();

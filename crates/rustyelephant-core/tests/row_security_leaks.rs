@@ -68,8 +68,16 @@ fn index_only_scans() {
 
 /// Subqueries that became semi-joins and anti-joins: a hidden row on either
 /// side reaches neither the conditions of the subquery nor those of the join
+/// On a stack as the server's sessions have it: without optimization, the
+/// planner's frames are too large for the thread of a test
 #[test]
 fn semi_joins() {
+    let size = 64 << 20;
+    rustyelephant_core::stack::set_stack_size(size);
+    std::thread::Builder::new().stack_size(size).spawn(semi_joins_on_it).unwrap().join().unwrap();
+}
+
+fn semi_joins_on_it() {
     let mut s = Session::new(Database::new("postgres"), "postgres");
     let mut run = |sql: &str| s.execute_sql(sql).into_iter().map(|r| r.map(|x| x.rows).map_err(|e| e.message)).last().unwrap();
     for sql in [

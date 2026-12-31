@@ -24,7 +24,8 @@ use crate::conflict::SetTo;
 use crate::rewrite::{Access, Command, Given, InsertItem, Target, TargetRel};
 use crate::exec::{ExecCtx, RowSource, eval, exec_query};
 use crate::pg_err;
-use crate::plan::{BExpr, OutputColumn};
+use crate::plan::{BExpr, OutputColumn, Query};
+use crate::plancache::{Ready, Kept};
 use crate::optimizer::{self, Settings};
 use crate::ast::TriggerTiming;
 use crate::ri::{Batch, Event, RiCtx, after_statement};
@@ -122,6 +123,12 @@ impl Database {
     /// "constraint" (an index backing a UNIQUE constraint). Catalogs written
     /// before indexes existed have no kind column: those rows are tables.
     pub(crate) fn catalog(&self, txn: &Txn, info: &SessionInfo) -> PgResult<Arc<Catalog>> {
+        self.catalog_and_version(txn, info).map(|c| c.0)
+    }
+
+    /// The same, and the number of its state, unless it has changes of the
+    /// transaction
+    fn catalog_and_version(&self, txn: &Txn, info: &SessionInfo) -> PgResult<(Arc<Catalog>, Option<u64>)> {
         // most statements see the same catalog as the one before
         let version = self.storage.version(txn, CATALOG_TREE);
         let shared = self.shared_catalog.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -134,7 +141,7 @@ impl Database {
                 crate::pgcat::set_user_opers(cat.operators.clone());
                 crate::opclasscmds::set_user_classes(cat.opclasses.clone());
                 crate::tsearch::objects::set_user_objects(cat.tsearch.clone());
-                return Ok(cat);
+                return Ok((cat, version));
             }
         }
         let (mut cat, procs) = self.read_catalog(txn, info)?;
@@ -145,7 +152,7 @@ impl Database {
         if let Some(v) = version {
             *self.shared_catalog.lock().unwrap_or_else(|e| e.into_inner()) = Some((v, cat.clone(), procs));
         }
-        Ok(cat)
+        Ok((cat, version))
     }
 
     /// The catalog, if others have changed it since `now` was read
@@ -789,7 +796,25 @@ pub(crate) fn mode_setting(name: &str, v: &str) -> PgResult<TxnMode> {
 
 pub(crate) const TXN_SETTINGS: [&str; 3] = ["transaction_isolation", "transaction_read_only", "transaction_deferrable"];
 
-pub(crate) fn planner_settings(settings: &std::collections::BTreeMap<String, String>) -> Settings {
+pub(crate) fn planner_settings(settings: &Arc<BTreeMap<String, String>>) -> Settings {
+    thread_local! {
+        /// those of the last statement, which are mostly the same
+        static LAST: RefCell<Option<(Arc<BTreeMap<String, String>>, Settings)>> = const { RefCell::new(None) };
+    }
+    LAST.with(|l| {
+        let mut l = l.borrow_mut();
+        if let Some((of, s)) = &*l
+            && Arc::ptr_eq(of, settings)
+        {
+            return s.clone();
+        }
+        let s = read_settings(settings);
+        *l = Some((settings.clone(), s.clone()));
+        s
+    })
+}
+
+fn read_settings(settings: &BTreeMap<String, String>) -> Settings {
     let on = |k: &str| !matches!(settings.get(k).map(|v| v.to_lowercase()).as_deref(), Some("off" | "false" | "0" | "no"));
     let set = |k: &str| settings.get(k).is_some() && on(k);
     Settings {
@@ -817,6 +842,7 @@ pub(crate) fn planner_settings(settings: &std::collections::BTreeMap<String, Str
             partwise_agg: set("enable_partitionwise_aggregate"),
             pruning: on("enable_partition_pruning"),
         },
+        choices: None,
     }
 }
 
@@ -1171,7 +1197,7 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
         return None;
     }
     let ps = planner_settings(&info.settings);
-    let part = Part { storage, cat, info, params, param_types, ps: &ps, checked: false, client: None, rewritten: false };
+    let part = Part { storage, cat, info, params, param_types, ps: &ps, checked: false, client: None, rewritten: false, keep: None };
     Some((|| {
         let (what, names): (&str, &[String]) = match stmt {
             Statement::AlterTable(a) => ("ALTER TABLE", std::slice::from_ref(&a.table)),
@@ -1613,7 +1639,7 @@ pub(crate) fn create_matview_table(storage: &Storage, txn: &Txn, cat: &Catalog, 
 /// A statement that nobody has to be allowed to run
 pub(crate) fn run_checked(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, stmt: &Statement, ri: &mut crate::ri::RiState) -> PgResult<ExecResult> {
     let ps = planner_settings(&info.settings);
-    Part { storage, cat, info, params: &[], param_types: &[], ps: &ps, checked: true, client: None, rewritten: false }.run_statement(txn, stmt, ri)
+    Part { storage, cat, info, params: &[], param_types: &[], ps: &ps, checked: true, client: None, rewritten: false, keep: None }.run_statement(txn, stmt, ri)
 }
 
 /// DropErrorMsgWrongType()'s hint: how to drop what there is
@@ -2088,6 +2114,8 @@ pub struct Session {
     superuser: bool,
     /// the client, if it wants rows as they come
     pub dest: Option<std::cell::RefCell<Box<dyn crate::dest::DestReceiver>>>,
+    /// the statement that runs, if it is one that is kept
+    source: Option<Arc<Kept>>,
 }
 
 pub type PreparedStatements = HashMap<String, Prepared>;
@@ -2095,7 +2123,7 @@ pub type PreparedStatements = HashMap<String, Prepared>;
 /// PreparedStatement and its CachedPlanSource
 #[derive(Debug, Clone)]
 pub struct Prepared {
-    pub stmt: Statement,
+    pub stmt: Arc<Kept>,
     pub types: Vec<DataType>,
     /// the types of the columns of its result
     pub result: Option<Vec<u32>>,
@@ -2103,9 +2131,8 @@ pub struct Prepared {
     pub time: i64,
     /// PREPARE, not a message of the client's protocol
     pub from_sql: bool,
-    /// how often it was planned with the values of its parameters. Every
-    /// execution plans it again: "generic" is the plan of a statement
-    /// without parameters
+    /// how often it ran. PostgreSQL makes plans for the values of the
+    /// parameters at first: "generic" counts the statements without any
     pub custom: i64,
     pub generic: i64,
 }
@@ -2487,7 +2514,7 @@ impl RowSource for TxnRows<'_> {
         let ps = planner_settings(&info.settings);
         let shared = || info.calls.ri.lock().unwrap_or_else(|e| e.into_inner());
         let mut ri = shared().nested();
-        let r = Part { storage: self.storage, cat: self.catalog, info, params, param_types: types, ps: &ps, checked: false, client: None, rewritten: false }.run_statement(self.txn, stmt, &mut ri)?;
+        let r = Part { storage: self.storage, cat: self.catalog, info, params, param_types: types, ps: &ps, checked: false, client: None, rewritten: false, keep: None }.run_statement(self.txn, stmt, &mut ri)?;
         shared().deferred.append(&mut ri.deferred);
         Ok(r)
     }
@@ -2586,7 +2613,7 @@ impl Session {
     }
 
     fn planner_settings(&self) -> Settings {
-        planner_settings(&self.settings)
+        planner_settings(&self.info.settings)
     }
 
     pub fn new(db: Arc<Database>, user: &str) -> Session {
@@ -2602,7 +2629,7 @@ impl Session {
         let cursors: Arc<Mutex<Cursors>> = Default::default();
         let prepared: Arc<Mutex<PreparedStatements>> = Default::default();
         let info = SessionInfo { prepared: prepared.clone(), query: "".into(), portal: None, reset_to: Default::default(), counted: Default::default(), activity: Default::default(), user: user.to_string(), me: Default::default(), database: db.name.clone(), settings: Arc::new(settings.clone()), prng: Default::default(), seq: Some(Arc::new(crate::sequence::SeqSession::new(db.clone()))), pid: 0, set_config: Default::default(), txn_snapshot: None, fn_args: None, in_block: false, calls: Default::default(), cursors: cursors.clone(), temp_files: Default::default(), portals: Default::default(), transitions: Default::default(), temp: Arc::new(names::Temporary { schema: format!("pg_temp_{}", db.free_slot()), ..Default::default() }) };
-        Session { db, late_notices: vec![], interrupt: Default::default(), txn: None, info, settings, tz, ri: Default::default(), autocommit_stmt: false, procedure: None, renewed: None, pending_copy: None, copy_buf: Vec::new(), copy_too_large: false, prepared, cursors, guc: None, identity: Default::default(), depth: 0, superuser: false, dest: None }
+        Session { db, late_notices: vec![], interrupt: Default::default(), txn: None, info, settings, tz, ri: Default::default(), autocommit_stmt: false, procedure: None, renewed: None, pending_copy: None, copy_buf: Vec::new(), copy_too_large: false, prepared, cursors, guc: None, identity: Default::default(), depth: 0, superuser: false, dest: None, source: None }
     }
 
     /// Is the role that logged in a superuser?
@@ -2708,9 +2735,9 @@ impl Session {
     }
 
     /// The client has prepared a statement by its protocol
-    pub fn client_prepared(&mut self, name: &str, stmt: &Statement, hints: &[Option<DataType>], text: &Arc<str>) -> PgResult<()> {
-        let (types, columns) = self.describe(stmt, hints)?;
-        self.store_prepared(name, stmt, types, columns, text.clone(), false);
+    pub fn client_prepared(&mut self, name: &str, stmt: &Arc<Kept>, hints: &[Option<DataType>], text: &Arc<str>) -> PgResult<()> {
+        let (types, columns) = self.describe_source(stmt, hints)?;
+        self.store_prepared(name, stmt.clone(), types, columns, text.clone(), false);
         Ok(())
     }
 
@@ -2738,9 +2765,9 @@ impl Session {
         self.prepared.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn store_prepared(&self, name: &str, stmt: &Statement, types: Vec<DataType>, columns: Option<Vec<OutputColumn>>, text: Arc<str>, from_sql: bool) {
+    fn store_prepared(&self, name: &str, stmt: Arc<Kept>, types: Vec<DataType>, columns: Option<Vec<OutputColumn>>, text: Arc<str>, from_sql: bool) {
         let result = columns.map(|c| c.iter().map(|c| c.ty.oid()).collect());
-        self.all_prepared().insert(name.to_string(), Prepared { stmt: stmt.clone(), types, result, text, time: crate::datetime::now_usecs(), from_sql, custom: 0, generic: 0 });
+        self.all_prepared().insert(name.to_string(), Prepared { stmt, types, result, text, time: crate::datetime::now_usecs(), from_sql, custom: 0, generic: 0 });
     }
 
     fn drop_schemas(&mut self, names: Vec<String>) -> PgResult<()> {
@@ -3096,11 +3123,56 @@ impl Session {
         }
     }
 
+    /// The same as describe(), for a statement that is kept: nothing is
+    /// analyzed again while the answer cannot be another one
+    pub fn describe_source(&mut self, s: &Arc<Kept>, hints: &[Option<DataType>]) -> PgResult<crate::plancache::Answer> {
+        if !s.is_planned() || self.txn.as_ref().is_some_and(|t| t.failed) {
+            return self.describe(&s.stmt, hints);
+        }
+        if let Some(t) = &mut self.txn {
+            Self::fresh_snapshot(&self.db.storage, t);
+        }
+        let version = match &self.txn {
+            Some(t) => self.db.storage.version(&t.txn, CATALOG_TREE),
+            None => Some(self.db.storage.last_written(CATALOG_TREE)),
+        };
+        let now = version.map(|v| self.state(v));
+        if let Some(a) = now.as_ref().and_then(|now| s.described(now, hints)) {
+            return Ok(a);
+        }
+        let a = self.describe(&s.stmt, hints)?;
+        s.check_result(&a)?;
+        // (the role is known now, and the catalog is not newer than that if
+        // it is still the same one)
+        if let Some(v) = version
+            && self.txn.as_ref().map_or_else(|| self.db.storage.last_written(CATALOG_TREE) == v, |t| self.db.storage.version(&t.txn, CATALOG_TREE) == Some(v))
+        {
+            s.describe(self.state(v), hints, &a);
+        }
+        Ok(a)
+    }
+
+    fn state(&self, version: u64) -> crate::plancache::State {
+        crate::plancache::State { version, me: self.info.me, settings: self.info.settings.clone() }
+    }
+
+    /// Execute a statement that is kept, and maybe with its plan
+    pub fn execute_source(&mut self, s: &Arc<Kept>, params: &[Datum], param_types: &[Option<DataType>]) -> PgResult<ExecResult> {
+        let outer = std::mem::replace(&mut self.source, s.is_planned().then(|| s.clone()));
+        let r = self.execute_stmt(&s.stmt, params, param_types);
+        self.source = outer;
+        r
+    }
+
     /// Describe a statement: parameter types and result columns.
     pub fn describe(&mut self, stmt: &Statement, hints: &[Option<DataType>]) -> PgResult<(Vec<DataType>, Option<Vec<OutputColumn>>)> {
         // (in a failed transaction, only what may end it is looked at)
         if self.txn.as_ref().is_some_and(|t| t.failed && !t.implicit) && !matches!(stmt, Statement::Commit { .. } | Statement::Rollback { .. } | Statement::RollbackTo { .. }) {
             return pg_err!(code::IN_FAILED_SQL_TRANSACTION, "current transaction is aborted, commands ignored until end of transaction block");
+        }
+        // (these have neither parameters nor columns)
+        if matches!(stmt, Statement::Begin { .. } | Statement::Commit { .. } | Statement::Rollback { .. } | Statement::Savepoint { .. } | Statement::Release { .. } | Statement::RollbackTo { .. }) {
+            return Ok((vec![], None));
         }
         // the client gave the oid alone
         let hints: Vec<Option<DataType>> = hints.iter().map(|h| if let Some(DataType::Enum(o)) = h { self.parameter_type(*o) } else { h.clone() }).collect();
@@ -3121,7 +3193,7 @@ impl Session {
                 let found = self.all_prepared().get(name).map(|p| (p.stmt.clone(), p.types.clone()));
                 if let Some((inner, types)) = found {
                     let hints: Vec<Option<DataType>> = types.into_iter().map(Some).collect();
-                    let (_, cols) = self.describe(&inner, &hints)?;
+                    let (_, cols) = self.describe_source(&inner, &hints)?;
                     return Ok((vec![], cols));
                 }
             }
@@ -3156,7 +3228,7 @@ impl Session {
     }
 
     /// A prepared statement and the values of its parameters
-    fn evaluate_params(&mut self, name: &str, args: &[Expr]) -> PgResult<(Statement, Vec<Datum>, Vec<Option<DataType>>)> {
+    fn evaluate_params(&mut self, name: &str, args: &[Expr]) -> PgResult<(Arc<Kept>, Vec<Datum>, Vec<Option<DataType>>)> {
         let found = self.all_prepared().get(name).map(|p| (p.stmt.clone(), p.types.clone()));
         let Some((inner, ptypes)) = found else {
             return pg_err!("26000", "prepared statement \"{name}\" does not exist");
@@ -3463,7 +3535,9 @@ impl Session {
                     })?;
                 }
                 let (ptypes, columns) = self.describe(inner, &hints)?;
-                self.store_prepared(name, inner, ptypes, columns, self.info.query.clone(), true);
+                let kept = Kept::new((**inner).clone());
+                kept.check_result(&(vec![], columns.clone()))?;
+                self.store_prepared(name, kept, ptypes, columns, self.info.query.clone(), true);
                 return Ok(ExecResult::command("PREPARE"));
             }
             Statement::Deallocate { name } => {
@@ -3479,15 +3553,16 @@ impl Session {
             }
             Statement::Execute { name, args } => {
                 let (inner, vals, types) = self.evaluate_params(name, args)?;
+                self.describe_source(&inner, &types)?;
                 self.planned(name);
-                return self.execute_stmt(&inner, &vals, &types);
+                return self.execute_source(&inner, &vals, &types);
             }
             Statement::Explain { options, stmt } if matches!(**stmt, Statement::Execute { .. }) => {
                 // ExplainExecuteQuery(): the plan for these parameter values
                 let Statement::Execute { name, args } = &**stmt else { unreachable!() };
                 let (inner, vals, types) = self.evaluate_params(name, args)?;
                 self.planned(name);
-                return self.execute_stmt(&Statement::Explain { options: options.clone(), stmt: Box::new(inner) }, &vals, &types);
+                return self.execute_stmt(&Statement::Explain { options: options.clone(), stmt: Box::new(inner.stmt.clone()) }, &vals, &types);
             }
             Statement::Begin { modes, .. } => {
                 if let Some(t) = &mut self.txn {
@@ -4077,28 +4152,51 @@ impl Session {
         info.in_block = !self.autocommit_stmt;
         let db = self.db.clone();
         let storage = &db.storage;
-        let cat = db.catalog(txn, &info)?;
+        let (cat, version) = db.catalog_and_version(txn, &info)?;
         self.identify(&cat);
         (info.me, info.user, info.settings) = (self.info.me, self.info.user.clone(), self.info.settings.clone());
-        let ps = self.planner_settings();
+        // one that is kept: it may have a plan
+        let source = self.source.clone().filter(|s| std::ptr::eq(&s.stmt, stmt)).zip(version.map(|v| self.state(v)));
+        let kept = source.as_ref().and_then(|(s, now)| s.ready(storage, now, param_types));
+        if let Some(r) = &kept {
+            for (table, mode) in &r.locks {
+                storage.lock_table(txn, *table, *mode)?;
+            }
+            if let Some(q) = &r.plan {
+                let ps = &self.planner_settings();
+                return Part { storage, cat: &cat, info: &info, params, param_types, ps, checked: true, client: Some(self.dest.as_ref()), rewritten: true, keep: None }.query(txn, q);
+            }
+        }
+        let mut ps = self.planner_settings();
+        ps.choices = kept.as_ref().map(|r| r.choices.clone());
         // (the data of a COPY comes with a statement that was made ready)
-        let ready = if matches!(stmt, Statement::CopyFromData { .. }) { None } else { Some(crate::resolve::ready(&cat, &info, stmt)?) };
-        let stmt = ready.as_ref().unwrap_or(stmt);
-        for (table, mode) in statement_locks(&cat, stmt) {
-            storage.lock_table(txn, table, mode)?;
+        let resolved = if kept.is_some() || matches!(stmt, Statement::CopyFromData { .. }) { None } else { Some(crate::resolve::ready(&cat, &info, stmt)?) };
+        let stmt = kept.as_ref().map(|r| &r.stmt).or(resolved.as_ref()).unwrap_or(stmt);
+        if kept.is_none() {
+            let locks = statement_locks(&cat, stmt);
+            for (table, mode) in &locks {
+                storage.lock_table(txn, *table, *mode)?;
+            }
+            if let Some((s, now)) = &source
+                && !matches!(stmt, Statement::Select(_))
+            {
+                s.keep(now.clone(), param_types, Ready::new(storage, stmt.clone(), locks, None));
+            }
         }
         if matches!(stmt, Statement::Lock { .. }) && self.autocommit_stmt {
             return pg_err!(code::NO_ACTIVE_SQL_TRANSACTION, "LOCK TABLE can only be used in transaction blocks");
         }
-        if let Some(r) = utility(&db, txn, &cat, &info, stmt, params, param_types, &mut self.ri) {
-            return r;
-        }
-        if let Some(r) = notes(storage, txn, &info, stmt) {
-            return r;
+        if source.is_none() {
+            if let Some(r) = utility(&db, txn, &cat, &info, stmt, params, param_types, &mut self.ri) {
+                return r;
+            }
+            if let Some(r) = notes(storage, txn, &info, stmt) {
+                return r;
+            }
         }
         // (what a query with data-modifying WITH queries gives has to wait)
         let client = stmt.with().is_none_or(|w| w.modifying().is_none()).then_some(self.dest.as_ref());
-        let part = Part { storage, cat: &cat, info: &info, params, param_types, ps: &ps, checked: false, client, rewritten: false };
+        let part = Part { storage, cat: &cat, info: &info, params, param_types, ps: &ps, checked: false, client, rewritten: false, keep: source.as_ref().filter(|_| stmt.with().is_none_or(|w| w.modifying().is_none())).map(|(s, now)| (&**s, now)) };
         match stmt {
             Statement::Reindex(s) => crate::reindex::exec(storage, txn, &cat, &info, s, !self.autocommit_stmt),
             Statement::Vacuum { vacuum, analyze, skip_locked, rels, only } => vacuum_stmt(storage, txn, &cat, &info, *vacuum, *analyze, *skip_locked, rels, only),
@@ -9743,13 +9841,15 @@ struct Part<'a> {
     client: Option<Option<&'a Dest>>,
     /// the rules have been applied
     rewritten: bool,
+    /// where the plan of the query can stay
+    keep: Option<(&'a Kept, &'a crate::plancache::State)>,
 }
 
 type Dest = std::cell::RefCell<Box<dyn crate::dest::DestReceiver>>;
 
 impl Part<'_> {
     fn run(&self, txn: &Txn, stmt: &Statement, ri: &mut crate::ri::RiState) -> PgResult<ExecResult> {
-        let Part { storage, cat, info, params, param_types, ps, checked, client, .. } = *self;
+        let Part { storage, cat, info, params, param_types, ps, checked, .. } = *self;
         match stmt {
             Statement::Insert(i) => insert(storage, txn, cat, info, i, params, param_types, ri).map_err(|e| crate::aclcat::censor(cat, info, e, &i.columns)),
             Statement::Update(u) => {
@@ -9765,31 +9865,40 @@ impl Part<'_> {
                 if !checked && s.with.as_ref().is_none_or(|w| w.outer.is_none() && w.modifying().is_none()) {
                     b.check_rights()?;
                 }
-                let q = optimizer::optimize_query(q, cat, ps);
-                let src = TxnRows { storage, txn, catalog: cat };
-                let ctx = ExecCtx::new(cat, &src, params, info);
-                let Some(client) = client else {
-                    let rows = exec_query(&q, &ctx, None)?;
-                    let tag = format!("SELECT {}", rows.len());
-                    return Ok(ExecResult { columns: Some(q.columns), rows, ..ExecResult::command(tag) });
-                };
-                let Some(dest) = client.filter(|_| src.ready_to_stream(&q).is_ok_and(|r| r)) else {
-                    let rows = crate::exec::stored(&q.plan, &ctx, None)?;
-                    let tag = format!("SELECT {}", rows.len());
-                    return Ok(ExecResult::of_store(q.columns, rows, tag));
-                };
-                let mut n = 0u64;
-                let (columns, unsettled) = crate::dest::described(&q.columns);
-                dest.borrow_mut().startup(&columns, vec![]);
-                crate::exec::for_each_row(&q, &ctx, &mut |mut r| {
-                    n += 1;
-                    unsettled.iter().for_each(|&i| crate::pgtype::settle(&mut r[i]));
-                    dest.borrow_mut().receive(r)
-                })?;
-                Ok(ExecResult { columns: Some(columns), streamed: true, ..ExecResult::command(format!("SELECT {n}")) })
+                let q = Arc::new(optimizer::optimize_query(q, cat, ps));
+                if let Some((source, now)) = self.keep {
+                    source.keep(now.clone(), param_types, Ready::new(storage, stmt.clone(), statement_locks(cat, stmt), Some(q.clone())));
+                }
+                self.query(txn, &q)
             }
             _ => pg_err!(code::INTERNAL_ERROR, "unexpected statement with a WITH clause"),
         }
+    }
+
+    /// Run a query that has a plan
+    fn query(&self, txn: &Txn, q: &Query) -> PgResult<ExecResult> {
+        let Part { storage, cat, info, params, client, .. } = *self;
+        let src = TxnRows { storage, txn, catalog: cat };
+        let ctx = ExecCtx::new(cat, &src, params, info);
+        let Some(client) = client else {
+            let rows = exec_query(q, &ctx, None)?;
+            let tag = format!("SELECT {}", rows.len());
+            return Ok(ExecResult { columns: Some(q.columns.clone()), rows, ..ExecResult::command(tag) });
+        };
+        let Some(dest) = client.filter(|_| src.ready_to_stream(q).is_ok_and(|r| r)) else {
+            let rows = crate::exec::stored(&q.plan, &ctx, None)?;
+            let tag = format!("SELECT {}", rows.len());
+            return Ok(ExecResult::of_store(q.columns.clone(), rows, tag));
+        };
+        let mut n = 0u64;
+        let (columns, unsettled) = crate::dest::described(&q.columns);
+        dest.borrow_mut().startup(&columns, vec![]);
+        crate::exec::for_each_row(q, &ctx, &mut |mut r| {
+            n += 1;
+            unsettled.iter().for_each(|&i| crate::pgtype::settle(&mut r[i]));
+            dest.borrow_mut().receive(r)
+        })?;
+        Ok(ExecResult { columns: Some(columns), streamed: true, ..ExecResult::command(format!("SELECT {n}")) })
     }
 
     /// A query, INSERT, UPDATE or DELETE. If its WITH clause has queries
@@ -9888,7 +9997,7 @@ impl Part<'_> {
             _ => "DELETE 0",
         };
         let mut result = ExecResult::command(tag);
-        let part = Part { checked: true, client: None, ..*self };
+        let part = Part { checked: true, client: None, keep: None, ..*self };
         let returns = main.and_then(|k| crate::rules::returning(&products[k].stmt)).is_some_and(|r| !r.is_empty());
         for (k, p) in products.into_iter().enumerate() {
             if k > 0 {
@@ -9954,7 +10063,7 @@ impl Part<'_> {
             *w = Some(WithClause { outer: Some(Box::new(outer)), ..own });
         }
         if let Some(columns) = parts.first[k].clone() {
-            let r = Part { client: None, checked: true, ..*self }.run(txn, &stmt, ri)?;
+            let r = Part { client: None, checked: true, keep: None, ..*self }.run(txn, &stmt, ri)?;
             parts.with.ctes[k].result = Some(crate::ast::CteResult { columns: Some(columns), rows: Some(Arc::new(r.rows)) });
             return Ok(());
         }

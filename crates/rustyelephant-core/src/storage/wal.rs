@@ -16,6 +16,7 @@ use crate::error::{PgError, PgResult};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum WalOp {
@@ -239,20 +240,98 @@ fn io_err(e: std::io::Error) -> PgError {
 }
 
 pub struct WalWriter {
-    file: File,
+    file: Arc<File>,
     pending: Vec<u8>,
     pub size: u64,
+    /// where the file begins in the log as a whole (a checkpoint begins a
+    /// new file)
+    start: u64,
     /// fsync on commit (synchronous_commit = on)
     pub sync: bool,
 }
 
+/// XLogFlush(): how far the log is on disk. Commits that come while one
+/// waits for the disk wait for the next time together, and one of them does
+/// it for all (group commit)
+#[derive(Default)]
+pub struct Synced {
+    state: Mutex<SyncState>,
+    cv: Condvar,
+}
+
+#[derive(Default)]
+struct SyncState {
+    /// what has been written to a file
+    written: u64,
+    done: u64,
+    busy: bool,
+    /// nobody knows what is on disk after a failure: it stays one until the
+    /// next checkpoint, which begins a new file
+    failed: Option<PgError>,
+}
+
+impl Synced {
+    fn lock(&self) -> MutexGuard<'_, SyncState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Wait until the log is on disk up to `to`; returns how far it is
+    pub fn wait(&self, file: &File, to: u64) -> PgResult<u64> {
+        let mut s = self.lock();
+        loop {
+            if s.done >= to {
+                return Ok(s.done);
+            }
+            if let Some(e) = &s.failed {
+                return Err(e.clone());
+            }
+            if s.busy {
+                s = self.cv.wait(s).unwrap_or_else(|p| p.into_inner());
+                continue;
+            }
+            s.busy = true;
+            let written = s.written;
+            drop(s);
+            let r = file.sync_data();
+            s = self.lock();
+            s.busy = false;
+            match r {
+                Ok(()) => s.done = s.done.max(written),
+                Err(e) => s.failed = Some(io_err(e)),
+            }
+            self.cv.notify_all();
+        }
+    }
+
+    /// The log before `at` is not needed any more: there is a checkpoint
+    pub fn begin(&self, at: u64) {
+        let mut s = self.lock();
+        (s.written, s.done, s.failed) = (at, at, None);
+        self.cv.notify_all();
+    }
+}
+
 impl WalWriter {
     /// Open for appending; anything after `valid_end` (a torn tail) is cut off.
-    pub fn open(path: &Path, valid_end: u64) -> PgResult<WalWriter> {
+    pub fn open(path: &Path, valid_end: u64, start: u64) -> PgResult<WalWriter> {
         let mut file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path).map_err(io_err)?;
         file.set_len(valid_end).map_err(io_err)?;
         file.seek(SeekFrom::Start(valid_end)).map_err(io_err)?;
-        Ok(WalWriter { file, pending: Vec::new(), size: valid_end, sync: true })
+        Ok(WalWriter { file: Arc::new(file), pending: Vec::new(), size: valid_end, start, sync: true })
+    }
+
+    /// The end of the log (GetXLogInsertRecPtr())
+    pub fn end(&self) -> u64 {
+        self.start + self.size
+    }
+
+    pub fn file(&self) -> Arc<File> {
+        self.file.clone()
+    }
+
+    /// A commit has been written: Synced::wait() is about it
+    pub fn written(&self, s: &Synced) {
+        s.lock().written = self.end();
     }
 
     /// Buffer a record (written out with the next flush).
@@ -263,8 +342,8 @@ impl WalWriter {
         self.pending.extend_from_slice(&b);
     }
 
-    /// A commit record, written at once; if that fails, nothing of it is
-    /// left
+    /// A commit record, written at once, but not synced; if that fails,
+    /// nothing of it is left
     pub fn commit(&mut self, oxid: Oxid, csn: u64, ops: &OpLog) -> PgResult<()> {
         self.flush(false)?;
         let mut p = vec![0; 8];
@@ -282,14 +361,14 @@ impl WalWriter {
             match &ops.pieces[..] {
                 [x] => {
                     p.extend_from_slice(x);
-                    self.file.write_all(&p)
+                    (&*self.file).write_all(&p)
                 }
-                many => std::iter::once(&p).chain(many).try_for_each(|x| self.file.write_all(x)),
+                many => std::iter::once(&p).chain(many).try_for_each(|x| (&*self.file).write_all(x)),
             }
         };
         if let Err(e) = write() {
             let _ = self.file.set_len(self.size);
-            let _ = self.file.seek(SeekFrom::Start(self.size));
+            let _ = (&*self.file).seek(SeekFrom::Start(self.size));
             return Err(io_err(e));
         }
         note(len + 8);
@@ -300,7 +379,7 @@ impl WalWriter {
     /// Write buffered records; with `durable` also fdatasync.
     pub fn flush(&mut self, durable: bool) -> PgResult<()> {
         if !self.pending.is_empty() {
-            self.file.write_all(&self.pending).map_err(io_err)?;
+            (&*self.file).write_all(&self.pending).map_err(io_err)?;
             self.pending.clear();
         }
         if durable && self.sync {
@@ -319,7 +398,7 @@ mod tests {
     #[test]
     fn commit_in_pieces() {
         let path = std::env::temp_dir().join(format!("re-wal-pieces-{}", std::process::id()));
-        let mut w = WalWriter::open(&path, 0).unwrap();
+        let mut w = WalWriter::open(&path, 0, 0).unwrap();
         let mut all = vec![];
         for n in [1, 3, 5000] {
             let mut log = OpLog::default();
@@ -361,7 +440,7 @@ mod tests {
             },
             WalRecord::Seq { tree: 16384, col: 0, value: 3 },
         ];
-        let mut w = WalWriter::open(&path, 0).unwrap();
+        let mut w = WalWriter::open(&path, 0, 0).unwrap();
         for r in &recs {
             w.append(r);
         }
