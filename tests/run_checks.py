@@ -109,6 +109,9 @@ class Runner:
             subprocess.run([*self.user, self.pg("initdb"), "-U", "postgres", "-A", "trust", "--no-sync", *locale, "-D", self.template], check=True, stdout=subprocess.DEVNULL, env=self.env)
             with open(os.path.join(self.template, "postgresql.conf"), "a") as f:
                 f.write(f"\nport = {REF}\nTimeZone = 'Europe/Madrid'\nfsync = off\n")
+                # (serializable_check takes more of these locks on a fast machine
+                # than PostgreSQL has room for by default)
+                f.write("max_pred_locks_per_transaction = 1024\n")
                 if not WINDOWS:
                     f.write("unix_socket_directories = '/tmp'\n")
         self.n = getattr(self, "n", 0) + 1
