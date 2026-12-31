@@ -76,6 +76,7 @@ pub mod optimizer;
 pub mod orderedset;
 pub mod parse_cte;
 pub mod partition;
+pub mod partmerge;
 pub mod partprune;
 pub mod parse_expr;
 pub mod parser;

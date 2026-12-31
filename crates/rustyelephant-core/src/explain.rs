@@ -399,12 +399,19 @@ struct Ex {
     limit: Option<(Option<Node>, Option<Node>)>,
     /// Append of tables: the columns of each, as in AppendPart::map
     maps: Option<Vec<Option<Vec<usize>>>>,
+    /// Append of joins: each table, its first column among `vars`, and how
+    /// many rows were expected in it, before and after its conditions
+    tables: Vec<(String, usize, f64, f64)>,
     /// Append below a set operation other than UNION ALL
     set_op: bool,
     /// the plan that a CTE Scan reads
     cte: Option<String>,
     /// an index scan for each row of the outer side
     looked_up: bool,
+    /// for so many, if that is known (Plan::IndexNestLoop)
+    loops: Option<f64>,
+    /// Append whose rows are in an order
+    ordered: bool,
     /// Memoize: the values it keeps rows for, and does it compare their
     /// bytes?
     cached: Vec<Node>,
@@ -523,6 +530,8 @@ struct Explainer<'a> {
     family: Option<(usize, String)>,
     /// the names of the parts of Append nodes
     part_names: HashSet<String>,
+    /// the sorts whose keys are in no target list
+    unlisted: HashSet<usize>,
     /// what the FROM items on the right side of a lateral join see
     lateral: Vec<Node>,
     /// the columns of the subqueries whose tests are being shown
@@ -664,11 +673,16 @@ fn nested_union(p: &Plan) -> Option<&Plan> {
 /// Those compute the expressions of the target list themselves
 /// (apply_scanjoin_target_to_paths()).
 fn partitions(p: &Plan) -> bool {
-    matches!(p, Plan::Append(a) if !a.steps.is_empty())
+    matches!(p, Plan::Append(a) if !a.steps.is_empty() || a.joined.is_some())
+}
+
+fn append_name(a: &crate::plan::Append) -> &'static str {
+    if a.merge { "Merge Append" } else { "Append" }
 }
 
 fn part_rel(p: &Plan) -> Option<&Arc<Rel>> {
     match p {
+        Plan::Sort { input, .. } => part_rel(input),
         Plan::SeqScan { rel, .. } | Plan::IndexScan { rel, .. } => Some(rel),
         Plan::Filter { input, .. } | Plan::OneTimeFilter { input, .. } => part_rel(input),
         _ => None,
@@ -690,6 +704,7 @@ impl<'a> Explainer<'a> {
             of_rules: false,
             family: None,
             part_names: HashSet::new(),
+            unlisted: HashSet::new(),
             lateral: vec![],
             subvalues: vec![],
             planned: vec![],
@@ -1116,6 +1131,20 @@ impl Explainer<'_> {
                 kept.extend(ctes.iter().map(|c| &c.query.plan));
                 self.name_level(input, kept);
             }
+            // (the partitions of one table come after those of another)
+            Plan::Append(a) if let Some(j) = &a.joined && j.groups => {
+                let mut all = Vec::new();
+                a.parts.iter().for_each(|p| crate::planner::scans(&p.plan, &mut all));
+                let rank = |r: &Rel| j.tables.iter().position(|t| t.0.alias == r.alias).unwrap_or(usize::MAX);
+                all.sort_by_key(|r| rank(r));
+                self.parts.extend(all.into_iter().cloned());
+            }
+            Plan::Append(a) if let Some(j) = &a.joined => {
+                j.tables.iter().for_each(|t| name(self, &t.0));
+                let mut all = Vec::new();
+                a.parts.iter().for_each(|p| crate::planner::scans(&p.plan, &mut all));
+                self.parts.extend(j.order.iter().filter_map(|i| all.get(*i).copied().cloned()));
+            }
             Plan::Append(a) => {
                 match &self.family {
                     Some((r, alias)) if *r == Arc::as_ptr(&a.rel) as usize => {
@@ -1125,7 +1154,13 @@ impl Explainer<'_> {
                     _ if a.parts.len() != 1 => name(self, &a.rel),
                     _ => {}
                 }
-                for p in &a.parts {
+                // (an Append in descending order reads them backward)
+                let place = |oid: u32| a.steps.first().and_then(|s| s.below.iter().flatten().position(|o| *o == oid));
+                let mut parts: Vec<&crate::plan::AppendPart> = a.parts.iter().collect();
+                if !a.order.is_empty() {
+                    parts.sort_by_key(|p| place(p.oid));
+                }
+                for p in parts {
                     if let Some(r) = part_rel(&p.plan) {
                         self.parts.push(r.clone());
                     }
@@ -1628,6 +1663,15 @@ impl Explainer<'_> {
         ex.join = Some(name);
     }
 
+    /// show_merge_append_keys()
+    fn append_order(&mut self, a: &crate::plan::Append, ex: &mut Ex, out: &[Node], env: &Env) {
+        ex.ordered = !a.order.is_empty();
+        if a.merge {
+            let keys = a.order.iter().map(|k| (self.expr(&k.expr, out, env), sort_options(k.desc, k.nulls_first))).collect();
+            ex.props.push(("Sort Key", Prop::Keys(keys)));
+        }
+    }
+
     /// The arms of a chain of UNION ALL
     fn append(&mut self, p: &Plan, env: &Env, out: &mut Vec<(Ex, Vec<Node>)>) {
         match p {
@@ -1651,6 +1695,11 @@ impl Explainer<'_> {
     fn plan(&mut self, p: &Plan, env: &Env) -> Shown {
         let shown = |ex: Ex, out: Vec<Node>| Shown { ex, out, pending: None, trimmed: false };
         match p {
+            Plan::NestLoop { left, right, method: Method::Merge(_), .. } => self.unlisted.extend([node_key(left), node_key(right)]),
+            Plan::Append(a) if !a.order.is_empty() => self.unlisted.extend(a.parts.iter().map(|p| node_key(&p.plan))),
+            _ => {}
+        }
+        match p {
             Plan::Result => shown(Ex::new("Result", p), vec![]),
             Plan::Values { rel, .. } if rel.cte => self.scan(p, "CTE Scan", "CTE Name", rel),
             Plan::Values { rel, .. } => self.scan(p, "Seq Scan", "Relation Name", rel),
@@ -1666,6 +1715,46 @@ impl Explainer<'_> {
                 s.out.push(self.const_node(&Datum::Oid(c.oid), None));
                 s
             }
+            // (its columns are called as in the first part)
+            Plan::Append(a) if a.joined.as_ref().is_some_and(|j| j.groups) => {
+                let (mut children, mut out) = (Vec::new(), Vec::new());
+                for c in &a.parts {
+                    let (ex, o) = self.child(&c.plan, env);
+                    children.push(ex);
+                    if out.is_empty() {
+                        out = o;
+                    }
+                }
+                let mut ex = Ex { children, projects: false, no_output: true, ..Ex::new(append_name(a), p) };
+                self.append_order(a, &mut ex, &out, env);
+                shown(ex, out)
+            }
+            Plan::Append(a) if let Some(j) = &a.joined => {
+                let mut children = Vec::new();
+                for c in &a.parts {
+                    let (ex, _) = self.child(&c.plan, env);
+                    children.push(ex);
+                }
+                let first = self.vars.len();
+                let mut tables = Vec::new();
+                for (rel, tuples, rows) in &j.tables {
+                    tables.push((rel.name.clone(), self.vars.len(), *tuples, *rows));
+                    self.relation(rel);
+                    self.vars.push((String::new(), "tableoid".into()));
+                }
+                let places: Vec<usize> = j.columns.iter().map(|(t, c)| tables[*t].1 + c).collect();
+                let out: Vec<Node> = places.iter().zip(&a.rel.cols).map(|(at, c)| Node::Var { index: *at, levels_up: 0, ty: c.1.clone() }).collect();
+                let map = |p: &crate::plan::AppendPart| {
+                    let mut m = vec![usize::MAX; self.vars.len() - first];
+                    places.iter().enumerate().for_each(|(i, at)| m[at - first] = p.map.as_ref().map_or(i, |x| x[i]));
+                    Some(m)
+                };
+                let maps = Some(a.parts.iter().map(map).collect());
+                let vars = Some((first, self.vars.len() - first));
+                let mut ex = Ex { children, projects: false, maps, vars, tables, ..Ex::new(append_name(a), p) };
+                self.append_order(a, &mut ex, &out, env);
+                shown(ex, out)
+            }
             Plan::Append(a) => {
                 let mut parts = Vec::new();
                 for c in &a.parts {
@@ -1673,14 +1762,24 @@ impl Explainer<'_> {
                     parts.push(ex);
                 }
                 let (_, mut out) = self.relation(&a.rel);
+                // (what reads a partition that has partitions itself is
+                // shown with the first of these)
+                if a.within
+                    && let Some(r) = a.parts.first().and_then(|p| part_rel(&p.plan))
+                {
+                    let name = self.named.get(&(Arc::as_ptr(r) as usize)).cloned().unwrap_or_default();
+                    let n = self.vars.len();
+                    self.vars[n - out.len()..].iter_mut().for_each(|v| v.0 = name.clone());
+                }
                 let columns = out.clone();
                 let base = self.vars.len();
                 self.vars.push((String::new(), "tableoid".into()));
                 out.push(Node::Var { index: base, levels_up: 0, ty: DataType::Oid });
-                let mut ex = Ex { children: parts, projects: false, ..Ex::new("Append", p) };
+                let mut ex = Ex { children: parts, projects: false, ..Ex::new(append_name(a), p) };
                 ex.columns(&columns);
                 ex.table = Some(a.rel.name.clone());
                 ex.maps = Some(a.parts.iter().map(|c| c.map.clone()).collect());
+                self.append_order(a, &mut ex, &out, env);
                 if a.removed > 0 {
                     ex.props.push(("Subplans Removed", Prop::Text(a.removed.to_string())));
                 }
@@ -1901,7 +2000,20 @@ impl Explainer<'_> {
                         .map(|c| {
                             let n = self.expr(c, &out, env);
                             let BExpr::Cmp { left: a, .. } = c else { return n };
-                            Self::commute(n, a.columns_used().is_some_and(|v| v.iter().all(|&i| i < lw)))
+                            let mut n = Self::commute(n, a.columns_used().is_some_and(|v| v.iter().all(|&i| i < lw)));
+                            // (computed below, for the sort)
+                            let sorted = |p: &Plan, e: &BExpr| matches!(p, Plan::Sort { keys, .. } if !matches!(e, BExpr::Column(_)) && keys.iter().any(|k| k.expr == *e));
+                            let k = crate::exec::hash_keys(c, lw).unwrap_or_default();
+                            if let (Node::OpExpr { args, .. }, [(a, b)]) = (&mut n, &k[..]) {
+                                for (i, (p, e)) in [(&**left, a), (&**right, b)].into_iter().enumerate() {
+                                    if sorted(p, e)
+                                        && let Some(x) = args.get_mut(i)
+                                    {
+                                        *x = below(x.clone());
+                                    }
+                                }
+                            }
+                            n
                         })
                         .collect();
                     ex.props.push(("Merge Cond", Prop::Upper(conds)));
@@ -1949,7 +2061,7 @@ impl Explainer<'_> {
                 ex.tlist = method.tlist().as_ref().map(|t| t.to_vec());
                 shown(ex, out)
             }
-            Plan::IndexNestLoop { join, left, table, index, keys, lower, upper, search, own, memo, qual, rel, bitmap, unique, tlist, only, .. } => {
+            Plan::IndexNestLoop { join, left, table, index, keys, lower, upper, search, own, memo, qual, rel, bitmap, unique, tlist, only, loops, .. } => {
                 let (mut l, lout) = self.child(left, env);
                 let (mut below_sort, mut lx) = (&**left, &mut l);
                 while let Plan::Sort { input, .. } = below_sort {
@@ -2045,6 +2157,7 @@ impl Explainer<'_> {
                 inner.ex.scan_key = inner_key;
                 inner.ex.children.iter_mut().for_each(|c| c.scan_key = inner_key);
                 inner.ex.looked_up = true;
+                inner.ex.loops = *loops;
                 inner.ex.children.iter_mut().for_each(|c| c.key = inner_key);
                 self.take_subs(&mut inner.ex);
                 inner.ex.output = inner.out;
@@ -2195,10 +2308,17 @@ impl Explainer<'_> {
             }
             Plan::Sort { input, keys, presorted, .. } => {
                 let (c, out) = self.child(input, env);
-                let ks: Vec<(Node, String)> = keys.iter().map(|k| (self.expr(&k.expr, &out, env), sort_options(k.desc, k.nulls_first))).collect();
+                // (the keys of a merge join or Merge Append that are no columns
+                // are computed below, but no target list has them)
+                let computed = self.unlisted.contains(&node_key(p)) && keys.iter().any(|k| !matches!(k.expr, BExpr::Column(_)));
+                let one = |this: &mut Self, k: &SortKey| {
+                    let n = this.expr(&k.expr, &out, env);
+                    if computed && !matches!(k.expr, BExpr::Column(_)) { below(n) } else { n }
+                };
+                let ks: Vec<(Node, String)> = keys.iter().map(|k| (one(self, k), sort_options(k.desc, k.nulls_first))).collect();
                 // (without their directions)
                 let first = ks[..*presorted].iter().map(|k| (k.0.clone(), String::new())).collect();
-                let mut ex = Ex { children: vec![c], projects: false, props: vec![("Sort Key", Prop::Keys(ks))], ..Ex::new(if *presorted > 0 { "Incremental Sort" } else { "Sort" }, p) };
+                let mut ex = Ex { children: vec![c], projects: false, for_aggregates: computed, props: vec![("Sort Key", Prop::Keys(ks))], ..Ex::new(if *presorted > 0 { "Incremental Sort" } else { "Sort" }, p) };
                 if *presorted > 0 {
                     ex.props.push(("Presorted Key", Prop::Keys(first)));
                 }

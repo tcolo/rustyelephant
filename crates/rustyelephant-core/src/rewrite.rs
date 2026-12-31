@@ -496,7 +496,7 @@ impl Target<'_> {
         let rel = Arc::new(Rel { alias: self.alias.clone(), name: t.name.clone(), system: false, cte: false, cols: crate::conflict::columns(t), barrier: false, pulled: 0, virt: None, keep: None, tlist: None, rule: false });
         if only {
             // a partitioned table alone has no rows
-            self.family = Some(Append { parts: vec![], rel, tag: Tag::Key, steps: vec![], removed: 0 });
+            self.family = Some(Append { parts: vec![], rel, tag: Tag::Key, steps: vec![], removed: 0, joined: None, order: vec![], merge: false, within: false });
             return Ok(());
         }
         if let Plan::Append(a) = crate::analyze::expand(cat, info, t, &rel, Tag::Key)? {
@@ -776,6 +776,7 @@ pub(crate) fn rewrite_plans(p: &Plan, depth: usize, leaf: &Leaf, node: &Node) ->
             let mut a = a.clone();
             a.parts.iter_mut().for_each(|p| p.plan = rewrite_plans(&p.plan, depth, leaf, node));
             a.steps.iter_mut().for_each(|s| s.quals = es(&s.quals));
+            a.order.iter_mut().for_each(|k| k.expr = e(&k.expr));
             Plan::Append(a)
         }
         Plan::SubqueryScan { query, rel } => {
@@ -843,7 +844,7 @@ pub(crate) fn rewrite_plans(p: &Plan, depth: usize, leaf: &Leaf, node: &Node) ->
             let ranges = ranges.iter().map(|r| KeyRangeExpr { prefix: es(&r.prefix), lower: bound(&r.lower), upper: bound(&r.upper), not_null: r.not_null, nulls: r.nulls, checks: r.checks.iter().map(|c| CheckExpr { values: es(&c.values), ..c.clone() }).collect(), search: r.search.iter().map(|s| crate::gist::SearchExpr { value: e(&s.value), ..s.clone() }).collect() }).collect();
             Plan::IndexScan { table: table.clone(), index: index.clone(), ranges, rel: rel.clone(), order: *order, only: *only }
         }
-        Plan::IndexNestLoop { join, left, table, index, keys, lower, upper, search, own, memo, qual, left_width, right_width, rel, bitmap, unique, tlist, only } => Plan::IndexNestLoop {
+        Plan::IndexNestLoop { join, left, table, index, keys, lower, upper, search, own, memo, qual, left_width, right_width, rel, bitmap, unique, tlist, only, loops } => Plan::IndexNestLoop {
             join: *join,
             left: b(left),
             table: table.clone(),
@@ -862,6 +863,7 @@ pub(crate) fn rewrite_plans(p: &Plan, depth: usize, leaf: &Leaf, node: &Node) ->
             unique: *unique,
             tlist: tlist.clone(),
             only: *only,
+            loops: *loops,
         },
     }
 }

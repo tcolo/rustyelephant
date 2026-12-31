@@ -493,7 +493,7 @@ fn load_bound(cat: &Catalog, info: &SessionInfo, key: &[KeyPart], spec: &BoundSp
 
 /// partition_rbound_cmp() of two bounds, `lower`: the sides they are. Not
 /// 0: 1 + the place where they differ, with the sign of the comparison
-fn cmp_bounds(a: &[RangeDatum], a_lower: bool, b: &[RangeDatum], b_lower: bool) -> i32 {
+pub(crate) fn cmp_bounds(a: &[RangeDatum], a_lower: bool, b: &[RangeDatum], b_lower: bool) -> i32 {
     for (k, (x, y)) in a.iter().zip(b).enumerate() {
         let c = cmp_datum(x, y);
         if c != Ordering::Equal {

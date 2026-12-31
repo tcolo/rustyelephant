@@ -110,6 +110,7 @@ fn plan(p: &mut Plan, need: &Need) {
         }
         Plan::Append(a) => {
             let width = a.rel.cols.len();
+            let need = &and(need, a.order.iter().map(|k| &k.expr));
             for p in &mut a.parts {
                 let below = need.as_ref().map(|n| {
                     let c = n.iter().filter(|c| **c < width).map(|c| p.map.as_ref().map_or(*c, |m| m[*c]));

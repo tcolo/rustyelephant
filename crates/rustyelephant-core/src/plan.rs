@@ -513,6 +513,9 @@ pub enum Plan {
         tlist: Tlist,
         /// an index-only scan: see `Plan::IndexScan`
         only: bool,
+        /// how many times it is planned to look (None: as many as rows are
+        /// expected of the relations whose values it takes)
+        loops: Option<f64>,
     },
 }
 
@@ -655,6 +658,30 @@ pub struct Append {
     pub steps: Vec<PruneStep>,
     /// parts that were left out when the values of the conditions were known
     pub removed: usize,
+    /// not of a table: joins of the partitions of several
+    pub joined: Option<Box<Joined>>,
+    /// the order of its rows, which each part has
+    pub order: Vec<SortKey>,
+    /// MergeAppend: the parts are merged (otherwise the rows of a part all
+    /// come before those of the next one)
+    pub merge: bool,
+    /// of a partition that has partitions itself, below another Append
+    pub within: bool,
+}
+
+/// The tables of a partitionwise join
+#[derive(Debug, Clone, PartialEq)]
+pub struct Joined {
+    /// the tables that the query names, and how many rows were expected in
+    /// each, before and after its conditions
+    pub tables: Vec<(std::sync::Arc<Rel>, f64, f64)>,
+    /// the columns of the rows: of which table, and which one there
+    pub columns: Vec<(usize, usize)>,
+    /// the order of the scans in the parts (planner::scans()) by their
+    /// place in the range table
+    pub order: Vec<usize>,
+    /// not joins of the partitions, but the groups of each
+    pub groups: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
