@@ -24,6 +24,7 @@ struct SubCost {
 }
 
 /// The outer side of a nested loop that reads an index for each of its rows
+#[derive(Clone)]
 struct Outer {
     loops: f64,
     /// the rows of the outer side
@@ -343,6 +344,9 @@ impl<'a> Coster<'a> {
                 seen.push(n);
                 new
             });
+            if ex.partitioned {
+                ex.computed = w.iter().filter(|n| !matches!(n, Node::Var { .. } | Node::Below(_) | Node::Const { .. }) && !seen.contains(n)).cloned().collect();
+            }
             // what the node above only sorts or groups by
             if ex.projects && ex.sname != "Subquery Scan" {
                 target.extend(w.iter().filter(|n| !matches!(n, Node::Var { .. }) && !seen.contains(n)).cloned());
@@ -468,7 +472,7 @@ impl<'a> Coster<'a> {
         let conf = self.conf.clone();
         match ex.sname {
             "Nested Loop" | "Hash Join" | "Merge Join" => return self.join(ex, target, need),
-            "Append" | "Merge Append" => return self.append(ex, target, need, limit),
+            "Append" | "Merge Append" => return self.append(ex, target, need, limit, outer),
             "Seq Scan" | "Index Scan" | "Index Only Scan" | "Bitmap Heap Scan" if ex.table.is_some() => return self.scan(ex, target, outer),
             _ => {}
         }
@@ -853,7 +857,7 @@ impl<'a> Coster<'a> {
         [rel].into()
     }
 
-    fn append(&mut self, ex: &mut Ex, target: &[Node], need: &[Node], limit: f64) -> Rels {
+    fn append(&mut self, ex: &mut Ex, target: &[Node], need: &[Node], limit: f64, outer: Option<&Outer>) -> Rels {
         let conf = self.conf.clone();
         let mut out = Cost::default();
         let mut bytes = 0.0;
@@ -866,7 +870,8 @@ impl<'a> Coster<'a> {
                 }
                 _ => None,
             };
-            let rels = self.visit(c, want.as_deref(), if ex.ordered { limit } else { 0.0 }, None);
+            let looked = outer.map(|o| Outer { loops: c.loops.unwrap_or(1.0), ..o.clone() });
+            let rels = self.visit(c, want.as_deref(), if ex.ordered { limit } else { 0.0 }, looked.as_ref());
             if ex.maps.is_some() && ex.tables.is_empty() {
                 if self.changes {
                     c.junk += 4;
@@ -875,6 +880,12 @@ impl<'a> Coster<'a> {
                 // (the parent's tableoid is computed in each part)
                 c.cost.width += target.iter().filter(|t| matches!(t, Node::Var { index, .. } if ex.vars.is_some_and(|v| *index == v.0 + v.1))).count() as i32 * 4;
                 own.tuples += rels.iter().map(|r| self.est.rels[*r].tuples).sum::<f64>();
+            }
+            if !ex.computed.is_empty() {
+                let q = self.exprs(&ex.computed);
+                c.cost.startup += q.startup;
+                c.cost.total += q.startup + q.per_tuple * c.cost.rows;
+                c.cost.width += self.width(&ex.computed);
             }
             if k == 0 || ex.ordered {
                 out.startup += c.cost.startup;
@@ -1168,7 +1179,8 @@ impl<'a> Coster<'a> {
         if let Some(o) = &outer {
             let r = if memo { &r.children[0] } else { &*r };
             let conds = if r.sname == "Bitmap Heap Scan" { prop(&r.children[0], "Index Cond") } else { prop(r, "Index Cond") };
-            for c in conds.into_iter().chain(&r.filter) {
+            let conds: Vec<&Node> = if r.given.is_empty() { conds.into_iter().chain(&r.filter).collect() } else { r.given.iter().collect() };
+            for c in conds {
                 let mut vars = Vec::new();
                 norm(c).map(&mut |x| {
                     if let Node::Var { .. } = x {
@@ -1193,8 +1205,14 @@ impl<'a> Coster<'a> {
             inner_rows = self.est.rels[*rrels.first().expect("a table")].rows;
             let r = if memo { &r.children[0] } else { &*r };
             let conds = if r.sname == "Bitmap Heap Scan" { prop(&r.children[0], "Index Cond") } else { prop(r, "Index Cond") };
-            let n = conds.len();
-            for (i, c) in conds.into_iter().chain(&r.filter).enumerate() {
+            // (of an Append: the conditions of the join itself)
+            let n = if r.given.is_empty() { conds.len() } else { 0 };
+            if !r.given.is_empty() {
+                inner_rows = r.given_rows;
+                rrels.iter().for_each(|i| self.est.rels[*i].rows = inner_rows);
+            }
+            let conds: Vec<&Node> = if r.given.is_empty() { conds.into_iter().chain(&r.filter).collect() } else { r.given.iter().collect() };
+            for (i, c) in conds.into_iter().enumerate() {
                 let c = norm(c);
                 if !self.est.relids(&c).is_disjoint(&o.rels) {
                     unindexed |= i >= n;

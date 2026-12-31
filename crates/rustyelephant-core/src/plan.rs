@@ -517,6 +517,9 @@ pub enum Plan {
         /// expected of the relations whose values it takes)
         loops: Option<f64>,
     },
+    /// The same for a table with partitions: an Append for each row of the
+    /// left side
+    PartNestLoop(Box<PartNestLoop>),
 }
 
 /// A query of WITH that is not made a part of the one that reads it
@@ -645,6 +648,32 @@ pub enum Tag {
     Oid,
     /// this, and its key there, as a record
     Key,
+}
+
+/// `Plan::PartNestLoop`
+#[derive(Debug, Clone, PartialEq)]
+pub struct PartNestLoop {
+    pub join: JoinType,
+    pub left: Plan,
+    /// a query of its own: the row of the left side is that of the query
+    /// above
+    pub right: Query,
+    /// what the right side found is kept for rows with the same values
+    pub memo: Option<std::sync::Arc<Memo>>,
+    /// the conditions of the join that the partitions check, over the
+    /// joined row
+    pub given: Option<BExpr>,
+    /// and the others
+    pub qual: Option<BExpr>,
+    pub left_width: usize,
+    pub right_width: usize,
+    /// an outer row has a match at most
+    pub unique: bool,
+    pub tlist: Tlist,
+    /// how many times it is planned to read each part
+    pub loops: Vec<f64>,
+    /// how many rows of the table are expected without those conditions
+    pub rows: f64,
 }
 
 /// Append, and what expand_inherited_rtentry() and partprune.c know of it

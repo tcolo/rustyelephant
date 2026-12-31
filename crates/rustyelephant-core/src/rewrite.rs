@@ -731,6 +731,16 @@ fn sink(e: &BExpr, by: usize) -> BExpr {
     })
 }
 
+/// An expression one query level further down: `f` says what its columns are
+/// there
+pub(crate) fn below(e: &BExpr, f: &dyn Fn(usize) -> BExpr) -> BExpr {
+    rewrite(e, 0, &|x, depth| match x {
+        BExpr::Column(i) if depth == 0 => Some(f(*i)),
+        BExpr::OuterColumn { levels_up, index } if *levels_up > depth => Some(BExpr::OuterColumn { levels_up: levels_up + 1, index: *index }),
+        _ => None,
+    })
+}
+
 fn rewrite(e: &BExpr, depth: usize, leaf: &Leaf) -> BExpr {
     rewrite_all(e, depth, leaf, &|_, _| None)
 }
@@ -752,7 +762,7 @@ fn rewrite_all(e: &BExpr, depth: usize, leaf: &Leaf, node: &Node) -> BExpr {
 }
 
 /// The plan of an analyzed (not yet optimized) subquery
-fn rewrite_plan(p: &Plan, depth: usize, leaf: &Leaf) -> Plan {
+pub(crate) fn rewrite_plan(p: &Plan, depth: usize, leaf: &Leaf) -> Plan {
     rewrite_plans(p, depth, leaf, &|_, _| None)
 }
 
@@ -844,6 +854,16 @@ pub(crate) fn rewrite_plans(p: &Plan, depth: usize, leaf: &Leaf, node: &Node) ->
             let ranges = ranges.iter().map(|r| KeyRangeExpr { prefix: es(&r.prefix), lower: bound(&r.lower), upper: bound(&r.upper), not_null: r.not_null, nulls: r.nulls, checks: r.checks.iter().map(|c| CheckExpr { values: es(&c.values), ..c.clone() }).collect(), search: r.search.iter().map(|s| crate::gist::SearchExpr { value: e(&s.value), ..s.clone() }).collect() }).collect();
             Plan::IndexScan { table: table.clone(), index: index.clone(), ranges, rel: rel.clone(), order: *order, only: *only }
         }
+        Plan::PartNestLoop(j) => Plan::PartNestLoop(Box::new(crate::plan::PartNestLoop {
+            left: rewrite_plans(&j.left, depth, leaf, node),
+            right: Query { plan: rewrite_plans(&j.right.plan, depth + 1, leaf, node), columns: j.right.columns.clone() },
+            memo: j.memo.as_ref().map(|m| Arc::new(Memo { keys: es(&m.keys), ..(**m).clone() })),
+            given: j.given.as_ref().map(e),
+            qual: j.qual.as_ref().map(e),
+            tlist: j.tlist.clone(),
+            loops: j.loops.clone(),
+            ..**j
+        })),
         Plan::IndexNestLoop { join, left, table, index, keys, lower, upper, search, own, memo, qual, left_width, right_width, rel, bitmap, unique, tlist, only, loops } => Plan::IndexNestLoop {
             join: *join,
             left: b(left),

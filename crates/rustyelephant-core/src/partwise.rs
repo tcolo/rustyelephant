@@ -57,6 +57,41 @@ struct Segment {
     rel: Option<Rc<Rel>>,
 }
 
+/// A partitioned table that is read by values of other relations: a path of
+/// an Append with parameters
+pub(super) struct Spread {
+    pub leaf: usize,
+    /// the conditions of the join that its parts check (ppi_clauses)
+    pub all: Vec<Rc<Clause>>,
+    /// by the planner of each
+    parts: Vec<(Vec<usize>, Part)>,
+    pub cost: Cost,
+    pub disabled: u32,
+}
+
+/// The scan of one part: by an index of these or as a whole
+#[derive(Clone)]
+struct Part {
+    index: Option<(usize, ScanOrder)>,
+    loops: f64,
+    cost: Cost,
+    disabled: u32,
+}
+
+/// create_join_clause(): what follows from an equivalence class is made
+/// anew for a partition. Its column comes first if an index has it (`own`),
+/// otherwise last
+fn turned(c: &Rc<Clause>, leaf: usize, own: bool) -> Rc<Clause> {
+    match (&c.expr, &c.node, c.sides) {
+        (BExpr::Cmp { op: CmpOp::Eq, left, right }, Node::OpExpr { .. }, Some(s)) if (if own { s.right } else { s.left }) == bit(leaf) && s.left_class == s.right_class => {
+            let expr = BExpr::Cmp { op: CmpOp::Eq, left: right.clone(), right: left.clone() };
+            let sides = Some(Sides { left: s.right, right: s.left, left_class: s.right_class, right_class: s.left_class });
+            Rc::new(Clause { node: c.node.clone(), expr, rels: c.rels, required: c.required, sides, delayed: c.delayed, pushed: c.pushed, cost: c.cost })
+        }
+        _ => c.clone(),
+    }
+}
+
 /// The type by which a partition key is compared (partopcintype)
 fn key_type(t: &DataType) -> DataType {
     match t {
@@ -169,6 +204,10 @@ pub fn scans<'p>(p: &'p Plan, out: &mut Vec<&'p Arc<crate::plan::Rel>>) {
         Plan::NestLoop { left, right, .. } => {
             scans(left, out);
             scans(right, out);
+        }
+        Plan::PartNestLoop(j) => {
+            scans(&j.left, out);
+            scans(&j.right.plan, out);
         }
         Plan::Append(a) => {
             match &a.joined {
@@ -345,13 +384,20 @@ impl<'a> Planner<'a> {
             columns += room.max(more);
         }
         let n = leaves.len();
+        // (the columns of the others, by which it is looked up)
+        let mut types = vec![DataType::Text; columns];
+        for (c, e) in origin.iter().enumerate() {
+            if let (BExpr::Column(x), Some(t)) = (e, self.types.get(c)) {
+                types[*x] = t.clone();
+            }
+        }
         let new = |e: &BExpr| substitute(e, &origin);
         let classes: Vec<Class> = self.classes.iter().map(|c| Class { members: c.members.iter().map(|m| (new(&m.0), m.1)).collect(), sources: c.sources.iter().map(new).collect(), constant: c.constant.clone(), below: c.below, merged: c.merged, never: c.never }).collect();
         let planner = Planner {
             cat: self.cat,
             s: self.s,
             conf: self.conf.clone(),
-            types: vec![DataType::Text; columns],
+            types,
             est: Estimator { rels: vec![RelInfo::default(); n], ..Default::default() },
             tables: vec![None; n],
             scans: (0..n).map(|_| None).collect(),
@@ -430,6 +476,264 @@ impl<'a> Planner<'a> {
     /// build_child_join_reltarget()
     fn tlist_below(&self, kid: &Planner, rels: Rels) -> Vec<usize> {
         self.tlists.get(&rels).into_iter().flatten().filter_map(|c| if let BExpr::Column(n) = kid.origin[*c] { Some(n) } else { None }).collect()
+    }
+
+    // ------------------------------------------------------------------
+    // allpaths.c: an Append whose parts take values of other relations
+    // ------------------------------------------------------------------
+
+    /// The planner that a path is of
+    fn at(&self, route: &[usize]) -> &Planner<'a> {
+        route.iter().fold(self, |p, k| &p.kids[*k].planner)
+    }
+
+    /// The partitions of a leaf, each with the planner that has it and with
+    /// the conditions of a join as they are there. False: not all can be
+    /// scanned
+    fn reach(&mut self, leaf: usize, on: &[Rc<Clause>], route: &mut Vec<usize>, out: &mut Vec<(Vec<usize>, Vec<Rc<Clause>>)>) -> bool {
+        if self.scans[leaf].is_some() {
+            out.push((route.clone(), on.to_vec()));
+            return true;
+        }
+        let Some(s) = &self.sources[leaf] else { return false };
+        let there: Vec<usize> = match s.append.steps.first() {
+            Some(t) => (0..t.below.len()).filter(|j| t.below[*j].iter().any(|o| s.live.contains(o))).collect(),
+            None => (0..s.append.parts.len()).filter(|j| s.live.contains(&s.append.parts[*j].oid)).collect(),
+        };
+        for j in there {
+            let mut kids = std::mem::take(&mut self.kids);
+            let k = self.kid_with(&mut kids, &[(leaf, j)]);
+            self.kids = kids;
+            if self.kids[k].base[leaf].as_ref().is_none_or(|r| r.is_dummy()) {
+                continue;
+            }
+            let kid = &mut self.kids[k].planner;
+            let there: Vec<Rc<Clause>> = on
+                .iter()
+                .map(|c| {
+                    let c = turned(c, leaf, true);
+                    let expr = substitute(&c.expr, &kid.origin);
+                    Rc::new(Clause { node: kid.node(&expr), expr, rels: c.rels, required: c.required, sides: c.sides, delayed: c.delayed, pushed: c.pushed, cost: c.cost })
+                })
+                .collect();
+            route.push(k);
+            let all = kid.reach(leaf, &there, route, out);
+            route.pop();
+            if !all {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// add_paths_to_append_rel(): for each set of relations whose values a
+    /// path of a partition takes, a path that takes these for all of them.
+    /// `with`: only those that use this condition
+    pub(super) fn spreads(&mut self, inner: Rels, outer: Rels, on: &[Rc<Clause>], with: Option<&Rc<Clause>>) -> Vec<Rc<Spread>> {
+        if inner.count_ones() != 1 {
+            return vec![];
+        }
+        let leaf = inner.trailing_zeros() as usize;
+        let Some(s) = &self.sources[leaf] else { return vec![] };
+        let indexed = |p: &AppendPart| matches!(&p.plan, Plan::SeqScan { table, .. } if self.cat.scanned(table).is_some_and(|t| t.pk_columns().is_some() || !t.indexes.is_empty()));
+        if !on.iter().any(|q| q.rels & inner != 0 && q.rels & outer != 0) || !s.append.parts.iter().any(|p| s.live.contains(&p.oid) && indexed(p)) || s.quals.iter().any(optimizer::has_sublink) {
+            return vec![];
+        }
+        let mut parts = Vec::new();
+        if !self.reach(leaf, on, &mut vec![], &mut parts) || parts.is_empty() {
+            return vec![];
+        }
+        let looks: Vec<Vec<Rc<Look>>> = parts.iter().map(|(route, on)| {
+            // (what a BitmapOr would have to find is left out)
+            let mut looks = self.at(route).lookups(inner, outer, on);
+            looks.retain(|l| l.keys.len() == 1 || l.listed());
+            looks
+        }).collect();
+        let place = |on: &[Rc<Clause>], q: &Rc<Clause>| on.iter().position(|x| Rc::ptr_eq(x, q));
+        let with = with.and_then(|q| place(on, q));
+        let mut sets: Vec<Rels> = Vec::new();
+        for (l, (_, on)) in looks.iter().zip(&parts).flat_map(|(l, p)| l.iter().map(move |l| (l, p))) {
+            if !sets.contains(&l.from) && with.is_none_or(|w| l.used.iter().any(|u| Rc::ptr_eq(u, &on[w]))) {
+                sets.push(l.from);
+            }
+        }
+        let mut out = Vec::new();
+        for from in sets {
+            let those: Vec<usize> = (0..on.len()).filter(|i| on[*i].rels & inner != 0 && within(on[*i].rels, inner | from) && !has_volatile(&on[*i].expr)).collect();
+            if those.iter().any(|i| optimizer::has_sublink(&on[*i].expr)) {
+                continue;
+            }
+            let of = |(k, (route, there)): (usize, &(Vec<usize>, Vec<Rc<Clause>>))| {
+                let all: Vec<Rc<Clause>> = those.iter().map(|i| there[*i].clone()).collect();
+                (route.clone(), self.at(route).cheapest_part(leaf, from, &all, &looks[k]))
+            };
+            let parts: Vec<(Vec<usize>, Part)> = parts.iter().enumerate().map(of).collect();
+            let mut cost = Cost { startup: parts[0].1.cost.startup, width: self.width(inner), ..Default::default() };
+            for (_, p) in &parts {
+                cost.total += p.cost.total;
+                cost.rows += p.cost.rows;
+            }
+            if parts.len() > 1 {
+                cost.total += self.conf.cpu_tuple * 0.5 * cost.rows;
+            }
+            let disabled = parts.iter().map(|p| p.1.disabled).sum();
+            out.push(Rc::new(Spread { leaf, all: those.iter().map(|i| on[*i].clone()).collect(), parts, cost, disabled }));
+        }
+        out
+    }
+
+    /// get_cheapest_parameterized_child_path()
+    fn cheapest_part(&self, leaf: usize, from: Rels, all: &[Rc<Clause>], looks: &[Rc<Look>]) -> Part {
+        let most = self.est.rels[leaf].rows;
+        let before = |a: &Part, b: &Part| (a.disabled, a.cost.total) < (b.disabled, b.cost.total);
+        // what it costs with the values that it takes already
+        let mut paths: Vec<(Part, Option<Rc<Look>>)> = Vec::new();
+        for l in looks.iter().filter(|l| within(l.from, from)) {
+            let loops = self.loop_count(l);
+            let (cost, bitmap, disabled) = self.look_cost(l, &l.all, loops, most, None);
+            paths.push((Part { index: Some((l.index, if bitmap { ScanOrder::Table } else { ScanOrder::Forward })), loops, cost, disabled }, Some(l.clone())));
+        }
+        paths.push((self.with_conditions(leaf, None, &[]), None));
+        for i in 0..self.scans[leaf].as_ref().expect("a table").choices.len() {
+            for order in [ScanOrder::Forward, ScanOrder::Table] {
+                paths.extend(self.plain_path(leaf, i, order).then(|| (self.with_conditions(leaf, Some((i, order)), &[]), None)));
+            }
+        }
+        paths.sort_by(|a, b| (a.0.disabled, a.0.cost.total).partial_cmp(&(b.0.disabled, b.0.cost.total)).unwrap_or(std::cmp::Ordering::Equal));
+        if let (p, Some(l)) = &paths[0]
+            && l.from == from
+        {
+            return p.clone();
+        }
+        let mut best: Option<Part> = None;
+        for (p, l) in paths {
+            if best.as_ref().is_some_and(|b| !before(&p, b)) {
+                continue;
+            }
+            // reparameterize_path()
+            let p = match &l {
+                Some(l) if l.from == from => p,
+                Some(l) => {
+                    let way = p.index.is_some_and(|i| i.1 == ScanOrder::Table);
+                    let (cost, _, disabled) = self.look_cost(l, all, 1.0, most, Some(way));
+                    Part { loops: 1.0, cost, disabled, ..p }
+                }
+                None => self.with_conditions(leaf, p.index, all),
+            };
+            if best.as_ref().is_none_or(|b| before(&p, b)) {
+                best = Some(p);
+            }
+        }
+        best.expect("a scan of the table")
+    }
+
+    /// Could the table be scanned that way without the values of others?
+    fn plain_path(&self, leaf: usize, index: usize, order: ScanOrder) -> bool {
+        let c = &self.scans[leaf].as_ref().expect("a table").choices[index];
+        match order {
+            ScanOrder::Table => c.ranges.is_some() && c.method != crate::opclasscmds::HASH,
+            _ => !crate::opclasscmds::only_bitmaps(c.method) && (c.ranges.is_some() || c.only && c.method == crate::opclasscmds::BTREE),
+        }
+    }
+
+    /// A scan that does not look for the values of other relations, but
+    /// checks these conditions, too
+    fn with_conditions(&self, leaf: usize, index: Option<(usize, ScanOrder)>, all: &[Rc<Clause>]) -> Part {
+        let t = self.scans[leaf].as_ref().expect("a table");
+        let info = &self.est.rels[leaf];
+        let size = (info.tuples, info.pages);
+        let width = self.width(bit(leaf));
+        let found = if all.is_empty() { info.rows } else { self.found(leaf, all, info.rows) };
+        let every = self.qual_cost(t.quals.iter().chain(all));
+        let Some((i, order)) = index else {
+            let cost = self.conf.seq_scan(size, self.conf.cpu_tuple, every, found);
+            return Part { index, loops: 1.0, cost: Cost { width, ..cost }, disabled: u32::from(!self.s.enable.seqscan) };
+        };
+        let c = &t.choices[i];
+        let conds: Vec<&Rc<Clause>> = c.used.iter().map(|&u| &t.quals[u]).chain(&c.extra).collect();
+        let (ix, share, cor) = self.search(leaf, c, &conds, &[], 0, 1.0);
+        let (cost, on) = if order == ScanOrder::Table {
+            (self.conf.bitmap_scan(size, ix.1 + 0.1 * self.conf.cpu_operator * found, c.size.pages, share, every, 1.0, found), self.s.enable.bitmapscan)
+        } else {
+            let rest = self.qual_cost(t.quals.iter().enumerate().filter(|(k, _)| !c.used.contains(k) && !c.implied.contains(k)).map(|q| q.1).chain(all));
+            (self.conf.index_scan(size, ix, c.size, share, cor, rest, 1.0, found, if c.only { 1.0 - info.seen } else { 1.0 }), self.s.enable.indexscan)
+        };
+        Part { index, loops: 1.0, cost: Cost { width, ..cost }, disabled: u32::from(!on) }
+    }
+
+    /// The plan of it, over the row that has the columns `left`, and how
+    /// many times each part is expected to be read
+    pub(super) fn build_spread(&self, s: &Spread, left: &[usize]) -> (crate::plan::Query, Vec<f64>) {
+        let l = &self.leaves[s.leaf];
+        let source = &self.sources[s.leaf].as_ref().expect("a partitioned table").append;
+        let value = |c: usize| BExpr::OuterColumn { levels_up: 1, index: left.iter().position(|x| *x == c).expect("a column of the left side") };
+        let here = |e: &BExpr, own: &dyn Fn(usize) -> BExpr| {
+            let e = crate::rewrite::below(e, &|c| if (l.offset..l.offset + l.width).contains(&c) { own(c) } else { value(c) });
+            optimizer::expr(optimizer::simplify_qual(e), self.cat, self.s)
+        };
+        let deeper = |e: &BExpr| crate::rewrite::below(e, &BExpr::Column);
+        let mut parts = Vec::new();
+        for (route, p) in &s.parts {
+            let mut at = self;
+            let mut columns: Vec<BExpr> = (0..self.needed.len()).map(BExpr::Column).collect();
+            for r in route {
+                at = &at.kids[*r].planner;
+                columns = columns.iter().map(|e| substitute(e, &at.origin)).collect();
+            }
+            let offset = at.leaves[s.leaf].offset;
+            let t = at.scans[s.leaf].as_ref().expect("a table");
+            let Plan::SeqScan { table, rel } = &at.leaves[s.leaf].plan else { unreachable!() };
+            let asked: Vec<BExpr> = s
+                .all
+                .iter()
+                .map(|q| {
+                    let own = |c: usize| columns[c].map_columns(&|x| x - offset);
+                    let e = here(&turned(q, s.leaf, true).expr, &own);
+                    let keyed = matches!(&e, BExpr::Cmp { left, .. } if t.choices.iter().any(|c| c.keys.iter().any(|k| optimizer::is_key(left, k))));
+                    if keyed { e } else { here(&turned(q, s.leaf, false).expr, &own) }
+                })
+                .collect();
+            let mut rel = rel.clone();
+            // (adjust_appendrel_attrs() of the target list)
+            let tlist = self.tlists.get(&bit(s.leaf)).map(|l| l.iter().filter_map(|c| if let BExpr::Column(x) = columns[*c] { Some(x - offset) } else { None }).collect());
+            Arc::make_mut(&mut rel).tlist = tlist;
+            let all: Vec<BExpr> = t.local.iter().map(deeper).chain(asked.iter().cloned()).collect();
+            let ranges = p.index.and_then(|(i, order)| {
+                let c = &t.choices[i];
+                let mut given = optimizer::promotable(all.iter().collect());
+                let sorted = c.method == crate::opclasscmds::BTREE;
+                let more: Vec<BExpr> = if sorted { given.iter().flat_map(|q| c.keys.iter().enumerate().flat_map(|(i, k)| optimizer::derived(t.table, &c.name, q, i, k))).collect() } else { vec![] };
+                given.extend(more.iter());
+                let found = if sorted { optimizer::ranges_for_keys(&c.keys, &given) } else { optimizer::searches_for_keys(c.method, &c.classes, &c.keys, &given) };
+                let whole = || (sorted || c.pred.len() + c.implied.len() > 0).then(|| vec![KeyRangeExpr { prefix: vec![], lower: None, upper: None, not_null: false, nulls: 0, checks: vec![], search: vec![] }]);
+                Some((c, order, found.map(|f| f.0).or_else(whole)?))
+            });
+            let plan = match ranges {
+                None => optimizer::filter(Plan::SeqScan { table: table.clone(), rel }, all),
+                Some((c, order, ranges)) => {
+                    let only = c.only && order != ScanOrder::Table;
+                    let quals = all.into_iter().enumerate().filter(|(k, _)| !only || !c.implied.contains(k)).map(|q| q.1).collect();
+                    optimizer::filter(Plan::IndexScan { table: table.clone(), index: c.name.clone(), ranges, rel, order, only }, quals)
+                }
+            };
+            parts.push(match source.parts.iter().find(|p| p.oid == t.table.oid) {
+                Some(s) => AppendPart { plan, ..s.clone() },
+                None => AppendPart { plan, oid: 0, map: None, key: vec![] },
+            });
+        }
+        // (PartitionPruneInfo.exec_pruning_steps)
+        let mut now = Vec::new();
+        optimizer::append_of(&l.plan, &mut now);
+        let mut steps = now.first().map_or(vec![], |a| a.steps.clone());
+        let oid = l.offset + l.width - 1;
+        let asked: Vec<BExpr> = s.all.iter().filter(|q| !row_columns(&q.expr).contains(&oid)).map(|q| here(&q.expr, &|c| BExpr::Column(c - l.offset))).collect();
+        for step in &mut steps {
+            step.quals = step.quals.iter().map(deeper).collect();
+            step.quals.extend(asked.iter().map(|q| q.map_columns(&|i| step.map.as_ref().map_or(i, |m| m[i]))));
+        }
+        let plan = Plan::Append(Box::new(Append { parts, rel: source.rel.clone(), tag: source.tag, steps, removed: 0, joined: None, order: vec![], merge: false, within: false }));
+        let columns = (l.offset..l.offset + l.width).map(|c| crate::plan::OutputColumn { name: String::new(), ty: self.types[c].clone(), table_oid: None, attnum: None }).collect();
+        (crate::plan::Query { plan, columns }, s.parts.iter().map(|p| p.1.loops).collect())
     }
 
     // ------------------------------------------------------------------
@@ -856,6 +1160,17 @@ impl<'a> Planner<'a> {
                 self.scan_order(&j.outer, picks, out);
                 match &j.how {
                     How::Lookup { look, .. } => out.push([&[look.leaf], &picks[look.leaf][..], &[0]].concat()),
+                    How::Spread { spread, .. } => {
+                        let l = spread.leaf;
+                        if spread.parts.len() > 1 {
+                            out.push([&[l], &picks[l][..]].concat());
+                        }
+                        for (route, _) in &spread.parts {
+                            let mut picks = picks.to_vec();
+                            self.follow(route, &mut picks);
+                            out.push([&[l], &picks[l][..], &[0]].concat());
+                        }
+                    }
                     _ => self.scan_order(&j.inner, picks, out),
                 }
             }

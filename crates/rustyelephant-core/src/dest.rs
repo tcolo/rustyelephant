@@ -113,6 +113,11 @@ impl Found {
                 self.table(table);
                 self.exprs(keys.iter().flatten().chain(lower.iter().chain(upper).map(|b| &b.0)).chain(search.iter().map(|s| &s.value)).chain(own).chain(qual).chain(memo.iter().flat_map(|m| &m.keys)));
             }
+            Plan::PartNestLoop(j) => {
+                self.plan(&j.left);
+                self.plan(&j.right.plan);
+                self.exprs(j.qual.iter().chain(j.memo.iter().flat_map(|m| &m.keys)));
+            }
             Plan::Append(a) => {
                 a.parts.iter().for_each(|p| self.plan(&p.plan));
                 self.exprs(a.steps.iter().flat_map(|s| &s.quals));

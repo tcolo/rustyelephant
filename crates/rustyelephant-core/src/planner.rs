@@ -449,7 +449,7 @@ fn values_list(q: &BExpr) -> Option<BExpr> {
 /// Not planned yet
 fn raw(p: &Plan) -> bool {
     match p {
-        Plan::IndexScan { .. } | Plan::IndexNestLoop { .. } => false,
+        Plan::IndexScan { .. } | Plan::IndexNestLoop { .. } | Plan::PartNestLoop(_) => false,
         Plan::NestLoop { left, right, method, .. } => *method == Method::Auto && raw(left) && raw(right),
         Plan::Filter { input, .. } | Plan::Project { input, .. } => raw(input),
         Plan::SubqueryScan { query, .. } => raw(&query.plan),
@@ -644,6 +644,8 @@ enum How {
     Loop { keep: bool },
     /// the inner side's index `index`, for each row of the outer one
     Lookup { look: Rc<Look>, bitmap: bool, memo: Option<Arc<Memo>> },
+    /// the same for all partitions of the inner side
+    Spread { spread: Rc<partwise::Spread>, memo: Option<Arc<Memo>> },
     Hash,
     Merge { clauses: Vec<Rc<Clause>>, outer_sort: Vec<Key>, presorted: usize, inner_sort: Vec<Key>, keys: Vec<Key>, keep: bool },
 }
@@ -668,6 +670,13 @@ struct Look {
     own: Vec<usize>,
     /// the relations whose values it takes
     from: Rels,
+}
+
+impl Look {
+    /// The alternatives of an OR are one list of values: key = ANY (...)
+    fn listed(&self) -> bool {
+        self.used.iter().any(|q| optimizer::all_equal(q.expr.bare()))
+    }
 }
 
 /// RelOptInfo
@@ -2867,6 +2876,7 @@ impl<'a> Planner<'a> {
         // (one without its duplicates is not looked up)
         let whole = !inner.paths.iter().any(|p| matches!(p.kind, Kind::Unique { .. }));
         let mut lookups = if loops && whole { self.lookups(inner.rels, outer.rels, &on) } else { vec![] };
+        let mut spreads = if loops && whole { self.spreads(inner.rels, outer.rels, &on, None) } else { vec![] };
         if loops && whole {
             for (class, own, others) in self.other_members(inner.rels, outer.rels) {
                 for m in others {
@@ -2877,6 +2887,7 @@ impl<'a> Planner<'a> {
                     // (the join still checks the clause that it stands for)
                     let mut with: Vec<Rc<Clause>> = on.iter().filter(|q| !q.sides.is_some_and(|s| s.left_class == class && s.right_class == class)).cloned().collect();
                     with.push(c.clone());
+                    spreads.extend(self.spreads(inner.rels, outer.rels, &with, Some(&c)));
                     lookups.extend(self.lookups(inner.rels, outer.rels, &with).into_iter().filter(|l| l.used.iter().any(|u| Rc::ptr_eq(u, &c))));
                 }
             }
@@ -2905,10 +2916,23 @@ impl<'a> Planner<'a> {
                             && self.s.enable.memoize
                             && self.s.enable.nestloop
                             && outer.rows >= 2.0
-                            && let Some(m) = self.memo_keys(l, clauses, unique)
+                            && let Some(m) = self.memo_keys(l.leaf, &l.all, clauses, unique)
                         {
                             let p = self.lookup_path(l, inner, o, clauses, matched, rel.rows, way, Some(&m));
                             new.push(make(p.0, p.1, o.disabled + p.2 + off, keys.clone(), o, &it));
+                        }
+                    }
+                    for l in &spreads {
+                        for m in [false, true] {
+                            // (a scan that stops at the first match gives no full entry)
+                            let memo = if m && !matches!(join, JoinType::Semi | JoinType::Anti) && self.s.enable.memoize && self.s.enable.nestloop && outer.rows >= 2.0 { self.memo_keys(l.leaf, &l.all, clauses, unique) } else { None };
+                            if m && memo.is_none() {
+                                continue;
+                            }
+                            let (memo, inner, again) = self.memoized(l.leaf, l.cost, o, memo.as_ref());
+                            let left = self.qual_cost(clauses.iter().filter(|q| !l.all.iter().any(|a| Rc::ptr_eq(a, q))));
+                            let cost = self.conf.nest_loop(o.cost, inner, again, left, matched, false, rel.rows);
+                            new.push(make(How::Spread { spread: l.clone(), memo }, cost, o.disabled + l.disabled + off, keys.clone(), o, &it));
                         }
                     }
                     // ExecMaterializesOutput()
@@ -3033,7 +3057,10 @@ impl<'a> Planner<'a> {
             return vec![];
         }
         let leaf = inner.trailing_zeros() as usize;
-        let Some(t) = &self.scans[leaf] else { return vec![] };
+        let t = self.scans[leaf].as_ref();
+        if t.is_none() && self.sources[leaf].is_none() {
+            return vec![];
+        }
         let offset = self.leaves[leaf].offset;
         let mut found = Vec::new();
         for (i, c) in self.classes.iter().enumerate().filter(|(_, c)| c.merged.is_none() && c.constant.is_none() && c.members.len() > 2) {
@@ -3041,7 +3068,7 @@ impl<'a> Planner<'a> {
             if others.len() < 2 {
                 continue;
             }
-            let own = (0..c.members.len()).find(|m| c.members[*m].1 == inner && t.choices.iter().any(|x| x.keys.iter().any(|k| optimizer::is_key(&c.members[*m].0, &k.map_columns(&|c| c + offset)))));
+            let own = (0..c.members.len()).find(|m| c.members[*m].1 == inner && t.is_none_or(|t| t.choices.iter().any(|x| x.keys.iter().any(|k| optimizer::is_key(&c.members[*m].0, &k.map_columns(&|c| c + offset))))));
             found.extend(own.map(|o| (i, o, others)));
         }
         found
@@ -3231,18 +3258,18 @@ impl<'a> Planner<'a> {
 
     /// paraminfo_get_equal_hashops(): what the rows that a lookup finds
     /// depend on, and get_memoize_path()'s other conditions
-    fn memo_keys(&self, l: &Look, clauses: &[Rc<Clause>], unique: bool) -> Option<(Vec<BExpr>, bool)> {
+    fn memo_keys(&self, leaf: usize, all: &[Rc<Clause>], clauses: &[Rc<Clause>], unique: bool) -> Option<(Vec<BExpr>, bool)> {
         // (with one match at most the scan stops there: it has to be one of
         // the join, too)
-        if unique && !clauses.iter().all(|q| l.all.iter().any(|a| Rc::ptr_eq(a, q))) {
+        if unique && !clauses.iter().all(|q| all.iter().any(|a| Rc::ptr_eq(a, q))) {
             return None;
         }
-        let t = self.scans[l.leaf].as_ref().expect("a table");
-        if t.quals.iter().any(|q| has_volatile(&q.expr)) {
+        let own = self.scans[leaf].iter().flat_map(|t| t.quals.iter().map(|q| &q.expr)).chain(self.sources[leaf].iter().flat_map(|s| &s.quals));
+        if own.into_iter().any(has_volatile) {
             return None;
         }
         let (mut keys, mut binary) = (Vec::new(), false);
-        for q in &l.all {
+        for q in all {
             let (left, right, equal) = match &q.expr {
                 BExpr::Cmp { op, left, right } => (&**left, &**right, *op == CmpOp::Eq),
                 // (an operator of types that can be hashed)
@@ -3256,9 +3283,9 @@ impl<'a> Planner<'a> {
                 _ => return None,
             };
             let (a, b) = (self.rels(left), self.rels(right));
-            let e = if a == bit(l.leaf) && b != 0 && b & a == 0 {
+            let e = if a == bit(leaf) && b != 0 && b & a == 0 {
                 right
-            } else if b == bit(l.leaf) && a != 0 && a & b == 0 {
+            } else if b == bit(leaf) && a != 0 && a & b == 0 {
                 left
             } else {
                 return None;
@@ -3276,44 +3303,57 @@ impl<'a> Planner<'a> {
     /// what is found
     #[allow(clippy::too_many_arguments)]
     fn lookup_path(&self, l: &Rc<Look>, inner: &Rel, o: &Path, clauses: &[Rc<Clause>], matched: Option<(f64, f64)>, rows: f64, way: Option<bool>, memo: Option<&(Vec<BExpr>, bool)>) -> (How, Cost, u32) {
+        let of = |v: &[Rc<Clause>], q: &Rc<Clause>| v.iter().any(|u| Rc::ptr_eq(u, q));
+        let (cost, as_bitmap, off) = self.look_cost(l, &l.all, self.loop_count(l), inner.rows, way);
+        let left = self.qual_cost(clauses.iter().filter(|q| !of(&l.all, q)));
+        // has_indexed_join_quals()
+        let indexed = memo.is_none() && clauses.iter().all(|q| of(&l.used, q));
+        let (memo, cost, again) = self.memoized(l.leaf, cost, o, memo);
+        let cost = self.conf.nest_loop(o.cost, cost, again, left, matched, indexed, rows);
+        (How::Lookup { look: l.clone(), bitmap: as_bitmap, memo }, cost, off)
+    }
+
+    /// cost_memoize_path(): what the inner side costs, and to read it again
+    fn memoized(&self, leaf: usize, cost: Cost, o: &Path, memo: Option<&(Vec<BExpr>, bool)>) -> (Option<Arc<Memo>>, Cost, (f64, f64)) {
+        let Some((keys, binary)) = memo else { return (None, cost, (cost.startup, cost.total)) };
+        let calls = clamp_row_est(o.cost.rows);
+        let nodes: Vec<Node> = keys.iter().map(|k| self.node(k)).collect();
+        let (n, guess) = self.est.groups(&nodes.iter().collect::<Vec<_>>(), calls, &|_| 1.0);
+        let width = nodes.iter().map(|n| self.est.width(n)).sum();
+        let m = self.conf.memoize(Cost { width: self.width(bit(leaf)), ..cost }, calls, (!guess).then_some(n), width);
+        (Some(Arc::new(Memo { keys: keys.clone(), binary: *binary, limit: self.conf.hash_mem })), m.cost, m.again)
+    }
+
+    /// get_parameterized_baserel_size(): the conditions of the join that the
+    /// scan can check are part of it
+    fn found(&self, leaf: usize, all: &[Rc<Clause>], most: f64) -> f64 {
+        let t = self.scans[leaf].as_ref().expect("a table");
+        let theirs: Vec<Node> = all.iter().map(|q| outer_params(&q.node, &self.est, leaf)).collect();
+        clamp_row_est(self.est.rels[leaf].tuples * self.est.with_params(&t.quals.iter().map(|q| &q.node).collect::<Vec<_>>(), &theirs.iter().collect::<Vec<_>>())).min(most)
+    }
+
+    /// The cost of a scan that looks up the rows and checks the conditions
+    /// `all` of the join, whether it is a bitmap scan, and if it is disabled
+    fn look_cost(&self, l: &Look, all: &[Rc<Clause>], loops: f64, most: f64, way: Option<bool>) -> (Cost, bool, u32) {
         let t = self.scans[l.leaf].as_ref().expect("a table");
         let c = &t.choices[l.index];
         let info = &self.est.rels[l.leaf];
         let size = (info.tuples, info.pages);
-        let loops = self.loop_count(l);
-        // get_parameterized_baserel_size(): the conditions of the join that
-        // the scan can check are part of it
         let of = |v: &[Rc<Clause>], q: &Rc<Clause>| v.iter().any(|u| Rc::ptr_eq(u, q));
         let conds: Vec<&Rc<Clause>> = l.own.iter().map(|&x| &t.quals[x]).collect();
         let joined: Vec<&Rc<Clause>> = l.used.iter().collect();
-        let theirs: Vec<Node> = l.all.iter().map(|q| outer_params(&q.node, &self.est, l.leaf)).collect();
-        let found = clamp_row_est(info.tuples * self.est.with_params(&t.quals.iter().map(|q| &q.node).collect::<Vec<_>>(), &theirs.iter().collect::<Vec<_>>())).min(inner.rows);
+        let found = self.found(l.leaf, all, most);
         let ((start, total), share, cor) = self.search(l.leaf, c, &conds, &joined, l.keys[0].len(), loops);
         let total = start + (total - start) * l.keys.len() as f64;
-        let rest = self.qual_cost(t.quals.iter().enumerate().filter(|(k, _)| !l.own.contains(k) && !c.implied.contains(k)).map(|q| q.1).chain(l.all.iter().filter(|q| !of(&l.used, q))));
-        let every = self.qual_cost(t.quals.iter().chain(l.all.iter()));
+        let rest = self.qual_cost(t.quals.iter().enumerate().filter(|(k, _)| !l.own.contains(k) && !c.implied.contains(k)).map(|q| q.1).chain(all.iter().filter(|q| !of(&l.used, q))));
+        let every = self.qual_cost(t.quals.iter().chain(all.iter()));
         let plain = self.conf.index_scan(size, (start, total), c.size, share, cor, rest, loops, found, if c.only { 1.0 - info.seen } else { 1.0 });
         let bitmap = self.conf.bitmap_scan(size, total + 0.1 * self.conf.cpu_operator * found, c.size.pages, share, every, loops, found);
         let (po, bo) = (u32::from(!self.s.enable.indexscan), u32::from(!self.s.enable.bitmapscan));
         let a = Path { kind: Kind::Whole(0), cost: plain, disabled: po, keys: vec![] };
         let b = Path { kind: Kind::Whole(0), cost: bitmap, disabled: bo, keys: vec![] };
-        let as_bitmap = l.keys.len() > 1 || crate::opclasscmds::only_bitmaps(c.method) || way.unwrap_or_else(|| compare(&b, &a, 1.01, false) == Costs::Better1);
-        let (cost, off) = if as_bitmap { (bitmap, bo) } else { (plain, po) };
-        let left = self.qual_cost(clauses.iter().filter(|q| !of(&l.all, q)));
-        // has_indexed_join_quals()
-        let indexed = memo.is_none() && clauses.iter().all(|q| of(&l.used, q));
-        let (mut cost, mut again) = (cost, (cost.startup, cost.total));
-        let memo = memo.map(|(keys, binary)| {
-            let calls = clamp_row_est(o.cost.rows);
-            let nodes: Vec<Node> = keys.iter().map(|k| self.node(k)).collect();
-            let (n, guess) = self.est.groups(&nodes.iter().collect::<Vec<_>>(), calls, &|_| 1.0);
-            let width = nodes.iter().map(|n| self.est.width(n)).sum();
-            let m = self.conf.memoize(Cost { width: self.width(bit(l.leaf)), ..cost }, calls, (!guess).then_some(n), width);
-            (cost, again) = (m.cost, m.again);
-            Arc::new(Memo { keys: keys.clone(), binary: *binary, limit: self.conf.hash_mem })
-        });
-        let cost = self.conf.nest_loop(o.cost, cost, again, left, matched, indexed, rows);
-        (How::Lookup { look: l.clone(), bitmap: as_bitmap, memo }, cost, off)
+        let as_bitmap = l.keys.len() > 1 && !l.listed() || crate::opclasscmds::only_bitmaps(c.method) || way.unwrap_or_else(|| compare(&b, &a, 1.01, false) == Costs::Better1);
+        if as_bitmap { (bitmap, true, bo) } else { (plain, false, po) }
     }
 
     /// btcostestimate(): how many entries each search of a btree index
@@ -3439,6 +3479,7 @@ impl<'a> Planner<'a> {
                 let left_width = columns.len();
                 let (right, more) = match &j.how {
                     How::Lookup { look, .. } => (Plan::Result, own(look.leaf)),
+                    How::Spread { spread, .. } => (Plan::Result, own(spread.leaf)),
                     _ => self.build(&j.inner),
                 };
                 let right_width = more.len();
@@ -3457,6 +3498,24 @@ impl<'a> Planner<'a> {
                 }
                 let local = |e: &BExpr| here(e).map_columns(&|c| c - left_width);
                 let plan = match &j.how {
+                    How::Spread { spread: l, memo } => {
+                        let (_, on): (Vec<&Rc<Clause>>, Vec<&Rc<Clause>>) = on.into_iter().partition(|q| l.all.iter().any(|a| Rc::ptr_eq(a, q)));
+                        let (right, loops) = self.build_spread(l, &columns[..left_width]);
+                        Plan::PartNestLoop(Box::new(crate::plan::PartNestLoop {
+                            join: j.join,
+                            left,
+                            right,
+                            memo: memo.as_ref().map(|m| Arc::new(Memo { keys: m.keys.iter().map(here).collect(), ..(**m).clone() })),
+                            given: optimizer::and_all(l.all.iter().map(|q| here(&q.expr)).collect()),
+                            qual: optimizer::and_all(on.into_iter().map(|q| here(&q.expr)).collect()),
+                            left_width,
+                            right_width,
+                            unique: j.unique,
+                            tlist,
+                            loops,
+                            rows: self.est.rels[l.leaf].rows,
+                        }))
+                    }
                     How::Lookup { look: l, bitmap, memo } => {
                         let Plan::SeqScan { table, rel } = &self.leaves[l.leaf].plan else { unreachable!() };
                         let t = self.scans[l.leaf].as_ref().expect("a table");
@@ -3551,7 +3610,7 @@ impl<'a> Planner<'a> {
                                     .collect();
                                 Method::Merge(Arc::new(Merge { keys: pairs, keep: *keep, unique: j.unique, tlist }))
                             }
-                            How::Lookup { .. } => unreachable!(),
+                            How::Lookup { .. } | How::Spread { .. } => unreachable!(),
                         };
                         Plan::NestLoop { join: j.join, left: Box::new(left), right: Box::new(right), qual: optimizer::and_all(on), left_width, right_width, method }
                     }
@@ -3847,7 +3906,7 @@ pub fn to_node(e: &BExpr, ty: &dyn Fn(usize) -> DataType) -> Node {
     match e {
         BExpr::Secure { expr, .. } | BExpr::Context { expr, .. } => n(expr),
         BExpr::Column(i) => Node::Var { index: *i, levels_up: 0, ty: ty(*i) },
-        BExpr::OuterColumn { .. } | BExpr::Param(_) => Node::Param { index: 0, ty: DataType::Unknown },
+        BExpr::OuterColumn { .. } | BExpr::Param(_) | BExpr::SubLink { kind: SubLinkKind::Scalar, .. } => Node::Param { index: 0, ty: DataType::Unknown },
         BExpr::Const(d) => constant(d),
         BExpr::And(a, b) => Node::BoolExpr { op: BoolOp::And, args: vec![n(a), n(b)] },
         BExpr::Or(a, b) => {
@@ -3884,12 +3943,12 @@ pub fn to_node(e: &BExpr, ty: &dyn Fn(usize) -> DataType) -> Node {
             };
             // a value whose type is not known here has that of the column
             match (own(left), own(right)) {
-                (BExpr::Param(_) | BExpr::OuterColumn { .. }, r) => {
+                (BExpr::Param(_) | BExpr::OuterColumn { .. } | BExpr::SubLink { kind: SubLinkKind::Scalar, .. }, r) => {
                     let r = n(r);
                     let t = DataType::from_oid(expr_type(&r)).unwrap_or(DataType::Text);
                     Node::OpExpr { opno: operator(name, t.oid(), t.oid()), ret: 16, args: vec![Node::Param { index: 0, ty: t }, r] }
                 }
-                (l, BExpr::Param(_) | BExpr::OuterColumn { .. }) => {
+                (l, BExpr::Param(_) | BExpr::OuterColumn { .. } | BExpr::SubLink { kind: SubLinkKind::Scalar, .. }) => {
                     let l = n(l);
                     let t = DataType::from_oid(expr_type(&l)).unwrap_or(DataType::Text);
                     Node::OpExpr { opno: operator(name, t.oid(), t.oid()), ret: 16, args: vec![l, Node::Param { index: 0, ty: t }] }

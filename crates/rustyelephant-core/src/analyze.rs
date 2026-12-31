@@ -5399,6 +5399,7 @@ fn plan_refs(p: &Plan, depth: usize, hit: &dyn Fn(usize, usize) -> bool) -> bool
                 || r.lower.as_ref().is_some_and(|(x, _)| e(x))
                 || r.upper.as_ref().is_some_and(|(x, _)| e(x))
         }),
+        Plan::PartNestLoop(j) => plan_refs(&j.left, depth, hit) || plan_refs(&j.right.plan, depth + 1, hit) || j.given.iter().chain(&j.qual).chain(j.memo.iter().flat_map(|m| &m.keys)).any(e),
         Plan::IndexNestLoop { left, keys, lower, upper, search, own, memo, qual, .. } => {
             plan_refs(left, depth, hit)
                 || keys.iter().flatten().any(e)

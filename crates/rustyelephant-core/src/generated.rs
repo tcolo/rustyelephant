@@ -369,6 +369,7 @@ fn any(p: &Plan) -> bool {
         | Plan::LockRows { input, .. }
         | Plan::Trim { input, .. } => any(input),
         Plan::LateralFunction { left, .. } | Plan::IndexNestLoop { left, .. } => any(left),
+        Plan::PartNestLoop(j) => any(&j.left) || any(&j.right.plan),
         _ => false,
     }
 }

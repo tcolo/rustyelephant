@@ -108,6 +108,13 @@ fn plan(p: &mut Plan, need: &Need) {
             let l = and(&l, keys.iter().flatten().chain(lower.iter().chain(&*upper).map(|b| &b.0)).chain(search.iter().map(|s| &s.value)).chain(memo.iter().flat_map(|m| &m.keys)));
             plan(left, &l);
         }
+        Plan::PartNestLoop(j) => {
+            let need = and(need, &j.qual);
+            let (_, r) = sides(&need, j.left_width);
+            let (l, _) = sides(&and(&need, &j.given), j.left_width);
+            plan(&mut j.left, &and(&l, j.memo.iter().flat_map(|m| &m.keys)));
+            plan(&mut j.right.plan, &r);
+        }
         Plan::Append(a) => {
             let width = a.rel.cols.len();
             let need = &and(need, a.order.iter().map(|k| &k.expr));

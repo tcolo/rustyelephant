@@ -410,6 +410,14 @@ struct Ex {
     looked_up: bool,
     /// for so many, if that is known (Plan::IndexNestLoop)
     loops: Option<f64>,
+    /// what the parts of an Append check that is looked up: conditions of
+    /// the join, and how many rows there are without them
+    given: Vec<Node>,
+    given_rows: f64,
+    /// Append of partitions, and the expressions that the scans of these
+    /// compute for what is above (apply_scanjoin_target_to_paths())
+    partitioned: bool,
+    computed: Vec<Node>,
     /// Append whose rows are in an order
     ordered: bool,
     /// Memoize: the values it keeps rows for, and does it compare their
@@ -478,7 +486,9 @@ impl Ex {
             let wants = self.wants.take();
             for c in &mut self.children {
                 let joins = matches!(self.sname, "Hash Join" | "Merge Join" | "Nested Loop");
-                c.show_columns(if joins { None } else { wants.as_deref() }, false);
+                // (create_append_plan(): CP_EXACT_TLIST)
+                let exact = matches!(self.sname, "Append" | "Merge Append") && c.tlist.is_some();
+                c.show_columns(if joins || exact { None } else { wants.as_deref() }, exact);
             }
         }
         for (_, _, x) in self.before.iter_mut().chain(&mut self.after) {
@@ -626,6 +636,7 @@ pub(crate) fn is_simple(p: &Plan) -> bool {
             | Plan::NestLoop { .. }
             | Plan::Lateral { .. }
             | Plan::IndexNestLoop { .. }
+            | Plan::PartNestLoop(_)
             | Plan::WorkTableScan { .. }
             | Plan::CteScan { .. }
             | Plan::SubqueryScan { .. } => true,
@@ -642,6 +653,7 @@ fn target_append<'p>(p: &'p Plan, alias: &str) -> Option<&'p crate::plan::Append
         Plan::Append(a) => (a.tag == crate::plan::Tag::Key && a.rel.alias == alias).then_some(a),
         Plan::NestLoop { left, right, .. } | Plan::Lateral { left, right, .. } => target_append(left, alias).or_else(|| target_append(right, alias)),
         Plan::IndexNestLoop { left, .. } | Plan::LateralFunction { left, .. } => target_append(left, alias),
+        Plan::PartNestLoop(j) => target_append(&j.left, alias),
         Plan::OneTimeFilter { qual: BExpr::Const(_), .. } => None,
         Plan::Filter { input, .. } | Plan::OneTimeFilter { input, .. } | Plan::Project { input, .. } | Plan::Sort { input, .. } | Plan::Trim { input, .. } | Plan::LockRows { input, .. } => target_append(input, alias),
         _ => None,
@@ -980,6 +992,31 @@ impl Explainer<'_> {
                 };
                 Node::RowCompare { op: op.into(), eqs: eqs.iter().map(&mut sub).collect(), ops: ops.iter().map(&mut sub).collect() }
             }
+            BExpr::Arith { op, left, right, .. } => {
+                use crate::plan::ArithOp;
+                let name = match op {
+                    ArithOp::Add => "+",
+                    ArithOp::Sub => "-",
+                    ArithOp::Mul => "*",
+                    ArithOp::Div => "/",
+                    ArithOp::Mod => "%",
+                    ArithOp::Pow => "^",
+                };
+                // (the operator on the operands' own types)
+                let strip = |x: &BExpr| if let BExpr::Cast { expr, explicit: false, .. } = x { (**expr).clone() } else { x.clone() };
+                let (l, r) = (sub(&strip(left)), sub(&strip(right)));
+                match pgcat::parse_oper::oper(name, expr_type(&l), expr_type(&r)) {
+                    Ok(o) => Node::OpExpr { opno: o.oid, ret: o.result, args: vec![l, r] },
+                    Err(_) => Node::Raw("?".into(), DataType::Text),
+                }
+            }
+            BExpr::Concat(a, b) => {
+                let (l, r) = (sub(a), sub(b));
+                match pgcat::parse_oper::oper("||", expr_type(&l), expr_type(&r)) {
+                    Ok(o) => Node::OpExpr { opno: o.oid, ret: o.result, args: vec![l, r] },
+                    Err(_) => Node::Raw("?".into(), DataType::Text),
+                }
+            }
             _ => Node::Raw("?".into(), DataType::Text),
         }
     }
@@ -1093,6 +1130,7 @@ impl Explainer<'_> {
         match p {
             Plan::Append(a) if a.parts.len() == 1 => part_rel(&a.parts[0].plan).and_then(|r| self.named.get(&(Arc::as_ptr(r) as usize))).is_some_and(|n| n == name),
             Plan::NestLoop { left, right, .. } | Plan::Lateral { left, right, .. } => self.names_one_part(left, name) || self.names_one_part(right, name),
+            Plan::PartNestLoop(j) => self.names_one_part(&j.left, name) || self.names_one_part(&j.right.plan, name),
             Plan::Filter { input, .. } | Plan::Project { input, .. } | Plan::Trim { input, .. } => self.names_one_part(input, name),
             _ => false,
         }
@@ -1151,7 +1189,7 @@ impl Explainer<'_> {
                         let alias = alias.clone();
                         self.named.insert(Arc::as_ptr(&a.rel) as usize, alias);
                     }
-                    _ if a.parts.len() != 1 => name(self, &a.rel),
+                    _ if a.parts.len() != 1 || a.removed > 0 => name(self, &a.rel),
                     _ => {}
                 }
                 // (an Append in descending order reads them backward)
@@ -1182,6 +1220,10 @@ impl Explainer<'_> {
             Plan::NestLoop { left, right, .. } | Plan::Lateral { left, right, .. } | Plan::SetOp { left, right, .. } => {
                 self.name_level(left, kept);
                 self.name_level(right, kept);
+            }
+            Plan::PartNestLoop(j) => {
+                self.name_level(&j.left, kept);
+                self.name_level(&j.right.plan, kept);
             }
             Plan::RecursiveUnion { nonrec, rec, .. } => {
                 self.name_level(nonrec, kept);
@@ -1231,6 +1273,10 @@ impl Explainer<'_> {
             Plan::IndexNestLoop { left, qual, .. } | Plan::LateralFunction { left, qual, .. } => {
                 exprs.extend(qual);
                 below.push(left);
+            }
+            Plan::PartNestLoop(j) => {
+                exprs.extend(&j.qual);
+                below.extend([&j.left, &j.right.plan]);
             }
             Plan::ValuesScan { rows } => exprs.extend(rows.iter().flatten()),
             Plan::SubqueryScan { query, .. } => below.push(&query.plan),
@@ -1778,6 +1824,7 @@ impl Explainer<'_> {
                 let mut ex = Ex { children: parts, projects: false, ..Ex::new(append_name(a), p) };
                 ex.columns(&columns);
                 ex.table = Some(a.rel.name.clone());
+                ex.partitioned = !a.steps.is_empty();
                 ex.maps = Some(a.parts.iter().map(|c| c.map.clone()).collect());
                 self.append_order(a, &mut ex, &out, env);
                 if a.removed > 0 {
@@ -1951,7 +1998,8 @@ impl Explainer<'_> {
                 out.extend(rout);
                 let mut ex = Ex::new("Nested Loop", p);
                 Self::join_name(&mut ex, "Nested Loop", *join);
-                if let Some(q) = qual {
+                // (ON true)
+                if let Some(q) = qual.as_ref().filter(|q| **q != BExpr::Const(Datum::Bool(true))) {
                     ex.props.push(("Join Filter", Prop::Upper(self.quals(q, &out, env))));
                     self.take_subs(&mut ex);
                 }
@@ -2085,6 +2133,10 @@ impl Explainer<'_> {
                 let next = keys[0].len();
                 let method = t.index_method(index);
                 for c in own.iter().flat_map(conjuncts) {
+                    // (the alternatives are one condition below)
+                    if keys.len() > 1 && !bitmap && crate::optimizer::all_equal(c) {
+                        continue;
+                    }
                     let side = |x: &BExpr| cols.iter().position(|k| crate::optimizer::is_key(x, k));
                     let hit = match c {
                         c if !search.is_empty() => cols.iter().enumerate().find_map(|(k, key)| {
@@ -2182,6 +2234,47 @@ impl Explainer<'_> {
                 ex.children = vec![l, inner];
                 shown(ex, out)
             }
+            Plan::PartNestLoop(j) => {
+                let (mut l, lout) = self.child(&j.left, env);
+                let (mut below_sort, mut lx) = (&j.left, &mut l);
+                while let Plan::Sort { input, .. } = below_sort {
+                    (below_sort, lx) = (&**input, &mut lx.children[0]);
+                }
+                lx.unified = j.join == JoinType::Inner && matches!(below_sort, Plan::Unique { .. } | Plan::DistinctOn { .. });
+                let mut inside: Env = vec![Rc::new(lout.iter().map(param).collect())];
+                inside.extend(env.iter().cloned());
+                let (mut inner, rout) = self.child(&j.right.plan, &inside);
+                self.rtable += 1;
+                let mut out = lout;
+                out.extend(rout);
+                let bare: Vec<Node> = out.iter().map(|n| if let Node::Below(x) = n { (**x).clone() } else { n.clone() }).collect();
+                inner.given = j.given.iter().flat_map(conjuncts).map(|c| self.expr(c, &bare, env)).collect();
+                inner.given_rows = j.rows;
+                inner.looked_up = true;
+                if j.loops.len() == 1 {
+                    inner.loops = Some(j.loops[0]);
+                }
+                inner.children.iter_mut().zip(&j.loops).for_each(|(c, n)| c.loops = Some(*n));
+                if let Some(m) = &j.memo {
+                    let output = inner.output.iter().cloned().map(below).collect();
+                    let cached = m.keys.iter().map(|k| self.expr(k, &inside[0], env)).collect();
+                    inner.looked_up = false;
+                    inner = Ex { children: vec![inner], output, projects: false, looked_up: true, cached, binary: m.binary, key: node_key(p) + 2, ..Ex::new("Memoize", p) };
+                }
+                let mut ex = Ex::new("Nested Loop", p);
+                Self::join_name(&mut ex, "Nested Loop", j.join);
+                if self.verbose && j.unique {
+                    ex.props.push(("Inner Unique", Prop::Text("true".into())));
+                }
+                if let Some(q) = &j.qual {
+                    let quals = conjuncts(q).into_iter().map(|c| self.expr(c, &out, env)).collect();
+                    ex.props.push(("Join Filter", Prop::Upper(quals)));
+                    self.take_subs(&mut ex);
+                }
+                ex.tlist = j.tlist.as_ref().map(|t| t.to_vec());
+                ex.children = vec![l, inner];
+                shown(ex, out)
+            }
             Plan::Agg { input, group_keys, sets, aggs, how } => {
                 let (mut c, cols) = self.child(input, env);
                 let group_keys = if sets.is_empty() { &group_keys[..] } else { &group_keys[..group_keys.len() - 1] };
@@ -2196,7 +2289,8 @@ impl Explainer<'_> {
                 }
                 let own = c.output.clone();
                 let mut ex = Ex::new("Aggregate", p);
-                let keys: Vec<Node> = group_keys.iter().map(|k| self.expr(k, &own, env)).collect();
+                let there = c.partitioned && c.sname == "Append" && sets.is_empty();
+                let keys: Vec<Node> = group_keys.iter().map(|k| self.expr(k, &own, env)).map(|k| if there && !matches!(k, Node::Var { .. } | Node::Below(_)) { below(k) } else { k }).collect();
                 if !sort.is_empty() {
                     let ks = sort.iter().map(|k| (below(self.expr(k.expr, &own, env)), sort_options(k.desc, k.nulls_first))).collect();
                     let output = c.output.iter().cloned().map(below).collect();
@@ -2971,7 +3065,7 @@ impl Printer<'_> {
             self.w.raw("Disabled", if disabled { "true" } else { "false" });
         }
         let upper = self.several || self.o.verbose;
-        if self.o.verbose && !ex.no_output && !ex.output.is_empty() {
+        if self.o.verbose && !ex.no_output && !matches!(ex.sname, "Append" | "Merge Append") && !ex.output.is_empty() {
             let items: Vec<String> = match &ex.seen {
                 Some(s) => s.iter().filter_map(|i| ex.output.get(*i)).map(|n| self.expr(n, self.several)).collect(),
                 None => ex.output.iter().map(|n| self.expr(n, self.several)).collect(),

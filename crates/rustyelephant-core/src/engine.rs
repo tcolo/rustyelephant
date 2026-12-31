@@ -795,6 +795,7 @@ pub(crate) fn planner_settings(settings: &std::collections::BTreeMap<String, Str
     Settings {
         secured: false,
         exact: false,
+        generic: settings.get("plan_cache_mode").is_some_and(|v| v == "force_generic_plan"),
         config: crate::costsize::Config::new(&|k| settings.get(k).cloned()),
         enable: optimizer::Enable {
             seqscan: on("enable_seqscan"),
@@ -814,6 +815,7 @@ pub(crate) fn planner_settings(settings: &std::collections::BTreeMap<String, Str
             distinctkeys: on("enable_distinct_reordering"),
             partwise_join: set("enable_partitionwise_join"),
             partwise_agg: set("enable_partitionwise_aggregate"),
+            pruning: on("enable_partition_pruning"),
         },
     }
 }
@@ -5483,7 +5485,7 @@ fn explain_one(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
     {
         let src = TxnRows { storage, txn, catalog: cat };
         let ctx = ExecCtx::new(cat, &src, params, info);
-        optimizer::prune_at_start(&mut q.plan, &|e| eval(e, &vec![], &ctx, None).ok());
+        optimizer::prune_at_start(&mut q.plan, ps.generic, &|e| eval(e, &vec![], &ctx, None).ok());
     }
     if let Some(t) = crate::dest::tables(&q).iter().filter_map(|n| cat.scanned(n)).find(|t| t.foreign.is_some()) {
         crate::foreign::check_reachable(cat, t)?;
@@ -5503,7 +5505,7 @@ fn explain_one(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
         crate::exec::run_discard(&q, &ctx)?;
         run = Some((&instr, start.elapsed()));
     }
-    let lines = crate::explain::explain(cat, &reg, o, &crate::explain::Statement { query: &q, modify, ctes: &ctes, params, param_types, planning, run, settings: ps });
+    let lines = crate::explain::explain(cat, &reg, o, &crate::explain::Statement { query: &q, modify, ctes: &ctes, params: if ps.generic { &[] } else { params }, param_types, planning, run, settings: ps });
     Ok(explain_result(lines, o.format))
 }
 

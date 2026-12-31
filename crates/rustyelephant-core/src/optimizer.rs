@@ -25,6 +25,9 @@ pub struct Settings {
     pub exact: bool,
     pub config: crate::costsize::Config,
     pub enable: Enable,
+    /// plan_cache_mode = force_generic_plan: the plan of a prepared statement
+    /// is made without the values of its parameters
+    pub generic: bool,
 }
 
 /// The enable_* settings: what is off is used only if there is no other way
@@ -50,12 +53,13 @@ pub struct Enable {
     pub distinctkeys: bool,
     pub partwise_join: bool,
     pub partwise_agg: bool,
+    pub pruning: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        let enable = Enable { seqscan: true, indexscan: true, bitmapscan: true, nestloop: true, hashjoin: true, mergejoin: true, material: true, sort: true, indexonlyscan: true, hashagg: true, incsort: true, memoize: true, selfjoin: true, groupkeys: true, distinctkeys: true, partwise_join: false, partwise_agg: false };
-        Settings { secured: false, exact: false, config: crate::costsize::Config::new(&|_| None), enable }
+        let enable = Enable { seqscan: true, indexscan: true, bitmapscan: true, nestloop: true, hashjoin: true, mergejoin: true, material: true, sort: true, indexonlyscan: true, hashagg: true, incsort: true, memoize: true, selfjoin: true, groupkeys: true, distinctkeys: true, partwise_join: false, partwise_agg: false, pruning: true };
+        Settings { secured: false, exact: false, generic: false, config: crate::costsize::Config::new(&|_| None), enable }
     }
 }
 
@@ -251,7 +255,7 @@ fn rows_wanted(limit: &Option<BExpr>, offset: &Option<BExpr>, outer: f64) -> f64
 /// wanted
 pub fn optimize_with(p: Plan, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, Sorted) {
     // (what is planned already stays as it is)
-    if matches!(&p, Plan::IndexScan { .. } | Plan::IndexNestLoop { .. }) || matches!(&p, Plan::Append(a) if a.joined.is_some() || !a.order.is_empty()) || matches!(&p, Plan::NestLoop { method, .. } if *method != Method::Auto) {
+    if matches!(&p, Plan::IndexScan { .. } | Plan::IndexNestLoop { .. } | Plan::PartNestLoop(_)) || matches!(&p, Plan::Append(a) if a.joined.is_some() || !a.order.is_empty()) || matches!(&p, Plan::NestLoop { method, .. } if *method != Method::Auto) {
         return (p, Sorted::default());
     }
     let p = pull_up(move_quals(p));
@@ -1019,11 +1023,13 @@ fn filter_append(a: Append, qual: BExpr, cat: &Catalog, s: &Settings, columns: &
             BExpr::Const(d) => Some(d),
             _ => None,
         };
-        let gone = prune_now(&a, &known);
+        let gone = if s.enable.pruning { prune_now(&a, &known) } else { vec![] };
         a.parts.retain(|p| !gone.contains(&p.oid));
         // what is left to find out when it runs
+        // (with all keys of a hash or a range: also those known now)
         for step in &mut a.steps {
-            step.quals.retain(|q| !matches!(q, BExpr::Const(_)) && later(q));
+            let any = s.enable.pruning && step.quals.iter().any(later);
+            step.quals.retain(|q| any && !matches!(q, BExpr::Const(_)));
         }
         a.parts = a
             .parts
@@ -1127,6 +1133,10 @@ fn appends(p: &mut Plan, f: &mut dyn FnMut(&mut Plan)) {
             appends(nonrec, f);
             appends(rec, f);
         }
+        Plan::PartNestLoop(j) => {
+            appends(&mut j.left, f);
+            appends(&mut j.right.plan, f);
+        }
         Plan::IndexNestLoop { left, .. } | Plan::LateralFunction { left, .. } => appends(left, f),
         Plan::Filter { input, .. }
         | Plan::OneTimeFilter { input, .. }
@@ -1146,7 +1156,7 @@ fn appends(p: &mut Plan, f: &mut dyn FnMut(&mut Plan)) {
 /// What the executor's start does to a plan that EXPLAIN shows
 /// (ExecInitPartitionExecPruning()): partitions that the values of
 /// parameters and stable functions leave out are not there
-pub fn prune_at_start(p: &mut Plan, value: &dyn Fn(&BExpr) -> Option<Datum>) {
+pub fn prune_at_start(p: &mut Plan, generic: bool, value: &dyn Fn(&BExpr) -> Option<Datum>) {
     let only = |e: &BExpr, ok: &dyn Fn(&BExpr) -> bool| {
         let mut all = true;
         e.transform(&mut |x| {
@@ -1158,7 +1168,7 @@ pub fn prune_at_start(p: &mut Plan, value: &dyn Fn(&BExpr) -> Option<Datum>) {
     appends(p, &mut |p| {
         let Plan::Append(a) = p else { return };
         // a plan made for the parameters knows them when it is made
-        let gone = prune_now(a, &|e| if only(e, &|x| matches!(x, BExpr::Param(_) | BExpr::Const(_) | BExpr::Cast { .. } | BExpr::ArrayCons { .. })) { value(e) } else { None });
+        let gone = prune_now(a, &|e| if !generic && only(e, &|x| matches!(x, BExpr::Param(_) | BExpr::Const(_) | BExpr::Cast { .. } | BExpr::ArrayCons { .. })) { value(e) } else { None });
         a.parts.retain(|x| !gone.contains(&x.oid));
         if a.parts.is_empty() {
             *p = Plan::OneTimeFilter { input: Box::new(p.clone()), qual: BExpr::Const(Datum::Bool(false)) };
@@ -1175,7 +1185,7 @@ pub fn prune_at_start(p: &mut Plan, value: &dyn Fn(&BExpr) -> Option<Datum>) {
 fn later(e: &BExpr) -> bool {
     let mut found = false;
     e.transform(&mut |x| {
-        found |= !matches!(x, BExpr::Column(_) | BExpr::Const(_)) && is_const(x);
+        found |= !matches!(x, BExpr::Column(_) | BExpr::Const(_)) && is_steady(x);
         None
     });
     found
@@ -1187,8 +1197,9 @@ pub fn prune_now(a: &Append, value: &dyn Fn(&BExpr) -> Option<Datum>) -> Vec<u32
     let mut gone = Vec::new();
     let known = |e: &BExpr| match e {
         BExpr::Const(d) => Some(d.clone()),
-        e if is_const(e) => value(e),
-        BExpr::ArrayCons { items, .. } if items.iter().all(is_const) => value(e),
+        // (InitPlans, too, but only when it runs)
+        e if is_steady(e) => value(e),
+        BExpr::ArrayCons { items, .. } if items.iter().all(is_steady) => value(e),
         _ => None,
     };
     for step in a.steps.iter().filter(|s| !s.quals.is_empty()) {
@@ -1727,7 +1738,7 @@ fn negate(e: BExpr) -> BExpr {
 /// Is it a comparison with a constant, which an equivalence class gives?
 fn from_class(c: &BExpr) -> bool {
     match c.bare() {
-        BExpr::Cmp { op: CmpOp::Eq, left, right } if !has_volatile(c) => (is_const(left) || is_const(right)) && !(is_const(left) && is_const(right)),
+        BExpr::Cmp { op: CmpOp::Eq, left, right } if !has_volatile(c) => is_steady(left) != is_steady(right),
         _ => false,
     }
 }
@@ -2032,6 +2043,12 @@ pub(crate) fn is_steady(e: &BExpr) -> bool {
     }
 }
 
+/// a = b OR a = c OR ...
+pub(crate) fn all_equal(c: &BExpr) -> bool {
+    let arms = disjuncts(c);
+    arms.len() > 1 && arms.iter().all(|a| matches!(a, BExpr::Cmp { op: CmpOp::Eq, .. }))
+}
+
 /// match_orclause_to_indexcol(): key = a OR key = b ... as key IN (a, b, ...)
 pub fn or_list(c: &BExpr) -> Option<BExpr> {
     let arms = disjuncts(c);
@@ -2149,7 +2166,7 @@ pub(crate) fn btree_clause(c: &BExpr, keys: &[BExpr], value: &dyn Fn(&BExpr) -> 
     let list = if let BExpr::Or(..) = c { or_list(c) } else { None };
     keys.iter().enumerate().find_map(|(i, k)| {
         let found = match list.as_ref().unwrap_or(c) {
-            BExpr::InList { expr, list, negated: false } if is_key(expr, k) && list.iter().all(is_const) => Found::Array { len: Some(list.len()), equal: true },
+            BExpr::InList { expr, list, negated: false } if is_key(expr, k) && list.iter().all(is_steady) => Found::Array { len: Some(list.len()), equal: true },
             BExpr::ScalarArrayOp { op, left, right, all: false } if *op != CmpOp::Ne && is_key(left, k) && value(right) => Found::Array { len: elements(right).map(|v| v.len()), equal: *op == CmpOp::Eq },
             BExpr::IsNull { expr, negated } if is_key(expr, k) => if *negated { Found::NotNull } else { Found::Null },
             c => match key_condition(c, k).or_else(|| key_condition_with(c, k, value))? {
@@ -2292,8 +2309,22 @@ pub fn best_index(cat: &Catalog, t: &Table, qual: &BExpr, s: &Settings) -> Optio
         rule: false,
         virt: None,
     };
-    // (their subqueries are planned already, and find no rows by an index)
-    let conds = conjuncts(qual).into_iter().filter(|c| !has_sublink(c)).cloned().collect();
+    // (their subqueries are planned already: a parameter stands for the value
+    // of each, if it is the same for all rows)
+    let mut subs: Vec<BExpr> = Vec::new();
+    const FIRST: usize = usize::MAX / 2;
+    let conds = conjuncts(qual)
+        .into_iter()
+        .map(|c| {
+            c.transform(&mut |e| {
+                (matches!(e, BExpr::SubLink { .. }) && is_steady(e)).then(|| {
+                    subs.push(e.clone());
+                    BExpr::Param(FIRST + subs.len() - 1)
+                })
+            })
+        })
+        .filter(|c| !has_sublink(c))
+        .collect();
     let scan = filter(Plan::SeqScan { table: t.name.clone(), rel: std::sync::Arc::new(rel) }, conds);
     let mut s = s.clone();
     s.enable.indexonlyscan = false;
@@ -2301,7 +2332,11 @@ pub fn best_index(cat: &Catalog, t: &Table, qual: &BExpr, s: &Settings) -> Optio
     loop {
         p = match p {
             Plan::Filter { input, .. } | Plan::Project { input, .. } => input,
-            Plan::IndexScan { index, ranges, order, .. } => return Some(IndexChoice { index: index.clone(), ranges: ranges.clone(), order: *order }),
+            p @ Plan::IndexScan { .. } => {
+                let p = crate::rewrite::rewrite_plan(p, 0, &|e, _| if let BExpr::Param(i) = e { i.checked_sub(FIRST).and_then(|i| subs.get(i).cloned()) } else { None });
+                let Plan::IndexScan { index, ranges, order, .. } = p else { unreachable!("the same node") };
+                return Some(IndexChoice { index, ranges, order });
+            }
             _ => return None,
         }
     }

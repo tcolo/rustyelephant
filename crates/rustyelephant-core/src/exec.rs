@@ -1008,6 +1008,8 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
                             lookups.push(key);
                         }
                     }
+                    // (_bt_preprocess_array_keys())
+                    lookups.sort();
                     let end = |key: &Vec<Datum>, b: &Option<(Datum, bool)>| match b {
                         Some((d, incl)) => Some((key.iter().cloned().chain([d.clone()]).collect(), *incl)),
                         None if key.is_empty() => None,
@@ -1104,6 +1106,67 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
                     count(seen);
                 }
                 if !matched && matches!(join, JoinType::Left | JoinType::Anti) { sink(null_extend(lr, *right_width)) } else { Ok(true) }
+            })
+        }
+        Plan::PartNestLoop(j) => {
+            let mut cache = j.memo.as_ref().map(|m| Cache::new(m.limit));
+            let once = j.unique || matches!(j.join, JoinType::Semi | JoinType::Anti);
+            let (parent, _) = levels(outer);
+            run(&j.left, ctx, outer, &mut |lr| {
+                let inside = Outer { row: &lr, parent, lateral: false };
+                let mut matched = false;
+                // (Some(false): no more rows are wanted at all)
+                let mut done = None;
+                let mut give = |rr: Row| -> PgResult<bool> {
+                    crate::interrupt::check_for_interrupts()?;
+                    let mut row = Vec::with_capacity(lr.len() + rr.len());
+                    row.extend_from_slice(&lr);
+                    row.extend(rr);
+                    if !is_true(j.qual.as_ref(), &row, ctx, outer)? {
+                        return Ok(true);
+                    }
+                    matched = true;
+                    if j.join == JoinType::Anti {
+                        done = Some(true);
+                    } else if !sink(row)? {
+                        done = Some(false);
+                    } else if once {
+                        done = Some(true);
+                    }
+                    Ok(done.is_none())
+                };
+                if let (Some(cache), Some(m)) = (&mut cache, &j.memo) {
+                    let start = ctx.instr.and_then(|i| i.now());
+                    let key = Key(m.keys.iter().map(|k| eval(k, &lr, ctx, outer)).collect::<PgResult<_>>()?);
+                    let rows = match cache.get(&key) {
+                        Some(rows) => rows,
+                        None => {
+                            let mut kept = Vec::new();
+                            run(&j.right.plan, ctx, Some(&inside), &mut |r| {
+                                kept.push(r);
+                                Ok(true)
+                            })?;
+                            let kept = Rc::new(kept);
+                            cache.put(key, kept.clone());
+                            kept
+                        }
+                    };
+                    if let Some(instr) = ctx.instr {
+                        instr.add(node_key(p) + 2, Instr { loops: 1, rows: rows.len() as u64, total: start.map(|s| s.elapsed()).unwrap_or_default(), cache: cache.counted(), ..Default::default() });
+                    }
+                    for r in rows.iter() {
+                        if !give(r.clone())? {
+                            break;
+                        }
+                    }
+                } else {
+                    run(&j.right.plan, ctx, Some(&inside), &mut give)?;
+                }
+                match done {
+                    Some(more) => Ok(more),
+                    None if !matched && matches!(j.join, JoinType::Left | JoinType::Anti) => sink(null_extend(lr, j.right_width)),
+                    None => Ok(true),
+                }
             })
         }
         Plan::SubqueryScan { query, .. } => {
@@ -1753,6 +1816,7 @@ fn starts_early(p: &Plan) -> bool {
         Plan::Filter { input, qual } => same(qual) && starts_early(input),
         Plan::Project { input, exprs } => exprs.iter().all(same) && starts_early(input),
         Plan::IndexNestLoop { left, qual, own, .. } => qual.iter().chain(own).all(same) && starts_early(left),
+        Plan::PartNestLoop(j) => j.qual.iter().chain(&j.given).all(same) && starts_early(&j.left),
         Plan::Append(a) => !a.order.is_empty() && a.parts.iter().all(|p| starts_early(&p.plan)),
         _ => false,
     }
@@ -3029,17 +3093,29 @@ fn merge_join(
         Ok(())
     };
     let work_mem = ctx.memory().0;
-    let load = || -> PgResult<Inner> {
-        let mut i = Inner { key: vec![], group: None, next: None, rest: stored(right, ctx, outer)?.into_reader()? };
+    // `last`: no row of the left side has a greater key
+    let load = |last: Option<&[Datum]>| -> PgResult<Inner> {
+        let rows = match last {
+            None => stored(right, ctx, outer)?,
+            Some(last) => {
+                let mut rows = Store::new(work_mem);
+                run(right, ctx, outer, &mut |r| {
+                    if key(&r, true)?.is_some_and(|k| order(&k, last) == Ordering::Greater) {
+                        return Ok(false);
+                    }
+                    rows.push(r)?;
+                    Ok(true)
+                })?;
+                rows
+            }
+        };
+        let mut i = Inner { key: vec![], group: None, next: None, rest: rows.into_reader()? };
         advance(&mut i)?;
         Ok(i)
     };
-    let mut inner: Option<Inner> = None;
-    let more = run(left, ctx, outer, &mut |lr| {
-        if inner.is_none() {
-            inner = Some(load()?);
-        }
-        let i = inner.as_mut().expect("just loaded");
+    // the right side is over, and the left side is of no use without it
+    let ended = std::cell::Cell::new(false);
+    let step = |i: &mut Inner, lr: Row, sink: &mut Sink| -> PgResult<bool> {
         let mut matched = false;
         if let Some(k) = key(&lr, false)? {
             if i.group.is_none() || order(&i.key, &k) != Ordering::Equal {
@@ -3068,6 +3144,10 @@ fn merge_join(
                     advance(i)?;
                 }
                 i.key.clone_from(&k);
+                if i.group.is_none() && i.next.is_none() && !fill_left {
+                    ended.set(true);
+                    return Ok(false);
+                }
             }
             if let Some((rows, joined)) = &mut i.group {
                 let mut first = None;
@@ -3099,13 +3179,55 @@ fn merge_join(
             }
         }
         if !matched && fill_left { sink(null_extend(lr, right_width)) } else { Ok(true) }
+    };
+    let mut inner: Option<Inner> = None;
+    // the first rows of the left side: if there are no more, the right one is
+    // only read up to their last key
+    const FEW: usize = 1000;
+    let mut first: Vec<Row> = Vec::new();
+    let mut more = run(left, ctx, outer, &mut |lr| {
+        if let Some(i) = &mut inner {
+            return step(i, lr, sink);
+        }
+        first.push(lr);
+        if first.len() < FEW && !fill_right {
+            return Ok(true);
+        }
+        let i = inner.insert(load(None)?);
+        for lr in first.drain(..) {
+            if !step(i, lr, sink)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     })?;
+    if inner.is_none() && !first.is_empty() {
+        let mut last = None;
+        for lr in first.iter().rev() {
+            last = key(lr, false)?;
+            if last.is_some() {
+                break;
+            }
+        }
+        let i = inner.insert(match &last {
+            Some(last) => load(Some(last))?,
+            // (nothing joins with NULLs)
+            None => Inner { key: vec![], group: None, next: None, rest: Store::new(work_mem).into_reader()? },
+        });
+        for lr in first {
+            more = step(i, lr, sink)?;
+            if !more {
+                break;
+            }
+        }
+    }
+    more |= ended.get();
     if !more || !fill_right {
         return Ok(more);
     }
     let mut i = match inner {
         Some(i) => i,
-        None => load()?,
+        None => load(None)?,
     };
     if !leave(i.group.take(), sink)? {
         return Ok(false);
