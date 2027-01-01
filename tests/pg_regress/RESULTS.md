@@ -1,10 +1,10 @@
 # Results of PostgreSQL's own tests
 
-PostgreSQL 19.0's regression and isolation tests against rustyelephant, 1 January 2027.
+PostgreSQL 19.0's regression and isolation tests against rustyelephant, 2 January 2027.
 
 | Suite | Files identical | Passed | Share |
 |---|---:|---:|---:|
-| Regression (SQL) | 63 of 243 | 50,655 of 54,961 statements | 92.2% |
+| Regression (SQL) | 63 of 243 | 50,661 of 54,961 statements | 92.2% |
 | Isolation (concurrent sessions) | 94 of 139 | 1,410 of 1,751 interleavings | 80.5% |
 
 A statement passes only if its whole output is byte for byte PostgreSQL's, messages and plans included. One different statement is enough for a file not to be identical.
@@ -76,7 +76,7 @@ This file is written by `tests/pg_regress/results.py` from the two `baseline.jso
 
 ## Most frequent reasons in the regression files
 
-1,958 statements fail without an error, with different output (often a plan of EXPLAIN or a different message). 382 only follow an earlier error in their transaction. The errors of the others:
+1,952 statements fail without an error, with different output (often a plan of EXPLAIN or a different message). 382 only follow an earlier error in their transaction. The errors of the others:
 
 | Statements | Files | Error |
 |---:|---:|---|
@@ -287,7 +287,7 @@ This file is written by `tests/pg_regress/results.py` from the two `baseline.jso
 | psql_crosstab | yes | 40 / 40 | 100.0% |  |
 | psql_pipeline | no | 345 / 371 | 93.0% | `relation "psql_pipeline_defer" does not exist` |
 | amutils | no | 3 / 10 | 30.0% | `function pg_indexam_has_property(oid, text) is not implemented yet` |
-| stats_ext | no | 881 / 920 | 95.8% | `relation "virtual_gen_stats" does not exist` |
+| stats_ext | no | 887 / 920 | 96.4% | `relation "virtual_gen_stats" does not exist` |
 | collate.linux.utf8 | yes | 3 / 3 | 100.0% |  |
 | collate.windows.win1252 | yes | 3 / 3 | 100.0% |  |
 | select_parallel | no | 240 / 250 | 96.0% | different output |

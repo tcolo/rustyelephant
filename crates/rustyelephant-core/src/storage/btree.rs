@@ -35,6 +35,13 @@ const FLAG_LEAF: u16 = 0x0004;
 /// Largest tuple accepted: a page must hold at least two of them.
 pub const MAX_TUPLE: usize = PAGE_USABLE / 2 - 32;
 
+/// A page with less than this is merged with the one beside it, if the two do
+/// not fill more than MERGED: that leaves room before it is split again
+const SPARSE: usize = PAGE_USABLE / 5 * 2;
+const MERGED: usize = PAGE_USABLE / 5 * 4;
+/// The same for VACUUM FULL
+const PACKED: usize = PAGE_USABLE / 10 * 9;
+
 /// (Page::filled)
 const UNKNOWN: usize = usize::MAX;
 
@@ -142,9 +149,11 @@ pub struct TreeFile {
     pub nblocks: u32,
     /// blocks referenced by the latest checkpoint image
     pub used: BTreeSet<BlockNo>,
-    /// blocks of the current image that the running checkpoint replaced
+    /// blocks that the next image does not need any more: those of pages that
+    /// were merged, and those that the running checkpoint replaced
     pub released: Vec<BlockNo>,
-    /// blocks written by the running checkpoint
+    /// blocks written by the running checkpoint, and by those before it that
+    /// failed: pages refer to them already
     pub allocated: Vec<BlockNo>,
     /// free blocks usable by the running checkpoint
     pub free: Vec<BlockNo>,
@@ -635,6 +644,12 @@ impl Btrees {
         let dir = self.dir.clone().expect("open_tree needs a data directory");
         let path = Self::tree_path(&dir, id);
         let f = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).map_err(io_err)?;
+        // (what a checkpoint wrote that did not get to its end, or what one
+        // did not get to cut off)
+        let size = nblocks as u64 * BLCKSZ as u64;
+        if f.metadata().map_err(io_err)?.len() > size {
+            f.set_len(size).map_err(io_err)?;
+        }
         let root = match root {
             Some(b) => Downlink::Disk(b),
             None => Downlink::Mem(self.alloc_page(Page::new(Body::Leaf(vec![]), None))),
@@ -803,6 +818,219 @@ impl Btrees {
         Ok(false)
     }
 
+    /// The leaf of a key, if that is in memory, with the way to it
+    pub fn find_leaf(&self, tree: TreeId, key: &[crate::types::Datum]) -> Option<(Vec<(PageId, usize)>, PageId)> {
+        self.trees.get(&tree)?;
+        Shared(self).descend(tree, key).ok()
+    }
+
+    /// The keys between which a page has its own: from the first one on, and
+    /// before the second one
+    pub fn bounds(&self, path: &[(PageId, usize)]) -> (Option<Key>, Option<Key>) {
+        let keys = |pid| match &self.page(pid).body {
+            Body::Inner { keys, .. } => keys,
+            Body::Leaf(_) => unreachable!(),
+        };
+        let lo = path.iter().rev().find(|(_, i)| *i > 0).map(|(p, i)| keys(*p)[i - 1].clone());
+        let hi = path.iter().rev().find_map(|(p, i)| keys(*p).get(*i).cloned());
+        (lo, hi)
+    }
+
+    /// Take dead tuples out of a leaf. The page is as dirty as before: its
+    /// image has none of them, or else it has changed since.
+    pub fn clean_leaf(&mut self, leaf: PageId, is_dead: &dyn Fn(&LeafTuple) -> bool) {
+        if matches!(&self.page(leaf).body, Body::Leaf(items) if items.iter().any(is_dead))
+            && let Body::Leaf(items) = &mut self.page_mut(leaf).body
+        {
+            items.retain(|t| !is_dead(t));
+        }
+    }
+
+    /// A page goes, and with the next checkpoint its block
+    fn discard(&mut self, tree: TreeId, pid: PageId) -> Body {
+        let block = self.page(pid).block;
+        self.trees.get_mut(&tree).expect("tree").file.released.extend(block);
+        let body = std::mem::replace(&mut self.page_mut(pid).body, Body::Leaf(vec![]));
+        self.free_page(pid);
+        body
+    }
+
+    /// Take child `idx` and a key beside it out of an inner page
+    fn unlink(&mut self, parent: PageId, idx: usize) -> Key {
+        let p = self.page_mut(parent);
+        p.dirty = true;
+        let Body::Inner { keys, children, .. } = &mut p.body else { unreachable!() };
+        children.remove(idx);
+        let sep = keys.remove(idx.saturating_sub(1));
+        if let Some(v) = self.unions.get_mut(&parent) {
+            v.remove(idx);
+        }
+        sep
+    }
+
+    /// Put child `idx + 1` of an inner page into child `idx`, if the two fill
+    /// no more than `most`
+    fn join_children(&mut self, tree: TreeId, parent: PageId, idx: usize, most: usize) -> PgResult<bool> {
+        let (left, right) = (self.child(tree, parent, idx)?, self.child(tree, parent, idx + 1)?);
+        let between = match (&self.page(left).body, &self.page(parent).body) {
+            (Body::Inner { .. }, Body::Inner { keys, .. }) => codec::encoded_len(&keys[idx]),
+            _ => 0,
+        };
+        if self.page(left).size() + self.page(right).size() + between > most {
+            return Ok(false);
+        }
+        let sep = self.unlink(parent, idx + 1);
+        let from = self.discard(tree, right);
+        self.unions.remove(&left);
+        if let Some(v) = self.unions.get_mut(&parent) {
+            v[idx] = None;
+        }
+        let p = self.page_mut(left);
+        p.dirty = true;
+        match (&mut p.body, from) {
+            (Body::Leaf(a), Body::Leaf(b)) => a.extend(b),
+            (Body::Inner { keys, children, .. }, Body::Inner { keys: k, children: c, .. }) => {
+                keys.push(sep);
+                keys.extend(k);
+                children.extend(c);
+            }
+            _ => unreachable!("pages side by side have the same level"),
+        }
+        Ok(true)
+    }
+
+    /// Take as many tuples as fit from the leaf `idx + 1` of an inner page to
+    /// the one before it
+    fn fill_leaf(&mut self, tree: TreeId, parent: PageId, idx: usize) -> PgResult<()> {
+        let (left, right) = (self.child(tree, parent, idx)?, self.child(tree, parent, idx + 1)?);
+        let (Body::Leaf(items), Body::Inner { keys, .. }) = (&self.page(right).body, &self.page(parent).body) else { return Ok(()) };
+        let (mut size, mut n) = (self.page(left).size(), 0);
+        while let Some(t) = items.get(n).filter(|t| size + t.taken() <= PACKED) {
+            size += t.taken();
+            n += 1;
+        }
+        // (a little is not worth writing both; and the new key between the
+        // two has to fit)
+        if size - self.page(left).size() < PAGE_USABLE / 20 || n >= items.len() {
+            return Ok(());
+        }
+        let sep = items[n].key.clone();
+        if self.page(parent).size() + codec::encoded_len(&sep) > PAGE_USABLE + codec::encoded_len(&keys[idx]) {
+            return Ok(());
+        }
+        let p = self.page_mut(right);
+        p.dirty = true;
+        let Body::Leaf(items) = &mut p.body else { unreachable!() };
+        let moved: Vec<LeafTuple> = items.drain(..n).collect();
+        let p = self.page_mut(left);
+        p.dirty = true;
+        let Body::Leaf(items) = &mut p.body else { unreachable!() };
+        items.extend(moved);
+        let p = self.page_mut(parent);
+        p.dirty = true;
+        let Body::Inner { keys, .. } = &mut p.body else { unreachable!() };
+        keys[idx] = sep;
+        if let Some(v) = self.unions.get_mut(&parent) {
+            (v[idx], v[idx + 1]) = (None, None);
+        }
+        Ok(())
+    }
+
+    /// btree_try_merge_pages(): a page that has little left in it goes into
+    /// one beside it, and so on upward. An empty one goes in any case.
+    /// `path` leads to the page
+    pub fn merge(&mut self, tree: TreeId, mut path: Vec<(PageId, usize)>, mut pid: PageId) -> PgResult<()> {
+        while let Some((parent, idx)) = path.pop() {
+            if self.page(pid).size() >= SPARSE {
+                return Ok(());
+            }
+            let Body::Inner { children, .. } = &self.page(parent).body else { unreachable!() };
+            let here = |i: usize| matches!(children.get(i), Some(Downlink::Mem(_)));
+            let n = children.len();
+            if n > 1 {
+                let left = idx.checked_sub(1);
+                let right = (idx + 1 < n).then_some(idx);
+                // (rather the one that is in memory)
+                let sides = if left.is_some_and(here) || !here(idx + 1) { [left, right] } else { [right, left] };
+                if matches!(&self.page(pid).body, Body::Leaf(items) if items.is_empty()) {
+                    self.unlink(parent, idx);
+                    self.discard(tree, pid);
+                } else {
+                    let mut done = false;
+                    for i in sides.into_iter().flatten() {
+                        done = done || self.join_children(tree, parent, i, MERGED)?;
+                    }
+                    if !done {
+                        return Ok(());
+                    }
+                }
+            }
+            pid = parent;
+        }
+        self.lower(tree)
+    }
+
+    /// A root with a single child is not needed
+    fn lower(&mut self, tree: TreeId) -> PgResult<()> {
+        while let Downlink::Mem(root) = self.trees[&tree].root
+            && let Body::Inner { children, .. } = &self.page(root).body
+            && let [only] = children[..]
+        {
+            self.trees.get_mut(&tree).expect("tree").root = only;
+            self.discard(tree, root);
+        }
+        Ok(())
+    }
+
+    /// Fill the leaves below one inner page, the one that `from` leads to.
+    /// Returns where the next one starts. `is_dead`: see insert()
+    pub fn pack(&mut self, tree: TreeId, from: Option<&Key>, is_dead: &dyn Fn(&LeafTuple) -> bool) -> PgResult<Option<Key>> {
+        let (mut path, leaf) = match from {
+            Some(k) => self.descend(tree, k)?,
+            None => {
+                let (mut path, mut pid) = (vec![], self.root_page(tree)?);
+                while let Body::Inner { .. } = self.page(pid).body {
+                    path.push((pid, 0));
+                    pid = self.child(tree, pid, 0)?;
+                }
+                (path, pid)
+            }
+        };
+        self.clean_leaf(leaf, is_dead);
+        let Some((parent, _)) = path.pop() else { return Ok(None) };
+        let next = self.bounds(&path).1;
+        let count = |bt: &Btrees| if let Body::Inner { children, .. } = &bt.page(parent).body { children.len() } else { unreachable!() };
+        let mut i = 0;
+        while i < count(self) {
+            let c = self.child(tree, parent, i)?;
+            self.clean_leaf(c, is_dead);
+            if i + 1 < count(self) {
+                let c = self.child(tree, parent, i + 1)?;
+                self.clean_leaf(c, is_dead);
+                if self.join_children(tree, parent, i, PACKED)? {
+                    continue;
+                }
+                self.fill_leaf(tree, parent, i)?;
+            }
+            i += 1;
+        }
+        self.merge(tree, path, parent)?;
+        Ok(next)
+    }
+
+    /// Copy a block to a free one for the running checkpoint
+    pub fn move_block(&mut self, tree: TreeId, block: BlockNo) -> PgResult<BlockNo> {
+        let mut buf = vec![0u8; BLCKSZ];
+        let f = self.trees[&tree].file.file.as_ref().ok_or_else(|| corrupt("tree has no storage file"))?;
+        f.read_exact_at(&mut buf, block as u64 * BLCKSZ as u64).map_err(io_err)?;
+        if deserialize_page(&buf).is_none() {
+            return Err(corrupt(&format!("tree {tree} block {block}")));
+        }
+        let b = self.write_new(tree, &buf)?;
+        self.trees.get_mut(&tree).expect("tree").file.released.push(block);
+        Ok(b)
+    }
+
     /// Split an overfull page and propagate separators upward.
     fn split(&mut self, tree: TreeId, mut path: Vec<(PageId, usize)>, mut pid: PageId) -> PgResult<()> {
         let append = std::mem::take(&mut self.append);
@@ -896,6 +1124,30 @@ impl Btrees {
         };
         f.allocated.push(b);
         b
+    }
+
+    /// Write an image to a block of the running checkpoint
+    pub fn write_new(&mut self, tree: TreeId, data: &[u8]) -> PgResult<BlockNo> {
+        let b = self.alloc_block(tree);
+        #[cfg(test)]
+        let r = super::FAIL_AFTER.with(|f| match f.get() {
+            Some(0 | u32::MAX) => {
+                f.set(Some(u32::MAX));
+                Err(corrupt("no space left"))
+            }
+            n => {
+                f.set(n.map(|n| n - 1));
+                self.write_block(tree, b, data)
+            }
+        });
+        #[cfg(not(test))]
+        let r = self.write_block(tree, b, data);
+        if let Err(e) = r {
+            // (nothing refers to it)
+            self.trees.get_mut(&tree).expect("tree").file.allocated.pop();
+            return Err(e);
+        }
+        Ok(b)
     }
 
     /// Replace child `idx` of an inner page by its storage block (eviction).

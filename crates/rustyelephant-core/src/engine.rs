@@ -4426,7 +4426,7 @@ impl Session {
         let part = Part { storage, cat: &cat, info: &info, params, param_types, ps: &ps, checked: false, client, rewritten: false, keep: source.as_ref().filter(|_| stmt.with().is_none_or(|w| w.modifying().is_none())).map(|(s, now)| (&**s, now)) };
         match stmt {
             Statement::Reindex(s) => crate::reindex::exec(storage, txn, &cat, &info, s, !self.autocommit_stmt),
-            Statement::Vacuum { vacuum, analyze, skip_locked, rels, only } => vacuum_stmt(storage, txn, &cat, &info, *vacuum, *analyze, *skip_locked, rels, only),
+            Statement::Vacuum { vacuum, full, analyze, skip_locked, rels, only } => vacuum_stmt(storage, txn, &cat, &info, *vacuum, *full, *analyze, *skip_locked, rels, only),
             Statement::Explain { options, stmt } => explain_stmt(storage, txn, &cat, &info, options, stmt, params, param_types, &ps),
             Statement::Select(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) => part.run_statement(txn, stmt, &mut self.ri),
             Statement::Copy(st) => {
@@ -5627,10 +5627,11 @@ pub(crate) fn resolve_fkey(cat: &Catalog, t: &Table, k: usize) -> PgResult<Vec<S
 // ----------------------------------------------------------------------
 
 /// VACUUM and ANALYZE. Old row versions live in the undo log, which cleans
-/// up after itself: VACUUM only counts the rows. The names are checked as
+/// up after itself: VACUUM only counts the rows, and VACUUM FULL fills the
+/// pages and cuts off the free end of the files. The names are checked as
 /// PostgreSQL does.
 #[allow(clippy::too_many_arguments)]
-fn vacuum_stmt(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, vacuum: bool, analyze: bool, skip_locked: bool, rels: &[(String, Vec<String>, crate::ast::Loc)], only: &[String]) -> PgResult<ExecResult> {
+fn vacuum_stmt(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, vacuum: bool, full: bool, analyze: bool, skip_locked: bool, rels: &[(String, Vec<String>, crate::ast::Loc)], only: &[String]) -> PgResult<ExecResult> {
     // (with: was it named?)
     let mut todo: Vec<(&Table, &[String], bool)> = Vec::new();
     let allowed = |oid: u32| cat.sec.owns(info.me.role, crate::acl::CLASS_DATABASE, crate::syscat::DATABASE_OID) || cat.sec.allows(crate::acl::Kind::Table, crate::acl::CLASS_REL, oid, info.me.role, crate::acl::MAINTAIN);
@@ -5694,6 +5695,10 @@ fn vacuum_stmt(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
             let rows = storage.scan(txn, t.oid)?;
             crate::statistics::counted(storage, txn, t, &rows, true)?;
             summarize_new(storage, txn, (cat, info), t)?;
+            if full {
+                let trees: Vec<u32> = std::iter::once(t.oid).chain(t.indexes.iter().map(|i| i.oid)).flat_map(|t| [t, t | crate::storage::toast::TOAST]).collect();
+                storage.compact(&trees)?;
+            }
             if let Some(s) = stats {
                 s.ran(t.oid, crate::stats::Run::Vacuum, start.elapsed(), Some(rows.len() as i64), true);
             }

@@ -5,6 +5,10 @@
 //!   page, older versions form a chain of undo records; 64-bit transaction
 //!   ids (oxid) and commit sequence numbers (CSN) for snapshots
 //! * row-level WAL written as one group per commit ([`wal`])
+//! * no VACUUM: once no snapshot needs the undo record of a deleted row, the
+//!   row leaves its page, and a page that has become sparse is merged with
+//!   the one beside it ([`Inner::purge`]); checkpoints move blocks away from
+//!   the end of a file that is mostly free, and cut it off
 //! * copy-on-write checkpoints: modified pages (and their parents) are
 //!   written to free blocks; a new checkpoint becomes current by atomically
 //!   replacing the control file, so storage always holds a consistent image
@@ -195,10 +199,20 @@ impl Txn {
     }
 }
 
+/// A row that a transaction has changed
+#[derive(Debug)]
+struct Change {
+    tree: TreeId,
+    /// it was deleted
+    deleted: bool,
+    key: Key,
+    undo: UndoLoc,
+}
+
 /// What a transaction has done so far
 #[derive(Debug, Default)]
 struct Done {
-    undo: Vec<(TreeId, Key, UndoLoc)>,
+    undo: Vec<Change>,
     ops: OpLog,
     created: Vec<TreeId>,
     dropped: Vec<TreeId>,
@@ -432,6 +446,11 @@ struct Inner {
     undone: BTreeSet<Oxid>,
     last_csn: Csn,
     undo: Undo,
+    /// the rows that transactions have deleted, and when they committed: as
+    /// long as a snapshot may still see them
+    deleted: VecDeque<(Csn, Vec<(TreeId, Key)>)>,
+    /// rows that nobody can see any more, to be taken out of their pages
+    purge: VecDeque<(TreeId, Key)>,
     /// waits-for graph for deadlock detection
     /// by session
     waits: HashMap<i32, Wait>,
@@ -589,6 +608,11 @@ impl Versions<'_> {
         matches!(self.xstate(h.xact), XState::Committed(c) if c <= snap)
     }
 
+    /// A deleted row that no snapshot can see any more
+    fn dead(&self, t: &LeafTuple, horizon: Csn) -> bool {
+        t.hdr.deleted && matches!(self.xstate(t.hdr.xact), XState::Committed(c) if c <= horizon)
+    }
+
     /// Walk the version chain to the version visible to (own, snap); own:
     /// a transaction, and where those of its changes start that it does
     /// not see
@@ -727,6 +751,9 @@ impl Inner {
             self.undo.recs.pop_front();
             self.undo.base += 1;
         }
+        while let Some((_, rows)) = self.deleted.pop_front_if(|d| d.0 <= h) {
+            self.purge.extend(rows);
+        }
         self.commits_since_prune += 1;
         if self.commits_since_prune >= 1024 {
             self.commits_since_prune = 0;
@@ -734,20 +761,59 @@ impl Inner {
         }
     }
 
-    fn rollback_entries(&mut self, entries: Vec<(TreeId, Key, UndoLoc)>) -> PgResult<()> {
-        for (tree, key, loc) in entries.into_iter().rev() {
+    /// What VACUUM does in PostgreSQL: take rows that nobody can see any more
+    /// out of their pages, and merge pages that have become sparse. trim()
+    /// says which rows, so nothing has to be searched. At most so many pages;
+    /// true: there is more to do
+    fn purge(&mut self, pages: usize) -> bool {
+        let horizon = self.horizon();
+        let mut cleaned = 0;
+        // (most rows go with another one, but each has to be looked at)
+        for _ in 0..pages.saturating_mul(32) {
+            if cleaned == pages {
+                break;
+            }
+            let Some((tree, key)) = self.purge.pop_front() else { return false };
+            // (a page that is not in memory has no such rows)
+            let Some((path, leaf)) = self.bt.find_leaf(tree, &key) else { continue };
+            // it has gone with another one of its page, or was rolled back
+            if !matches!(self.bt.body(leaf), Body::Leaf(items) if items.binary_search_by(|t| codec::cmp_keys(&t.key, &key)).is_ok_and(|i| self.versions().dead(&items[i], horizon))) {
+                let _ = self.bt.merge(tree, path, leaf);
+                continue;
+            }
+            cleaned += 1;
+            let (lo, hi) = self.bt.bounds(&path);
+            // those beside it go with it
+            while self.purge.pop_front_if(|n| n.0 == tree && lo.as_ref().is_none_or(|k| codec::cmp_keys(k, &n.1).is_le()) && hi.as_ref().is_none_or(|k| codec::cmp_keys(&n.1, k).is_lt())).is_some() {}
+            let Inner { bt, xacts, undo, .. } = &mut *self;
+            let v = Versions { xacts, undo };
+            bt.clean_leaf(leaf, &|t| v.dead(t, horizon));
+            // (a page beside it that cannot be read is no reason to fail:
+            // nothing has changed then)
+            let _ = bt.merge(tree, path, leaf);
+        }
+        !self.purge.is_empty()
+    }
+
+    fn rollback_entries(&mut self, entries: Vec<Change>) -> PgResult<()> {
+        for Change { tree, key, undo: loc, .. } in entries.into_iter().rev() {
             if !self.bt.has_tree(tree) {
                 continue;
             }
             let rec = self.undo.get(loc).cloned().expect("undo record of a running transaction");
             match rec.prev {
                 Some((hdr, row, reserve)) => {
+                    // (it may have been its turn while it was hidden)
+                    if hdr.deleted {
+                        self.purge.push_back((tree, key.clone()));
+                    }
                     let l = self.bt.locate(tree, &key)?;
                     let i = l.pos.expect("rolled-back tuple exists");
                     self.bt.replace(l.leaf, i, LeafTuple { key, hdr, row, reserve });
                 }
                 None => {
                     self.bt.remove(tree, &key)?;
+                    self.purge.push_back((tree, key));
                 }
             }
         }
@@ -1020,6 +1086,8 @@ impl Storage {
             undone: BTreeSet::new(),
             last_csn: 0,
             undo: Undo { base: 1, recs: VecDeque::new() },
+            deleted: VecDeque::new(),
+            purge: VecDeque::new(),
             waits: HashMap::new(),
             owners: HashMap::new(),
             wal: None,
@@ -1477,7 +1545,9 @@ impl Storage {
             g.undone.insert(txn.oxid());
         }
         let r = g.finish_abort(&txn);
+        drop(g);
         self.cv.notify_all();
+        self.purge_all();
         r
     }
 
@@ -1556,7 +1626,9 @@ impl Storage {
             if let Some(n) = notes {
                 n.done(txn.pid);
             }
+            drop(g);
             self.cv.notify_all();
+            self.purge_all();
             return Ok(());
         }
         // Index builds and writers of the same table must not overlap: the
@@ -1627,6 +1699,11 @@ impl Storage {
         } else {
             g.finish_commits(end);
         }
+        let changes = std::mem::take(&mut txn.done.borrow_mut().undo);
+        let deleted: Vec<_> = changes.into_iter().filter(|c| c.deleted).map(|c| (c.tree, c.key)).collect();
+        if !deleted.is_empty() {
+            g.deleted.push_back((csn, deleted));
+        }
         g.release(&txn);
         if let Some(n) = notes {
             n.done(txn.pid);
@@ -1638,7 +1715,55 @@ impl Storage {
         if wal_big || (too_many_pages && g.dir.is_some()) {
             checkpoint_locked(&mut g)?;
         }
+        drop(g);
+        self.purge_all();
         Ok(())
+    }
+
+    /// Clean up after the transactions that have ended, in steps, so that
+    /// others can go on
+    fn purge_all(&self) {
+        while !self.share().purge.is_empty() && self.lock().purge(64) {
+            std::thread::yield_now();
+        }
+    }
+
+    /// VACUUM FULL: fill the pages of these trees, and give the space that is
+    /// left over back to the operating system. Others can go on meanwhile
+    pub fn compact(&self, trees: &[TreeId]) -> PgResult<()> {
+        for &tree in trees {
+            let mut from = None;
+            loop {
+                crate::interrupt::check_for_interrupts()?;
+                let mut g = self.lock();
+                if !g.bt.has_tree(tree) {
+                    break;
+                }
+                let horizon = g.horizon();
+                let Inner { bt, xacts, undo, .. } = &mut *g;
+                let v = Versions { xacts, undo };
+                from = bt.pack(tree, from.as_ref(), &|t| v.dead(t, horizon))?;
+                if g.bt.page_count() > g.opts.max_pages + g.opts.max_pages / 4 {
+                    checkpoint_locked(&mut g)?;
+                }
+                if from.is_none() {
+                    break;
+                }
+            }
+        }
+        // the first one gets rid of the old pages, the next ones move what is
+        // at the end of the files
+        self.checkpoint()?;
+        let size = |g: &Inner| trees.iter().filter_map(|t| g.bt.trees.get(t)).map(|t| t.file.nblocks as u64).sum::<u64>();
+        loop {
+            crate::interrupt::check_for_interrupts()?;
+            let mut g = self.lock();
+            let before = size(&g);
+            checkpoint_moving(&mut g, trees)?;
+            if size(&g) >= before {
+                return Ok(());
+            }
+        }
     }
 
     /// The statement has ended: it does not wait for a row or a lock any
@@ -2501,7 +2626,7 @@ impl Storage {
                 loc
             }
         };
-        txn.done.borrow_mut().undo.push((tree, key.clone(), loc));
+        txn.done.borrow_mut().undo.push(Change { tree, deleted: mode == WriteMode::Delete, key: key.clone(), undo: loc });
         match &row {
             _ if logged => {}
             Some(row) if mode != WriteMode::Delete => txn.done.borrow_mut().ops.put(tree, &key, row),
@@ -2661,7 +2786,9 @@ pub(crate) fn check_crc(b: &[u8]) -> Option<&[u8]> {
 /// Write the image of a page (and, for inner pages, its in-memory
 /// subtree). Unchanged pages keep their block; changed ones go to free
 /// blocks. Returns the page's block in the new image.
-fn write_page(g: &mut Inner, tree: TreeId, pid: PageId, ckpt: u32, horizon: Csn, evict: bool) -> PgResult<BlockNo> {
+/// Blocks from `above` on move to free ones before it.
+fn write_page(g: &mut Inner, tree: TreeId, pid: PageId, ckpt: u32, horizon: Csn, evict: bool, above: Option<BlockNo>) -> PgResult<BlockNo> {
+    let moves = |b: BlockNo| above.is_some_and(|a| b >= a);
     let is_leaf = matches!(g.bt.body(pid), Body::Leaf(_));
     if is_leaf {
         // freeze tuples visible to everyone and drop dead ones (page-level cleanup)
@@ -2692,7 +2819,7 @@ fn write_page(g: &mut Inner, tree: TreeId, pid: PageId, ckpt: u32, horizon: Csn,
             let p = g.bt.page(pid);
             (p.dirty, p.block)
         };
-        if dirty || block.is_none() {
+        if dirty || block.is_none_or(moves) {
             // the image holds the latest committed version of every row
             let rows: Vec<(Key, Row)> = match g.bt.body(pid) {
                 Body::Leaf(items) => items.iter().filter_map(|t| g.read_version(t, (0, 0), g.last_csn).map(|r| (t.key.clone(), r))).collect(),
@@ -2700,8 +2827,7 @@ fn write_page(g: &mut Inner, tree: TreeId, pid: PageId, ckpt: u32, horizon: Csn,
             };
             let refs: Vec<(&Key, &Row)> = rows.iter().map(|(k, r)| (k, r)).collect();
             let img = btree::serialize_leaf(&refs, ckpt);
-            let b = g.bt.alloc_block(tree);
-            g.bt.write_block(tree, b, &img)?;
+            let b = g.bt.write_new(tree, &img)?;
             if let Some(old) = block {
                 g.bt.trees.get_mut(&tree).unwrap().file.released.push(old);
             }
@@ -2713,20 +2839,35 @@ fn write_page(g: &mut Inner, tree: TreeId, pid: PageId, ckpt: u32, horizon: Csn,
         return Ok(block.unwrap());
     }
 
-    let children: Vec<Downlink> = match g.bt.body(pid) {
-        Body::Inner { children, .. } => children.clone(),
+    let (level, children): (u16, Vec<Downlink>) = match g.bt.body(pid) {
+        Body::Inner { level, children, .. } => (*level, children.clone()),
         _ => unreachable!(),
     };
     let mut blocks = Vec::with_capacity(children.len());
     let mut changed = false;
-    for (i, dl) in children.into_iter().enumerate() {
+    for (i, mut dl) in children.into_iter().enumerate() {
+        // (what is below an inner page may have to move)
+        if above.is_some() && level > 1 && matches!(dl, Downlink::Disk(_)) {
+            dl = Downlink::Mem(g.bt.child(tree, pid, i)?);
+        }
         match dl {
+            Downlink::Disk(b) if moves(b) => {
+                let b = g.bt.move_block(tree, b)?;
+                if let Body::Inner { children, .. } = g.bt.body_mut(pid) {
+                    children[i] = Downlink::Disk(b);
+                }
+                // (should this checkpoint fail: the image of this page has
+                // the block that goes)
+                g.bt.page_mut(pid).dirty = true;
+                blocks.push(b);
+            }
             Downlink::Disk(b) => blocks.push(b),
             Downlink::Mem(c) => {
                 let before = g.bt.page(c).block;
-                let b = write_page(g, tree, c, ckpt, horizon, evict)?;
+                let b = write_page(g, tree, c, ckpt, horizon, evict, above)?;
                 if before != Some(b) {
                     changed = true;
+                    g.bt.page_mut(pid).dirty = true;
                 }
                 blocks.push(b);
                 if evict && evictable(g, c) {
@@ -2739,13 +2880,12 @@ fn write_page(g: &mut Inner, tree: TreeId, pid: PageId, ckpt: u32, horizon: Csn,
         let p = g.bt.page(pid);
         (p.dirty, p.block)
     };
-    if dirty || changed || block.is_none() {
+    if dirty || changed || block.is_none_or(moves) {
         let img = match g.bt.body(pid) {
             Body::Inner { level, keys, .. } => btree::serialize_inner(*level, keys, &blocks, ckpt),
             _ => unreachable!(),
         };
-        let b = g.bt.alloc_block(tree);
-        g.bt.write_block(tree, b, &img)?;
+        let b = g.bt.write_new(tree, &img)?;
         if let Some(old) = block {
             g.bt.trees.get_mut(&tree).unwrap().file.released.push(old);
         }
@@ -2771,6 +2911,29 @@ fn evictable(g: &Inner, pid: PageId) -> bool {
 static CHECKPOINTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn checkpoint_locked(g: &mut Inner) -> PgResult<()> {
+    checkpoint_moving(g, &[])
+}
+
+/// So many blocks move in one checkpoint at most
+const MOVES: usize = 4096;
+
+/// Where the part of a file begins whose blocks the next checkpoint should
+/// move to free ones before it. That is done once more than half of a file is
+/// free; `all`: for VACUUM FULL, in any case
+fn first_to_move(f: &btree::TreeFile, all: bool) -> Option<BlockNo> {
+    let used = f.used.len() as u32;
+    if !all && (f.nblocks < 64 || f.nblocks / 2 <= used) {
+        return None;
+    }
+    // (some room for pages that are written anyway)
+    let keep = used + if all { used / 64 + 4 } else { used / 8 + 16 };
+    let most = f.used.iter().rev().nth(MOVES - 1).copied().unwrap_or(0);
+    (keep < f.nblocks).then_some(keep.max(most))
+}
+
+/// A checkpoint; of the trees in `compact`, blocks at the end of the files
+/// move to free ones before them
+fn checkpoint_moving(g: &mut Inner, compact: &[TreeId]) -> PgResult<()> {
     let Some(dir) = g.dir.clone() else { return Ok(()) };
     // what is in the log so far has to be in the checkpoint: the log goes
     if let Some((file, end)) = g.committing.back().map(|c| c.end).and_then(|e| Some((g.wal.as_ref()?.file(), e))) {
@@ -2785,6 +2948,7 @@ fn checkpoint_locked(g: &mut Inner) -> PgResult<()> {
     }
     CHECKPOINTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let new = g.chkp + 1;
+    while g.purge(usize::MAX) {}
     let horizon = g.horizon();
     let evict = g.bt.page_count() > g.opts.max_pages;
 
@@ -2805,27 +2969,31 @@ fn checkpoint_locked(g: &mut Inner) -> PgResult<()> {
     for &id in &ids {
         {
             let f = &mut g.bt.trees.get_mut(&id).unwrap().file;
-            f.free = (0..f.nblocks).filter(|b| !f.used.contains(b)).rev().collect();
-            f.allocated.clear();
-            f.released.clear();
+            let failed: BTreeSet<BlockNo> = f.allocated.iter().copied().collect();
+            f.free = (0..f.nblocks).filter(|b| !f.used.contains(b) && !failed.contains(b)).rev().collect();
+        }
+        let above = first_to_move(&g.bt.trees[&id].file, compact.contains(&id));
+        if above.is_some() {
+            g.bt.root_page(id)?;
         }
         let root = match g.bt.trees[&id].root {
             Downlink::Disk(b) => b,
-            Downlink::Mem(pid) => write_page(g, id, pid, new as u32, horizon, evict)?,
+            Downlink::Mem(pid) => write_page(g, id, pid, new as u32, horizon, evict, above)?,
         };
         let f = &g.bt.trees[&id].file;
         if let Some(file) = &f.file {
             file.sync_data().map_err(io_err)?;
         }
         let mut used: BTreeSet<BlockNo> = f.used.clone();
+        used.extend(f.allocated.iter().copied());
         for b in &f.released {
             used.remove(b);
         }
-        used.extend(f.allocated.iter().copied());
+        let nblocks = used.last().map_or(0, |b| b + 1);
         let mut m = Vec::new();
         codec::put_u32(&mut m, MAP_MAGIC);
         codec::put_u32(&mut m, root);
-        codec::put_u32(&mut m, f.nblocks);
+        codec::put_u32(&mut m, nblocks);
         codec::put_u32(&mut m, used.len() as u32);
         for b in &used {
             codec::put_u32(&mut m, *b);
@@ -2872,6 +3040,14 @@ fn checkpoint_locked(g: &mut Inner) -> PgResult<()> {
     // old image's exclusive blocks are free from now on
     for (id, used) in maps {
         let f = &mut g.bt.trees.get_mut(&id).unwrap().file;
+        let nblocks = used.last().map_or(0, |b| b + 1);
+        if nblocks < f.nblocks {
+            // (if that fails, it is done at the next start)
+            if let Some(file) = &f.file {
+                let _ = file.set_len(nblocks as u64 * btree::BLCKSZ as u64);
+            }
+            f.nblocks = nblocks;
+        }
         f.used = used;
         f.free.clear();
         f.allocated.clear();
@@ -3002,6 +3178,7 @@ fn recover(g: &mut Inner, dir: &Path) -> PgResult<()> {
                         }
                         WalOp::Delete { tree, key } => {
                             g.bt.remove(tree, &key)?;
+                            g.purge.push_back((tree, key));
                         }
                     }
                 }
@@ -3017,11 +3194,19 @@ fn recover(g: &mut Inner, dir: &Path) -> PgResult<()> {
             }
         }
     }
+    while g.purge(usize::MAX) {}
     let mut w = WalWriter::open(&path, end, 0)?;
     w.sync = g.opts.sync_commit;
     g.synced.begin(w.end());
     g.wal = Some(w);
     Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// for the tests: so many more blocks can be written; u32::MAX: one could
+    /// not
+    static FAIL_AFTER: Cell<Option<u32>> = const { Cell::new(None) };
 }
 
 #[cfg(test)]
