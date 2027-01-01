@@ -68,11 +68,17 @@ pub fn create(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, key: 
     let storage = &db.storage;
     let shell = cat.types.named(key).and_then(|o| cat.types.get(o)).filter(|t| t.kind == Kind::Shell).cloned();
     let domain = matches!(def, TypeDef::Domain { .. });
+    if matches!(def, TypeDef::Base(_)) && !cat.sec.is_superuser(info.me.role) {
+        return pg_err!(code::INSUFFICIENT_PRIVILEGE, "must be superuser to create a base type");
+    }
     if (shell.is_none() || matches!(def, TypeDef::Shell) || domain) && !make_room(storage, txn, &cat.types, key)? {
         return Err(exists(key));
     }
     if let TypeDef::Range(attrs) = def {
         return create_range(storage, txn, cat, info, key, shell.as_deref(), attrs);
+    }
+    if let TypeDef::Base(defs) = def {
+        return create_base(storage, txn, cat, key, shell.as_deref(), defs);
     }
     let oid = match &shell {
         Some(t) => t.oid,
@@ -104,9 +110,9 @@ pub fn create(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, key: 
                 }
                 desc.push((a.name.clone(), ty));
             }
-            Kind::Composite(Composite { relid: storage.alloc_oid(), desc: Arc::new(desc), alone: true, comments: vec![] })
+            Kind::Composite(Composite { relid: storage.alloc_oid(), desc: Arc::new(desc), alone: true, of_type: 0, parents: vec![], comments: vec![] })
         }
-        TypeDef::Range(_) => unreachable!("made above"),
+        TypeDef::Range(_) | TypeDef::Base(_) => unreachable!("made above"),
         TypeDef::Domain { ty, collation, constraints } => Kind::Domain(define_domain(storage, cat, info, key, ty, *collation, constraints)?),
     };
     let array = kind != Kind::Shell;
@@ -120,6 +126,186 @@ pub fn create(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, key: 
     };
     write(storage, txn, &t, shell.is_none())?;
     Ok(ExecResult::command(if domain { "CREATE DOMAIN" } else { "CREATE TYPE" }))
+}
+
+/// DefineType()
+fn create_base(storage: &Storage, txn: &Txn, cat: &Catalog, key: &str, shell: Option<&UserType>, defs: &[crate::ast::DefElem]) -> PgResult<ExecResult> {
+    use crate::operatorcmds::{def_bool, def_function, def_string, def_type, lookup_function, no_function, type_id};
+    const CSTRING: u32 = 2275;
+    const INTERNAL: u32 = 2281;
+    const KNOWN: [&str; 19] = [
+        "like", "internallength", "input", "output", "receive", "send", "typmod_in", "typmod_out", "analyze", "subscript", "category", "preferred", "delimiter", "element", "default", "passedbyvalue", "alignment",
+        "storage", "collatable",
+    ];
+    let invalid = |m: String| PgError::new("42P17", m);
+    let Some(shell) = shell else {
+        return Err(PgError::new(code::DUPLICATE_OBJECT, format!("type \"{}\" does not exist", names::bare(key)))
+            .with_hint("Create the type as a shell type, then create its I/O functions, then do a full CREATE TYPE."));
+    };
+    let mut r = ExecResult::command("CREATE TYPE");
+    let mut given: [Option<&crate::ast::DefElem>; 19] = Default::default();
+    for d in defs {
+        let name = if d.name == "analyse" { "analyze" } else { &d.name };
+        let Some(k) = KNOWN.iter().position(|k| *k == name) else {
+            r.notices.push(("WARNING", format!("type attribute \"{}\" not recognized", d.name)));
+            continue;
+        };
+        if given[k].is_some() {
+            return pg_err!(code::SYNTAX_ERROR, "conflicting or redundant options");
+        }
+        given[k] = Some(d);
+    }
+    let warned = r.notices.clone();
+    let mut done = || -> PgResult<()> {
+        let get = |n: &str| given[KNOWN.iter().position(|k| *k == n).expect("known")];
+        let (mut len, mut byval, mut align, mut kept) = (-1i32, false, 'i', 'p');
+        if let Some(d) = get("like") {
+            let like = pgcat::type_row(type_id(cat, &def_type(d)?.0)?).ok_or_else(|| PgError::new(code::INTERNAL_ERROR, "cache lookup failed for type"))?;
+            (len, byval, align, kept) = (like.len as i32, like.byval, like.align, like.storage);
+        }
+        if let Some(d) = get("internallength") {
+            // defGetTypeLength()
+            len = match def_string(d)? {
+                s if s == "variable" => -1,
+                s => match s.parse() {
+                    Ok(n) => n,
+                    Err(_) => return pg_err!(code::SYNTAX_ERROR, "invalid argument for {}: \"{s}\"", d.name),
+                },
+            };
+        }
+        let mut category = 'U';
+        if let Some(d) = get("category") {
+            let p = def_string(d)?;
+            category = match p.bytes().next() {
+                Some(c @ 32..=126) => c as char,
+                _ => return pg_err!(code::INVALID_PARAMETER_VALUE, "invalid type category \"{p}\": must be simple ASCII"),
+            };
+        }
+        let preferred = get("preferred").map(def_bool).transpose()?.unwrap_or(false);
+        let delim = get("delimiter").map(def_string).transpose()?.and_then(|s| s.chars().next()).unwrap_or(',');
+        let elem = get("element").map(|d| type_id(cat, &def_type(d)?.0)).transpose()?.unwrap_or(0);
+        if pgcat::type_row(elem).is_some_and(|t| t.typtype == 'p') {
+            return pg_err!(code::DATATYPE_MISMATCH, "array element type cannot be {}", format_type_be(elem));
+        }
+        let default = get("default").map(def_string).transpose()?;
+        byval = get("passedbyvalue").map(def_bool).transpose()?.unwrap_or(byval);
+        if let Some(d) = get("alignment") {
+            let a = def_string(d)?;
+            align = match a.to_lowercase().trim_start_matches("pg_catalog.") {
+                "double" | "float8" | "double precision" => 'd',
+                "int4" | "integer" => 'i',
+                "int2" | "smallint" => 's',
+                "char" | "bpchar" | "character" => 'c',
+                _ => return pg_err!(code::INVALID_PARAMETER_VALUE, "alignment \"{a}\" not recognized"),
+            };
+        }
+        if let Some(d) = get("storage") {
+            let a = def_string(d)?;
+            kept = match a.to_lowercase().as_str() {
+                "plain" => 'p',
+                "external" => 'e',
+                "extended" => 'x',
+                "main" => 'm',
+                _ => return pg_err!(code::INVALID_PARAMETER_VALUE, "storage \"{a}\" not recognized"),
+            };
+        }
+        let collation = if get("collatable").map(def_bool).transpose()?.unwrap_or(false) { 100 } else { 0 };
+        for (what, n) in [("input", "input"), ("output", "output")] {
+            if get(n).is_none() {
+                return Err(invalid(format!("type {what} function must be specified")));
+            }
+        }
+        if get("typmod_in").is_none() && get("typmod_out").is_some() {
+            return Err(invalid("type modifier output function is useless without a type modifier input function".into()));
+        }
+        // findTypeInputFunction() and its relatives: of one argument, or of
+        // three
+        let me = shell.oid;
+        let shown = || format_type_be(me);
+        let mut warn = vec![];
+        let mut volatile = |oid: u32, what: &str, name: &str| {
+            if pgcat::proc_row(oid).is_some_and(|p| p.volatile == 'v') {
+                warn.push(("WARNING", format!("type {what} function {} should not be volatile", names::dotted(name))));
+            }
+        };
+        let reader = |what: &str, first: u32| -> PgResult<Option<(u32, String)>> {
+            let Some(d) = get(what) else { return Ok(None) };
+            let name = def_function(d)?;
+            let types = [first, DataType::Oid.oid(), DataType::Int4.oid()];
+            let oid = match (lookup_function(&name, &types[..1])?, lookup_function(&name, &types)?) {
+                (Some(_), Some(_)) => return pg_err!(code::AMBIGUOUS_FUNCTION, "type {what} function {} has multiple matches", names::dotted(&name)),
+                (Some(o), _) | (_, Some(o)) => o,
+                _ => return Err(no_function(&name, &types[..1])),
+            };
+            if pgcat::proc_row(oid).is_none_or(|p| p.ret != me) {
+                return Err(invalid(format!("type {what} function {} must return type {}", names::dotted(&name), shown())));
+            }
+            Ok(Some((oid, name)))
+        };
+        let writer = |what: &str, ret: u32| -> PgResult<Option<(u32, String)>> {
+            let Some(d) = get(what) else { return Ok(None) };
+            let name = def_function(d)?;
+            let oid = lookup_function(&name, &[me])?.ok_or_else(|| no_function(&name, &[me]))?;
+            if pgcat::proc_row(oid).is_none_or(|p| p.ret != ret) {
+                return Err(invalid(format!("type {what} function {} must return type {}", names::dotted(&name), format_type_be(ret))));
+            }
+            Ok(Some((oid, name)))
+        };
+        let found = [(reader("input", CSTRING)?, "input"), (writer("output", CSTRING)?, "output"), (reader("receive", INTERNAL)?, "receive"), (writer("send", DataType::Bytea.oid())?, "send")];
+        let mut oids = [0; 7];
+        for (k, (f, what)) in found.iter().enumerate() {
+            if let Some((oid, name)) = f {
+                volatile(*oid, what, name);
+                oids[k] = *oid;
+            }
+        }
+        for (k, what, of, arg, ret) in [(4, "typmod_in", "typmod_in", 1263, DataType::Int4.oid()), (5, "typmod_out", "typmod_out", DataType::Int4.oid(), CSTRING)] {
+            let Some(d) = get(what) else { continue };
+            let name = def_function(d)?;
+            oids[k] = lookup_function(&name, &[arg])?.ok_or_else(|| no_function(&name, &[arg]))?;
+            if pgcat::proc_row(oids[k]).is_none_or(|p| p.ret != ret) {
+                return Err(invalid(format!("{of} function {} must return type {}", names::dotted(&name), format_type_be(ret))));
+            }
+            volatile(oids[k], if k == 4 { "modifier input" } else { "modifier output" }, &name);
+        }
+        oids[6] = elem;
+        if elem != 0 && !(len > 0 && !byval && pgcat::type_row(elem).is_some_and(|t| t.len > 0)) {
+            return pg_err!(code::INVALID_PARAMETER_VALUE, "element type cannot be specified without a subscripting function");
+        }
+        // TypeCreate()
+        if !(len > 0 || len == -1 || len == -2) || len > i16::MAX as i32 {
+            return Err(invalid(format!("invalid type internal size {len}")));
+        }
+        if byval {
+            let Some(want) = [(1, 'c'), (2, 's'), (4, 'i'), (8, 'd')].iter().find(|x| x.0 == len) else {
+                return Err(invalid(format!("internal size {len} is invalid for passed-by-value type")));
+            };
+            if want.1 != align {
+                return Err(invalid(format!("alignment \"{align}\" is invalid for passed-by-value type of size {len}")));
+            }
+        } else if len == -1 && !matches!(align, 'i' | 'd') || len == -2 && align != 'c' {
+            return Err(invalid(format!("alignment \"{align}\" is invalid for variable-length type")));
+        }
+        if kept != 'p' && len != -1 {
+            return Err(invalid("fixed-size types must have storage PLAIN".into()));
+        }
+        // (its values are those of the type whose functions these are)
+        let source = |oid: u32| pgcat::proc_row(oid).filter(|p| p.lang == 'i').map_or("", |p| p.src);
+        let form = pgcat::data::TYPES.iter().find(|t| t.typtype == 'b' && t.input == source(oids[0]) && t.output == source(oids[1]) && t.elem == 0);
+        let Some(form) = form.and_then(|t| DataType::from_oid(t.oid)) else {
+            return pg_err!(code::FEATURE_NOT_SUPPORTED, "a type whose input and output functions are not those of one built-in type is not implemented yet");
+        };
+        let base = pgtype::Base { form, oids, len: len as i16, byval, align, storage: kept, category, preferred, delim, collation, default };
+        let t = UserType { oid: shell.oid, key: key.to_string(), array_oid: storage.alloc_oid(), array_name: pgtype::array_name(&cat.types, key), comment: shell.comment.clone(), kind: Kind::Base(Box::new(base)) };
+        write(storage, txn, &t, false)?;
+        r.notices.extend(warn);
+        Ok(())
+    };
+    done().map_err(|mut e| {
+        e.extra().notices.extend(warned);
+        e
+    })?;
+    Ok(r)
 }
 
 /// DefineRange()
@@ -522,7 +708,7 @@ pub fn alter(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, domain
             }
         }
         A::Attributes(cmds) => return alter_attributes(db, txn, cat, info, &old, cmds, r, ri),
-        A::RenameAttribute { from, to, .. } => {
+        A::RenameAttribute { from, to, cascade, .. } => {
             let Kind::Composite(c) = &mut t.kind else { return Err(not_composite(&old)) };
             if !old.own() {
                 return Err(not_composite(&old));
@@ -536,6 +722,7 @@ pub fn alter(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, domain
             c.desc = Arc::new(desc);
             c.comments.iter_mut().filter(|x| x.0 == *from).for_each(|x| x.0 = to.clone());
             follow_rename(storage, txn, cat, info, &t, from, to)?;
+            change_typed_tables(db, txn, cat, info, &old, &[], Some((from, to, *cascade)))?;
         }
         _ => {
             let Kind::Domain(d) = &mut t.kind else { return Err(not_domain(&old)) };
@@ -892,7 +1079,7 @@ fn alter_attributes(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo,
             }
         }
     }
-    let new = UserType { kind: Kind::Composite(Composite { relid: c.relid, desc: Arc::new(desc), alone: true, comments }), ..t.clone() };
+    let new = UserType { kind: Kind::Composite(Composite { relid: c.relid, desc: Arc::new(desc), alone: true, of_type: 0, parents: vec![], comments }), ..t.clone() };
     // what uses each attribute that goes, and then what the new types break
     let mut gone: Vec<(Option<(&String, bool)>, Vec<User>)> = Vec::new();
     for cmd in cmds {
@@ -900,7 +1087,7 @@ fn alter_attributes(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo,
             && c.desc.iter().any(|d| d.0 == *name)
         {
             let rest = c.desc.iter().filter(|d| d.0 != *name).cloned().collect();
-            let without = UserType { kind: Kind::Composite(Composite { relid: c.relid, desc: Arc::new(rest), alone: true, comments: vec![] }), ..t.clone() };
+            let without = UserType { kind: Kind::Composite(Composite { relid: c.relid, desc: Arc::new(rest), alone: true, of_type: 0, parents: vec![], comments: vec![] }), ..t.clone() };
             let mut users = broken_by(cat, info, &without, cat);
             users.retain(|u| !gone.iter().any(|g| g.1.iter().any(|x| u.same(x))));
             gone.push((Some((name, *cascade)), users));
@@ -953,12 +1140,104 @@ fn alter_attributes(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo,
             }
         }
     }
+    change_typed_tables(db, txn, cat, info, t, cmds, None)?;
     write(&db.storage, txn, &new, false)?;
     let same = from.len() == c.desc.len() && from.iter().enumerate().all(|(i, f)| *f == Some(i));
     if !same {
         reshape(&db.storage, txn, cat, info, t.oid, &from)?;
     }
     Ok(r)
+}
+
+/// check_of_type()
+fn of_type(cat: &Catalog, info: &SessionInfo, t: &TypeName) -> PgResult<Arc<UserType>> {
+    let oid = crate::operatorcmds::type_id(cat, t).map_err(|e| crate::analyze::errpos(e, t.loc.get()))?;
+    let Some(u) = pgtype::get(oid).filter(|u| u.composite().is_some()) else {
+        return pg_err!(code::WRONG_OBJECT_TYPE, "type {} is not a composite type", format_type_be(oid));
+    };
+    if u.composite().is_some_and(|c| !c.alone) {
+        return Err(PgError::new(code::WRONG_OBJECT_TYPE, format!("type {} is the row type of another table", format_type_be(oid))).with_detail("A typed table must use a stand-alone composite type created with CREATE TYPE."));
+    }
+    crate::acl::check_type(cat, info, &DataType::Composite(oid))?;
+    Ok(u)
+}
+
+/// transformOfType(), and the options that the command has for the columns
+pub fn typed_table(cat: &Catalog, info: &SessionInfo, c: &crate::ast::CreateTableStmt, t: &TypeName) -> PgResult<crate::ast::CreateTableStmt> {
+    let u = of_type(cat, info, t)?;
+    let mut new = crate::ast::CreateTableStmt { typed: u.oid, of_type: None, source: String::new(), columns: vec![], ..c.clone() };
+    let desc = pgtype::row_desc(u.oid).unwrap_or_default();
+    for (i, x) in c.columns.iter().enumerate() {
+        if c.columns[..i].iter().any(|y| y.name == x.name) {
+            return pg_err!(code::DUPLICATE_COLUMN, "column \"{}\" specified more than once", x.name);
+        }
+        if !desc.iter().any(|d| d.0 == x.name) {
+            return pg_err!(code::UNDEFINED_COLUMN, "column \"{}\" does not exist", x.name);
+        }
+    }
+    if c.columns.iter().any(|x| x.identity.is_some()) {
+        return pg_err!(code::FEATURE_NOT_SUPPORTED, "identity columns are not supported on typed tables");
+    }
+    for (name, ty) in desc.iter() {
+        let mut col = match c.columns.iter().find(|x| x.name == *name) {
+            Some(x) => x.clone(),
+            None => crate::parser::plain_column(name)?,
+        };
+        col.type_name = crate::parser::parse_type_name(&ty.stored())?;
+        new.columns.push(col);
+    }
+    Ok(new)
+}
+
+/// ATExecAddOf()
+pub fn attach_type(cat: &Catalog, info: &SessionInfo, t: &crate::catalog::Table, n: &TypeName) -> PgResult<u32> {
+    let u = of_type(cat, info, n)?;
+    if !t.parents.is_empty() {
+        return pg_err!(code::WRONG_OBJECT_TYPE, "typed tables cannot inherit");
+    }
+    let desc = pgtype::row_desc(u.oid).unwrap_or_default();
+    let wrong = |m: String| PgError::new(code::DATATYPE_MISMATCH, m);
+    for (i, (name, ty)) in desc.iter().enumerate() {
+        let Some(c) = t.columns.get(i) else { return Err(wrong(format!("table is missing column \"{name}\""))) };
+        if c.name != *name {
+            return Err(wrong(format!("table has column \"{}\" where type requires \"{name}\"", c.name)));
+        }
+        if c.ty != *ty {
+            return Err(wrong(format!("table \"{}\" has different type for column \"{name}\"", names::bare(&t.name))));
+        }
+    }
+    match t.columns.get(desc.len()) {
+        Some(c) => Err(wrong(format!("table has extra column \"{}\"", c.name))),
+        None => Ok(u.oid),
+    }
+}
+
+/// find_typed_table_dependencies(), and what ALTER TYPE changes in them
+fn change_typed_tables(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, t: &UserType, cmds: &[AttrCmd], rename: Option<(&str, &str, bool)>) -> PgResult<()> {
+    use crate::ast::AlterAction as A;
+    let tables: Vec<String> = cat.tables.values().filter(|x| x.of_type == t.oid).map(|x| x.name.clone()).collect();
+    if tables.is_empty() {
+        return Ok(());
+    }
+    if rename.is_some_and(|r| !r.2) || cmds.iter().any(|c| !matches!(c, AttrCmd::Add { cascade: true, .. } | AttrCmd::Drop { cascade: true, .. } | AttrCmd::Alter { cascade: true, .. })) {
+        return Err(PgError::new(code::DEPENDENT_OBJECTS_STILL_EXIST, format!("cannot alter type \"{}\" because it is the type of a typed table", names::bare(&t.key))).with_hint("Use ALTER ... CASCADE to alter the typed tables too."));
+    }
+    for table in tables {
+        let mut actions = vec![A::Typed(0)];
+        actions.extend(rename.map(|(from, to, _)| A::RenameColumn { from: from.into(), to: to.into() }));
+        for c in cmds {
+            actions.push(match c {
+                AttrCmd::Add { attr, .. } => A::AddColumn { col: crate::ast::ColumnDef { type_name: attr.ty.clone(), ..crate::parser::plain_column(&attr.name)? }, if_not_exists: false },
+                AttrCmd::Drop { name, if_exists, .. } => A::DropColumn { name: name.clone(), if_exists: *if_exists, cascade: true },
+                AttrCmd::Alter { attr, .. } => A::AlterType { column: attr.name.clone(), type_name: attr.ty.clone(), using: None, loc: crate::ast::Loc::NONE },
+            });
+        }
+        actions.push(A::Typed(t.oid));
+        let a = crate::ast::AlterTableStmt { view: false, foreign: false, matview: false, only: false, table, if_exists: false, actions };
+        let cat = db.catalog(txn, info)?;
+        crate::engine::alter_table(&db.storage, txn, &cat, info, &a)?;
+    }
+    Ok(())
 }
 
 /// CheckAttributeType(): a row cannot have itself in it

@@ -319,7 +319,7 @@ fn check_number(n: i32, most: i32, what: &str) -> PgResult<()> {
 }
 
 /// LookupFuncWithArgs(OBJECT_FUNCTION), of built-in functions too
-fn function(cat: &Catalog, f: &FunctionRef) -> PgResult<u32> {
+pub fn function(cat: &Catalog, f: &FunctionRef) -> PgResult<u32> {
     let name = if names::explicit(&f.name).is_some() { f.name.clone() } else { names::qualified(names::NOWHERE, &f.name) };
     match &f.args {
         Some(a) => {

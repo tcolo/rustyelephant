@@ -958,6 +958,18 @@ impl Explainer<'_> {
         match e {
             BExpr::Grouping { args, .. } => Node::GroupingFunc { args: args.iter().map(&mut sub).collect(), set: None, masks: vec![] },
             BExpr::Not(a) => Node::BoolExpr { op: BoolOp::Not, args: vec![sub(a)] },
+            BExpr::Cat { func: crate::syscat::CatFunc::RowTid, args, ty } => match sub(&args[0]) {
+                // (the key's own name is that of a column)
+                Node::Var { index, levels_up: 0, .. } => {
+                    let alias = self.vars.get(index).map_or(String::new(), |v| v.0.clone());
+                    let at = self.vars.iter().position(|v| v.0 == alias && v.1 == "ctid").unwrap_or_else(|| {
+                        self.vars.push((alias, "ctid".into()));
+                        self.vars.len() - 1
+                    });
+                    Node::Var { index: at, levels_up: 0, ty: ty.clone() }
+                }
+                _ => Node::Raw("ctid".into(), ty.clone()),
+            },
             BExpr::IsNull { expr, negated } => Node::NullTest { arg: Box::new(sub(expr)), is_null: !negated, flat: true },
             BExpr::IsBool { expr, value, negated } => {
                 let kind = match (value, negated) {
@@ -1573,7 +1585,12 @@ impl Explainer<'_> {
 
     fn scan(&mut self, p: &Plan, name: &'static str, tag: &'static str, rel: &Rel) -> Shown {
         self.rtable += 1 + rel.pulled;
-        let (alias, out) = self.relation(rel);
+        let (alias, mut out) = self.relation(rel);
+        // (the key of a KEYED scan)
+        if matches!(p, Plan::SeqScan { table, .. } | Plan::IndexScan { table, .. } if table.starts_with(crate::catalog::KEYED)) && !rel.cols.last().is_some_and(|c| c.0 == "ctid") {
+            self.vars.push((alias.clone(), "ctid".into()));
+            out.push(Node::Var { index: self.vars.len() - 1, levels_up: 0, ty: DataType::Int8 });
+        }
         let schema = match tag {
             "CTE Name" => None,
             "Function Name" => Some("pg_catalog"),

@@ -5170,7 +5170,7 @@ thread_local! {
 fn operator(name: &'static str, l: u32, r: u32) -> u32 {
     let find = || pgcat::parse_oper::oper(name, l, r).map_or(0, |o| o.oid);
     // (what users make can change)
-    if l >= pgcat::FIRST_NORMAL_OID || r >= pgcat::FIRST_NORMAL_OID || !pgcat::user_opers().is_empty() {
+    if l >= pgcat::FIRST_NORMAL_OID || r >= pgcat::FIRST_NORMAL_OID || !pgcat::user_opers().is_empty() || !pgcat::user_casts().is_empty() {
         return find();
     }
     OPERATORS.with(|o| *o.borrow_mut().entry((name, l, r)).or_insert_with(find))

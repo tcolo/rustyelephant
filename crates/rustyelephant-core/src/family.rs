@@ -97,7 +97,12 @@ pub(crate) fn place(oid: &Datum, key: &Datum) -> Option<Place> {
 
 /// tableoid as a column of the scan
 pub(crate) fn table_oid_column(e: &BExpr, at: usize) -> BExpr {
-    e.transform(&mut |x| matches!(x, BExpr::TableOid).then_some(BExpr::Column(at)))
+    e.transform(&mut |x| match x {
+        BExpr::TableOid => Some(BExpr::Column(at)),
+        // (the next one is the key)
+        BExpr::Ctid => Some(BExpr::Column(at + 1)),
+        _ => None,
+    })
 }
 
 /// One changed row of UPDATE

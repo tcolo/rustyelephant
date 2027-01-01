@@ -187,7 +187,7 @@ pub fn index_stmt(t: &Table, i: &crate::inherit::AnIndex) -> CreateIndexStmt {
 fn tail_of(t: &Table, i: &crate::inherit::AnIndex) -> IndexTail {
     let Some(m) = &i.more else { return IndexTail::default() };
     let include = m.include.iter().map(|&c| IndexElem { name: Some(t.columns[c].name.clone()), ..Default::default() }).collect();
-    IndexTail { include, nulls_not_distinct: m.nulls_not_distinct, with: m.with.clone(), replident: false }
+    IndexTail { include, nulls_not_distinct: m.nulls_not_distinct, with: m.with.clone(), replident: false, clustered: false }
 }
 
 /// The same for the constraint that an index belongs to

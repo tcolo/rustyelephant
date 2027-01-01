@@ -257,13 +257,15 @@ pub struct ExecCtx<'a> {
     pub instr: Option<&'a Instrumentation>,
     /// the table of the row that a statement changes (BExpr::TableOid)
     pub tableoid: std::cell::Cell<u32>,
+    /// its key, if that is not in the row
+    pub ctid: RefCell<Datum>,
     /// below a Gather: what its processes share
     shared: RefCell<Option<Arc<crate::parallel::Shared>>>,
 }
 
 impl<'a> ExecCtx<'a> {
     pub fn new(catalog: &'a Catalog, rows: &'a dyn RowSource, params: &'a [Datum], session: &'a SessionInfo) -> Self {
-        ExecCtx { catalog, rows, params, session, cache: RefCell::new(HashMap::new()), hashed: RefCell::new(HashMap::new()), subvalues: Default::default(), worktables: RefCell::new(HashMap::new()), ctes: Default::default(), bound: Default::default(), memory: Default::default(), instr: None, tableoid: Default::default(), shared: Default::default() }
+        ExecCtx { catalog, rows, params, session, cache: RefCell::new(HashMap::new()), hashed: RefCell::new(HashMap::new()), subvalues: Default::default(), worktables: RefCell::new(HashMap::new()), ctes: Default::default(), bound: Default::default(), memory: Default::default(), instr: None, tableoid: Default::default(), ctid: RefCell::new(Datum::Null), shared: Default::default() }
     }
 
     /// What the processes below a Gather share, if there are several
@@ -2751,6 +2753,10 @@ pub fn eval(e: &BExpr, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> PgRes
     crate::interrupt::check_for_interrupts()?;
     match e {
         BExpr::Const(d) => Ok(d.clone()),
+        BExpr::Ctid => match ctx.ctid.borrow().clone() {
+            Datum::Null => pg_err!(code::FEATURE_NOT_SUPPORTED, "ctid is not implemented here yet"),
+            d => Ok(d),
+        },
         BExpr::TableOid => Ok(Datum::Oid(ctx.tableoid.get())),
         BExpr::Column(i) => Ok(row[*i].clone()),
         BExpr::WindowRef(k) => Ok(crate::node_window::window_ref(row, *k)),

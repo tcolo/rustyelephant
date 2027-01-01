@@ -281,6 +281,8 @@ pub enum BExpr {
     /// tableoid of the row that a statement changes, if that can be one of
     /// several tables
     TableOid,
+    /// the key of the row that a statement changes, for its ctid
+    Ctid,
     Const(Datum),
     /// a condition of row-level security: those of a lower level are
     /// evaluated first, and before the statement's own unless these cannot
@@ -1056,7 +1058,7 @@ impl BExpr {
         }
         let mut t = |x: &BExpr| Box::new(x.transform(f));
         match self {
-            BExpr::TableOid | BExpr::Const(_) | BExpr::Column(_) | BExpr::OuterColumn { .. } | BExpr::Param(_) | BExpr::WindowRef(_) | BExpr::SubValue(_) => self.clone(),
+            BExpr::TableOid | BExpr::Ctid | BExpr::Const(_) | BExpr::Column(_) | BExpr::OuterColumn { .. } | BExpr::Param(_) | BExpr::WindowRef(_) | BExpr::SubValue(_) => self.clone(),
             BExpr::Arith { op, ty, left, right } => BExpr::Arith { op: *op, ty: ty.clone(), left: t(left), right: t(right) },
             BExpr::Grouping { set, masks, args } => BExpr::Grouping { set: t(set), masks: masks.clone(), args: args.iter().map(|x| x.transform(f)).collect() },
             BExpr::Neg { ty, expr } => BExpr::Neg { ty: ty.clone(), expr: t(expr) },

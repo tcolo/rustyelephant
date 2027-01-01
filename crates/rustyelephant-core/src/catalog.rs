@@ -311,6 +311,8 @@ pub struct IndexMore {
     pub with: Vec<crate::reloptions::RelOption>,
     /// the replica identity of the table (indisreplident)
     pub replident: bool,
+    /// the index that the table was clustered by last (indisclustered)
+    pub clustered: bool,
 }
 
 /// What is not the default of an index's column. The entries are ordered
@@ -345,7 +347,7 @@ impl IndexMore {
     }
 
     fn has_tail(&self) -> bool {
-        !self.include.is_empty() || self.nulls_not_distinct || !self.with.is_empty() || self.replident
+        !self.include.is_empty() || self.nulls_not_distinct || !self.with.is_empty() || self.replident || self.clustered
     }
 
     pub fn each_expr(&self) -> impl Iterator<Item = &ast::Expr> {
@@ -408,6 +410,8 @@ pub struct Table {
     pub comments: BTreeMap<CommentTarget, String>,
     /// the tables it inherits from, or the one it is a partition of
     pub parents: Vec<u32>,
+    /// reloftype: the composite type of CREATE TABLE ... OF, or 0
+    pub of_type: u32,
     /// PARTITION BY: it has no rows itself
     pub partition_by: Option<std::sync::Arc<ast::PartitionSpec>>,
     /// a partition: FOR VALUES ...
@@ -586,6 +590,7 @@ pub struct Catalog {
     /// by oid
     pub functions: BTreeMap<u32, std::sync::Arc<crate::functions::Function>>,
     pub operators: std::sync::Arc<Vec<crate::pgcat::UserOper>>,
+    pub casts: std::sync::Arc<Vec<crate::pgcat::UserCast>>,
     pub opclasses: std::sync::Arc<crate::opclasscmds::Classes>,
     /// text search: the objects of users
     pub tsearch: std::sync::Arc<Vec<crate::tsearch::objects::Object>>,

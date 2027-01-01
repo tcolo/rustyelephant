@@ -80,6 +80,9 @@ pub enum DataType {
     /// the types that users make, by oid (see pgtype.rs)
     Enum(u32),
     Domain(u32),
+    /// with input and output functions: a value looks like one of a
+    /// built-in type (pgtype::form())
+    Base(u32),
     /// also the row type of a table or view
     Composite(u32),
     /// built-in or a user's, by oid (see adt/rangetypes.rs)
@@ -232,7 +235,7 @@ impl DataType {
             DataType::Basic(b) => b.oid(),
             DataType::Unknown => 705,
             DataType::Void => 2278,
-            DataType::Enum(o) | DataType::Domain(o) | DataType::Composite(o) | DataType::Range(o) | DataType::Multirange(o) => *o,
+            DataType::Enum(o) | DataType::Domain(o) | DataType::Base(o) | DataType::Composite(o) | DataType::Range(o) | DataType::Multirange(o) => *o,
         }
     }
 
@@ -285,7 +288,7 @@ impl DataType {
             17 => DataType::Bytea,
             705 => DataType::Unknown,
             2278 => DataType::Void,
-            _ if oid >= crate::pgcat::FIRST_NORMAL_OID => return crate::pgtype::data_type(oid),
+            _ if crate::pgtype::kept(oid) => return crate::pgtype::data_type(oid),
             _ => {
                 if let Some(t) = crate::adt::rangetypes::builtin(oid) {
                     return Some(t);
@@ -359,7 +362,7 @@ impl DataType {
             DataType::AclItem => 1034,
             DataType::NodeTree | DataType::Statistics(_) | DataType::Array(_) | DataType::Unknown | DataType::Void => 0,
             DataType::Range(o) | DataType::Multirange(o) if *o < crate::pgcat::FIRST_NORMAL_OID => crate::pgcat::get_array_type(*o),
-            DataType::Enum(o) | DataType::Domain(o) | DataType::Composite(o) | DataType::Range(o) | DataType::Multirange(o) => crate::pgtype::array_oid(*o),
+            DataType::Enum(o) | DataType::Domain(o) | DataType::Base(o) | DataType::Composite(o) | DataType::Range(o) | DataType::Multirange(o) => crate::pgtype::array_oid(*o),
         }
     }
 
@@ -434,7 +437,7 @@ impl DataType {
             DataType::Basic(b) => b.name().into(),
             DataType::Unknown => "unknown".into(),
             DataType::Void => "void".into(),
-            DataType::Enum(o) | DataType::Domain(o) | DataType::Composite(o) => crate::pgtype::format(*o).unwrap_or_else(|| "???".into()),
+            DataType::Enum(o) | DataType::Domain(o) | DataType::Base(o) | DataType::Composite(o) => crate::pgtype::format(*o).unwrap_or_else(|| "???".into()),
             DataType::Range(o) | DataType::Multirange(o) => crate::pgcat::format_type_be(*o),
         }
     }
@@ -443,7 +446,7 @@ impl DataType {
     pub fn stored(&self) -> String {
         match self {
             DataType::Range(o) | DataType::Multirange(o) if *o < crate::pgcat::FIRST_NORMAL_OID => self.name(),
-            DataType::Enum(o) | DataType::Domain(o) | DataType::Composite(o) | DataType::Range(o) | DataType::Multirange(o) => format!("\"{}\"", crate::pgtype::token(*o)),
+            DataType::Enum(o) | DataType::Domain(o) | DataType::Base(o) | DataType::Composite(o) | DataType::Range(o) | DataType::Multirange(o) => format!("\"{}\"", crate::pgtype::token(*o)),
             DataType::Array(e) => format!("{}[]", e.stored()),
             t => t.name(),
         }
@@ -493,7 +496,7 @@ impl DataType {
             DataType::Basic(b) => b.name(),
             DataType::Unknown => "unknown",
             DataType::Void => "void",
-            DataType::Enum(o) | DataType::Domain(o) | DataType::Composite(o) | DataType::Range(o) | DataType::Multirange(o) => crate::pgcat::type_row(*o).map_or("???", |r| r.name),
+            DataType::Enum(o) | DataType::Domain(o) | DataType::Base(o) | DataType::Composite(o) | DataType::Range(o) | DataType::Multirange(o) => crate::pgcat::type_row(*o).map_or("???", |r| r.name),
         }
     }
 
@@ -645,7 +648,7 @@ impl DataType {
     /// Same type ignoring typmods (precision, length).
     pub fn same_base(&self, o: &DataType) -> bool {
         match (self, o) {
-            (DataType::Enum(_) | DataType::Domain(_) | DataType::Composite(_) | DataType::Range(_) | DataType::Multirange(_), _) => self == o,
+            (DataType::Enum(_) | DataType::Domain(_) | DataType::Base(_) | DataType::Composite(_) | DataType::Range(_) | DataType::Multirange(_), _) => self == o,
             _ => std::mem::discriminant(self) == std::mem::discriminant(o),
         }
     }
@@ -721,7 +724,7 @@ fn array_typname(e: &DataType) -> &'static str {
         DataType::Geo(g) => g.array_name(),
         DataType::Basic(b) => b.array_name(),
         DataType::OidVector => "_oidvector",
-        DataType::Enum(_) | DataType::Domain(_) | DataType::Composite(_) | DataType::Range(_) | DataType::Multirange(_) => crate::pgcat::type_row(e.array_oid()).map_or("???", |r| r.name),
+        DataType::Enum(_) | DataType::Domain(_) | DataType::Base(_) | DataType::Composite(_) | DataType::Range(_) | DataType::Multirange(_) => crate::pgcat::type_row(e.array_oid()).map_or("???", |r| r.name),
         _ => "anyarray",
     }
 }
@@ -1287,6 +1290,7 @@ pub fn datum_from_text(s: &str, ty: &DataType) -> PgResult<Datum> {
         DataType::Enum(o) => crate::pgtype::enum_in(*o, s)?,
         // (whoever makes the value checks the constraints)
         DataType::Domain(_) => datum_from_text(s, &crate::pgtype::base_type(ty))?,
+        DataType::Base(_) => datum_from_text(s, &crate::pgtype::form(ty))?,
         DataType::Composite(o) => crate::adt::rowtypes::record_in(s, *o, &mut datum_from_text)?,
         DataType::Range(o) | DataType::Multirange(o) => {
             let sub = crate::adt::rangetypes::subtype(ty).ok_or_else(|| PgError::new(code::FEATURE_NOT_SUPPORTED, format!("the subtype of {} is not implemented yet", ty.name())))?;
@@ -1341,6 +1345,12 @@ fn check_length(s: &str, n: Option<u32>, pad: bool) -> PgResult<String> {
     Ok(s.to_string())
 }
 
+/// Can the bytes of one of these be those of the other (of the same size)?
+pub fn same_bits(a: &DataType, b: &DataType) -> bool {
+    use DataType as T;
+    matches!((a, b), (T::Int4, T::Float4) | (T::Float4, T::Int4) | (T::Int8, T::Float8) | (T::Float8, T::Int8))
+}
+
 /// Cast a datum to a target type. `explicit` = CAST/:: (vs assignment).
 pub fn cast_datum(d: Datum, from: &DataType, to: &DataType, explicit: bool) -> PgResult<Datum> {
     if d.is_null() {
@@ -1351,6 +1361,31 @@ pub fn cast_datum(d: Datum, from: &DataType, to: &DataType, explicit: bool) -> P
     }
     if from == to && !matches!(to, DataType::Varchar(Some(_)) | DataType::Char(_) | DataType::Numeric(Some(_)) | DataType::Bit(_) | DataType::Varbit(Some(_))) {
         return Ok(d);
+    }
+    // ConvertRowtypeExpr: by the names of the columns
+    if let (DataType::Composite(a), DataType::Composite(b), Datum::Record(r)) = (from, to, &d)
+        && a != b
+        && crate::pgtype::is_row_of(*a, *b)
+        && let (Some(have), Some(want)) = (crate::pgtype::row_desc(*a), crate::pgtype::row_desc(*b))
+    {
+        let vals = want.iter().map(|w| have.iter().position(|h| h.0 == w.0).and_then(|i| r.vals.get(i).cloned()).unwrap_or(Datum::Null)).collect();
+        return Ok(RecordVal::of_type(vals, *b));
+    }
+    if crate::pgcat::user_cast(from.oid(), to.oid()).is_some_and(|c| c.method == 'f') {
+        return pg_err!(code::FEATURE_NOT_SUPPORTED, "the function of the cast from {from} to {to} cannot be called here yet");
+    }
+    if let (DataType::Base(_), _) | (_, DataType::Base(_)) = (from, to) {
+        let binary = from != to && crate::pgcat::cast_row(from.oid(), to.oid()).is_some_and(|c| c.method == 'b');
+        let (a, b) = (crate::pgtype::form(from), crate::pgtype::form(to));
+        return match (&d, &b) {
+            _ if !binary => datum_from_text(&d.to_text().unwrap_or_default(), &b),
+            (Datum::Int4(v), DataType::Float4) => Ok(Datum::Float4(f32::from_bits(*v as u32))),
+            (Datum::Float4(v), DataType::Int4) => Ok(Datum::Int4(v.to_bits() as i32)),
+            (Datum::Int8(v), DataType::Float8) => Ok(Datum::Float8(f64::from_bits(*v as u64))),
+            (Datum::Float8(v), DataType::Int8) => Ok(Datum::Int8(v.to_bits() as i64)),
+            _ if a.same_base(&b) => Ok(d),
+            _ => cast_datum(d, &a, &b, explicit),
+        };
     }
     // the casts of the small types are functions, or change nothing
     if (matches!(d, Datum::Basic(_)) || matches!(to, DataType::Basic(_))) && !from.is_string() && *from != DataType::Unknown {

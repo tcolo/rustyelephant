@@ -238,7 +238,7 @@ pub(crate) fn plan<'c>(b: &mut Binder, cat: &'c Catalog, info: &SessionInfo, m: 
     };
     let row = |e: BExpr| {
         let e = target.on_join(e, key, width);
-        if target.family.is_some() { crate::family::table_oid_column(&e, target.table.columns.len()) } else { e }
+        if target.family.is_some() { crate::family::table_oid_column(&e, target.table.columns.len()) } else { engine::key_column(&e, target.table.columns.len()) }
     };
     let optimize = |plan: Plan| optimizer::optimize_query(Query { plan, columns: vec![] }, cat, &optimizer::no_self_joins(ps));
     let target_width = target.table.columns.len() + key;

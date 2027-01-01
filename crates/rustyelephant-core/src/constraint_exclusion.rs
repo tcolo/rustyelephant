@@ -35,7 +35,7 @@ fn is_lasting(e: &BExpr) -> bool {
     let mut lasting = true;
     e.transform(&mut |x| {
         lasting &= match x {
-            BExpr::Column(_) | BExpr::Const(_) | BExpr::Param(_) | BExpr::OuterColumn { .. } | BExpr::TableOid => true,
+            BExpr::Column(_) | BExpr::Const(_) | BExpr::Param(_) | BExpr::OuterColumn { .. } | BExpr::TableOid | BExpr::Ctid => true,
             BExpr::And(..) | BExpr::Or(..) | BExpr::Not(_) | BExpr::IsNull { .. } | BExpr::IsBool { .. } | BExpr::IsDistinct { .. } | BExpr::Cmp { .. } => true,
             BExpr::InList { .. } | BExpr::ScalarArrayOp { .. } | BExpr::ArrayCons { .. } | BExpr::Secure { .. } | BExpr::Like { .. } | BExpr::Regex { .. } => true,
             BExpr::Arith { ty, .. } | BExpr::Neg { ty, .. } => plain(ty),

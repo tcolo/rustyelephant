@@ -1405,6 +1405,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("relhastriggers", b(has_triggers(cat, tb.oid, Some(tb)))),
                     ("relpersistence", if tb.unlogged { t("u") } else { persistence(&tb.name) }),
                     ("reltype", o(crate::pgtype::row_type(tb.oid))),
+                    ("reloftype", o(tb.of_type)),
                     ("relrowsecurity", b(crate::policy::flags(cat, tb.oid).0)),
                     ("relforcerowsecurity", b(crate::policy::flags(cat, tb.oid).1)),
                     ("relkind", t(if tb.partitioned() { "p" } else if tb.matview.is_some() { "m" } else if tb.foreign.is_some() { "f" } else { "r" })),
@@ -1594,6 +1595,9 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     DataType::Geo(g) => ["point_", "lseg_", "path_", "box_", "line_", "circle_"].into_iter().find(|n| n.starts_with(g.name())).unwrap_or(typname),
                     _ => typname,
                 };
+                // (timestamptz_in is not timestamptzin)
+                let own = crate::pgcat::type_row(r.oid).and_then(|t| t.input.strip_suffix("in")).unwrap_or(io);
+                let io_own = if io.ends_with("range_") { io } else { own };
                 // name is subscriptable as a fixed-length array of "char"
                 let elem = if matches!(r.ty, DataType::Name | DataType::Geo(_)) { crate::pgcat::type_row(r.oid).map_or(0, |t| t.elem) } else { r.ty.elem_type().map(|e| e.oid()).unwrap_or(0) };
                 push(vec![
@@ -1616,10 +1620,10 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("typelem", o(elem)),
                     ("typarray", o(r.ty.array_oid())),
                     ("typsubscript", if elem != 0 && !matches!(r.ty, DataType::Int2Vector | DataType::OidVector) { reg("raw_array_subscript_handler") } else { reg("-") }),
-                    ("typinput", reg(&format!("{io}in"))),
-                    ("typoutput", reg(&format!("{io}out"))),
-                    ("typreceive", reg(&format!("{io}recv"))),
-                    ("typsend", reg(&format!("{io}send"))),
+                    ("typinput", reg(&format!("{io_own}in"))),
+                    ("typoutput", reg(&format!("{io_own}out"))),
+                    ("typreceive", reg(&format!("{io_own}recv"))),
+                    ("typsend", reg(&format!("{io_own}send"))),
                     ("typanalyze", reg(if matches!(io, "range_" | "multirange_") { if io == "range_" { "range_typanalyze" } else { "multirange_typanalyze" } } else { "-" })),
                     ("typalign", t(r.align.to_string())),
                     ("typstorage", t(type_storage(&r.ty))),
@@ -1651,12 +1655,15 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 }
             }
             let reg = |name: &str| Datum::Reg(crate::pgcat::builtins_named(name).first().map_or(0, |p| p.oid), RegName::Shown(Arc::from(name)));
+            let proc = |oid: u32| Datum::Reg(oid, RegName::Of(RegKind::Proc));
             for ty in cat.types.list() {
+                let io = ty.base().map_or([0; 7], |b| b.oids);
+                let preferred = ty.base().is_some_and(|b| b.preferred);
                 let ns = ns_oid(cat, &ty.key);
                 let Some(r) = crate::pgcat::type_row(ty.oid) else { continue };
                 let domain = ty.domain();
                 let base = domain.map(|d| &d.base);
-                let default = domain.and_then(|d| d.default.as_ref().map(|e| domain_default(&d.base, e)));
+                let default = domain.and_then(|d| d.default.as_ref().map(|e| domain_default(&d.base, e))).or_else(|| ty.base()?.default.clone());
                 push(vec![
                     ("oid", o(ty.oid)),
                     ("typname", t(r.name)),
@@ -1666,16 +1673,18 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("typbyval", b(r.byval)),
                     ("typtype", t(r.typtype.to_string())),
                     ("typcategory", t(r.category.to_string())),
-                    ("typispreferred", b(false)),
+                    ("typispreferred", b(preferred)),
                     ("typisdefined", b(ty.kind != crate::pgtype::Kind::Shell)),
                     ("typdelim", t(r.delim.to_string())),
                     ("typrelid", o(ty.composite().map_or(0, |c| c.relid))),
-                    ("typelem", o(0)),
+                    ("typelem", o(io[6])),
                     ("typarray", o(ty.array_oid)),
-                    ("typinput", reg(r.input)),
-                    ("typoutput", reg(r.output)),
-                    ("typreceive", reg(match r.typtype { 'e' => "enum_recv", 'd' => "domain_recv", 'c' => "record_recv", 'r' => "range_recv", 'm' => "multirange_recv", _ => "-" })),
-                    ("typsend", reg(&match r.typtype { 'e' => "enum_send".to_string(), 'c' => "record_send".into(), 'r' => "range_send".into(), 'm' => "multirange_send".into(), 'd' => r.output.replace("out", "send"), _ => "-".into() })),
+                    ("typmodin", proc(io[4])),
+                    ("typmodout", proc(io[5])),
+                    ("typinput", if io[0] != 0 { proc(io[0]) } else { reg(r.input) }),
+                    ("typoutput", if io[1] != 0 { proc(io[1]) } else { reg(r.output) }),
+                    ("typreceive", if io[2] != 0 { proc(io[2]) } else { reg(match r.typtype { 'e' => "enum_recv", 'd' => "domain_recv", 'c' => "record_recv", 'r' => "range_recv", 'm' => "multirange_recv", _ => "-" }) }),
+                    ("typsend", if io[3] != 0 { proc(io[3]) } else { reg(&match r.typtype { 'e' => "enum_send".to_string(), 'c' => "record_send".into(), 'r' => "range_send".into(), 'm' => "multirange_send".into(), 'd' => r.output.replace("out", "send"), _ => "-".into() }) }),
                     ("typanalyze", reg(match r.typtype { 'r' => "range_typanalyze", 'm' => "multirange_typanalyze", _ => "-" })),
                     ("typalign", t(r.align.to_string())),
                     ("typstorage", t(r.storage.to_string())),
@@ -1684,7 +1693,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("typtypmod", i4(base.map_or(-1, |t| typmod_of(t) as i64))),
                     ("typndims", i4(base.is_some_and(|t| matches!(t, DataType::Array(_))) as i64)),
                     ("typcollation", o(r.collation)),
-                    ("typdefaultbin", default.as_ref().map_or(Datum::Null, t)),
+                    ("typdefaultbin", default.as_ref().filter(|_| domain.is_some()).map_or(Datum::Null, t)),
                     ("typdefault", default.as_ref().map_or(Datum::Null, t)),
                 ]);
                 let Some(a) = crate::pgcat::type_row(ty.array_oid) else { continue };
@@ -1805,6 +1814,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                         ("indnatts", i2(ix.all().len() as i64)),
                         ("indnullsnotdistinct", b(has(|m| m.nulls_not_distinct))),
                         ("indisreplident", b(has(|m| m.replident))),
+                        ("indisclustered", b(has(|m| m.clustered))),
                         ("indnkeyatts", i2(n as i64)),
                         ("indisunique", b(ix.unique)),
                         ("indisprimary", b(ix.primary)),
@@ -2006,6 +2016,9 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             for x in &cat.opclasses.families {
                 x.comment.iter().for_each(|c| d(x.oid, 2753, 0, c));
             }
+            for x in cat.casts.iter() {
+                x.comment.iter().for_each(|c| d(x.oid, 2605, 0, c));
+            }
             for x in cat.operators.iter() {
                 x.comment.iter().for_each(|c| d(x.row.oid, 2617, 0, c));
             }
@@ -2173,6 +2186,21 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 }
                 tb.partition_by.iter().flat_map(|p| &p.keys).filter_map(|k| own(&k.opclass)).for_each(|c| dep_of(1259, tb.oid, 0, 2616, c, 0, "n"));
             }
+            // CastCreate()
+            for c in cat.casts.iter() {
+                for ty in [c.row.source, c.row.target].into_iter().filter(|t| *t >= first) {
+                    dep_of(2605, c.oid, 0, 1247, ty, 0, "n");
+                }
+                if c.row.func >= first {
+                    dep_of(2605, c.oid, 0, 1255, c.row.func, 0, "n");
+                    // (the casts that its argument and its result need)
+                    if let Some(p) = crate::pgcat::proc_row(c.row.func) {
+                        for (a, b) in [(c.row.source, p.args[0]), (p.ret, c.row.target)] {
+                            cat.casts.iter().filter(|x| (x.row.source, x.row.target) == (a, b) && a != b).for_each(|x| dep_of(2605, c.oid, 0, 2605, x.oid, 0, "n"));
+                        }
+                    }
+                }
+            }
             // makeOperatorDependencies()
             for x in cat.operators.iter() {
                 let r = x.row;
@@ -2201,6 +2229,12 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     }
                 }
                 dep_of(1247, ty.oid, 0, 2615, ns_oid(cat, &ty.key), 0, "n");
+                if let Some(b) = ty.base() {
+                    b.oids[..6].iter().filter(|f| **f >= first).for_each(|f| dep_of(1247, ty.oid, 0, 1255, *f, 0, "n"));
+                    if b.oids[6] >= first {
+                        dep_of(1247, ty.oid, 0, 1247, b.oids[6], 0, "n");
+                    }
+                }
                 if let Some(d) = ty.domain() {
                     users(&d.base).into_iter().for_each(|u| dep_of(1247, ty.oid, 0, 1247, u, 0, "n"));
                     for u in d.default.iter().flat_map(|e| crate::pgtype::named_in(&e.to_sql())) {
@@ -2218,6 +2252,9 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 }
             }
             for tb in cat.tables.values() {
+                if tb.of_type != 0 {
+                    dep_of(1259, tb.oid, 0, 1247, tb.of_type, 0, "n");
+                }
                 for (i, c) in tb.columns.iter().enumerate() {
                     users(&c.ty).into_iter().for_each(|u| dep_of(1259, tb.oid, i as i64 + 1, 1247, u, 0, "n"));
                     for u in c.default.iter().flat_map(|e| crate::pgtype::named_in(&e.to_sql())) {
@@ -2606,6 +2643,19 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("amprocrighttype", o(m.right)),
                     ("amprocnum", i2(m.number as i64)),
                     ("amproc", Datum::Reg(m.object, RegName::Of(RegKind::Proc))),
+                ]);
+            }
+        }
+        (PC, "pg_cast") => {
+            for x in cat.casts.iter() {
+                let r = x.row;
+                push(vec![
+                    ("oid", o(x.oid)),
+                    ("castsource", o(r.source)),
+                    ("casttarget", o(r.target)),
+                    ("castfunc", o(r.func)),
+                    ("castcontext", t(r.context.to_string())),
+                    ("castmethod", t(r.method.to_string())),
                 ]);
             }
         }
@@ -3808,6 +3858,8 @@ pub enum CatFunc {
     /// pg_table_size and friends: page counts are not visible here
     /// record_image_eq() and the others: '=', 'n', '<', '>', 'l' and 'g'
     RecordImage(char),
+    /// ctid, from the key of a row
+    RowTid,
     /// float8_combine(), float8_regr_combine(), by the length of their state
     FloatCombine(usize),
     /// of the relation ('r'), its indexes ('i') or all ('a')
@@ -4348,6 +4400,7 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
             }
             b(true)
         }
+        F::RowTid => row_tid(&args[0])?,
         F::FloatCombine(n) => crate::node_agg::float_combine(&args[0], &args[1], n)?,
         F::RecordImage(op) => match (&args[0], &args[1]) {
             (Datum::Record(a), Datum::Record(c)) => {
@@ -4869,6 +4922,7 @@ mod tests {
             fkeys: vec![],
             comments: Default::default(),
             parents: vec![],
+            of_type: 0,
             partition_by: None,
             bound: None,
             pk_invalid: false,
@@ -4928,4 +4982,21 @@ mod tests {
         let tables = lookup(&names::key("information_schema", "tables")).unwrap().oid;
         assert_eq!(reg_name(&cat, &sess, RegKind::Class, tables).unwrap(), "information_schema.tables");
     }
+}
+
+/// Where a row is, as PostgreSQL would say it: the keys of the rows of a
+/// table without a primary key count from 1. Each page has as many rows as
+/// one of PostgreSQL's has of a single integer
+fn row_tid(key: &Datum) -> PgResult<Datum> {
+    const ROWS: i64 = 226;
+    let n = match key {
+        Datum::Null => return Ok(Datum::Null),
+        Datum::Record(r) if r.vals.len() == 1 => return row_tid(&r.vals[0]),
+        Datum::Int2(v) => i64::from(*v),
+        Datum::Int4(v) => i64::from(*v),
+        Datum::Int8(v) if v.unsigned_abs() < 1 << 38 => *v,
+        _ => return pg_err!(code::FEATURE_NOT_SUPPORTED, "this row has no ctid: it is found by its primary key"),
+    };
+    let n = (n - 1).rem_euclid(ROWS << 32);
+    Ok(Datum::Basic(crate::adt::basic::Basic::Tid((n / ROWS) as u32, (n % ROWS) as u16 + 1)))
 }

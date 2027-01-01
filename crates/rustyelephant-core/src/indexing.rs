@@ -149,7 +149,7 @@ pub fn all_columns(columns: &[usize], more: Option<&IndexMore>) -> Vec<usize> {
 pub fn for_child(more: &Option<Arc<IndexMore>>, p: &Table, c: &Table) -> Option<Arc<IndexMore>> {
     let mut m = (**more.as_ref()?).clone();
     m.include = m.include.iter().filter_map(|&k| c.column_index(&p.columns[k].name)).collect();
-    m.replident = false;
+    (m.replident, m.clustered) = (false, false);
     m.settled()
 }
 
@@ -209,7 +209,7 @@ pub fn stored(t: &Table, ci: &CreateIndexStmt) -> Option<(Vec<usize>, Option<Arc
     for e in &ci.tail.include {
         more.include.push(t.column_index(e.name.as_ref()?)?);
     }
-    (more.nulls_not_distinct, more.with, more.replident) = (ci.tail.nulls_not_distinct, ci.tail.with.clone(), ci.tail.replident);
+    (more.nulls_not_distinct, more.with, more.replident, more.clustered) = (ci.tail.nulls_not_distinct, ci.tail.with.clone(), ci.tail.replident, ci.tail.clustered);
     for e in &ci.elems {
         match (&e.name, &e.expr) {
             (Some(n), _) => columns.push(t.column_index(n)?),

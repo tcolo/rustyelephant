@@ -73,6 +73,8 @@ pub mod gin;
 pub mod gist;
 pub mod rangesel;
 pub mod opclasscmds;
+pub mod castcmds;
+pub mod cluster;
 pub mod operatorcmds;
 pub mod optimizer;
 pub mod orderedset;

@@ -1100,7 +1100,7 @@ fn notice_messages(notices: &[(&'static str, String)]) -> impl Iterator<Item = P
             ("WARNING", false) => "25001",
             _ => "00000",
         };
-        // message, and maybe its detail, hint, SQLSTATE and context
+        // message, and maybe its detail, hint, SQLSTATE, context and position
         let mut parts = n.split('\u{1}').map(str::to_string);
         let mut part = || parts.next().filter(|p| !p.is_empty());
         let mut info = ErrorInfo::new(severity.to_string(), code.to_string(), part().unwrap_or_default());
@@ -1110,6 +1110,7 @@ fn notice_messages(notices: &[(&'static str, String)]) -> impl Iterator<Item = P
             info.code = c;
         }
         info.where_context = part();
+        info.position = part();
         PgWireBackendMessage::NoticeResponse(NoticeResponse::from(info))
     })
 }
