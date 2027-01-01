@@ -32,7 +32,7 @@ DRIVER = {
     "matview_check": [R, O, BIN], "temp_check": [R, O, BIN], "types_check": [R, O, BIN],
     # sessions against each other
     "table_lock_check": [R, O], "row_lock_check": [R, O], "partition_check": [R, O], "read_committed_check": [R, O], "serializable_check": [R, O], "plancache_check": [R, O],
-    "index_check": [R, O], "upsert_check": [R, O], "fk_race_check": [R, O],
+    "index_check": [R, O], "upsert_check": [R, O], "fk_race_check": [R, O], "recheck_check": [R, O, "1"],
     # random statements
     "parallel_check": [R, O, "1", "400"], "join_check": [R, O], "plan_check": [R, O, "1"], "partwise_check": [R, O, "1", "300"], "part_lookup_check": [R, O, "1", "400"], "refute_check": [R, O, "1", "600"], "union_all_check": [R, O, "1", "600"], "lateral_check": [R, O, "1", "500"], "bitmap_check": [R, O, "1", "600"], "eager_check": [R, O, "1", "400"], "group_check": [R, O], "aggregate_level_check": [R, O], "frame_check": [R, O],
     "spill_check": [R, O], "index_only_check": [R, O], "column_follow_check": [R, O, "1"], "basic_check": [R, O, "1"],

@@ -5,7 +5,7 @@ PostgreSQL 19.0's regression and isolation tests against rustyelephant, 2 Januar
 | Suite | Files identical | Passed | Share |
 |---|---:|---:|---:|
 | Regression (SQL) | 63 of 243 | 50,661 of 54,961 statements | 92.2% |
-| Isolation (concurrent sessions) | 94 of 139 | 1,410 of 1,751 interleavings | 80.5% |
+| Isolation (concurrent sessions) | 94 of 139 | 1,414 of 1,751 interleavings | 80.8% |
 
 A statement passes only if its whole output is byte for byte PostgreSQL's, messages and plans included. One different statement is enough for a file not to be identical.
 
@@ -54,9 +54,9 @@ This file is written by `tests/pg_regress/results.py` from the two `baseline.jso
 | Test | Not passed | Interleavings | Share | Most frequent error |
 |---|---:|---:|---:|---|
 | reindex-concurrently-toast | 60 | 0 / 60 | 0.0% | `setup failed: ERROR:  syntax error at or near "-"` |
-| eval-plan-qual-trigger | 39 | 0 / 39 | 0.0% | `duplicate key value violates unique constraint "trigtest_pkey"` |
+| eval-plan-qual-trigger | 36 | 3 / 39 | 7.7% | `duplicate key value violates unique constraint "trigtest_pkey"` |
 | stats | 36 | 20 / 56 | 35.7% | `syntax error at or near "'a'"` |
-| eval-plan-qual | 19 | 37 / 56 | 66.1% | `tuple to be updated was already modified by an operation triggered by the current command` |
+| eval-plan-qual | 18 | 38 / 56 | 67.9% | `tuple to be updated was already modified by an operation triggered by the current command` |
 | detach-partition-concurrently-4 | 15 | 5 / 20 | 25.0% | `canceling statement due to user request` |
 | ddl-dependency-locking | 15 | 2 / 17 | 11.8% | `cannot drop schema testschema because other objects depend on it` |
 | detach-partition-concurrently-1 | 13 | 0 / 13 | 0.0% | stopped: timeout |
@@ -416,11 +416,11 @@ This file is written by `tests/pg_regress/results.py` from the two `baseline.jso
 | fk-crosstype-recheck | no | 1 / 3 | 33.3% | `insert or update on table "fkct_fk" violates foreign key constraint "fkct_fk_t_fkey"` |
 | fk-fastpath-null-key | yes | 2 / 2 | 100.0% |  |
 | subxid-overflow | yes | 4 / 4 | 100.0% |  |
-| eval-plan-qual | no | 37 / 56 | 66.1% | `tuple to be updated was already modified by an operation triggered by the current command` |
+| eval-plan-qual | no | 38 / 56 | 67.9% | `tuple to be updated was already modified by an operation triggered by the current command` |
 | eval-plan-qual-dropped-column | no | 1 / 2 | 50.0% | different output |
 | eval-plan-qual-resjunk | yes | 3 / 3 | 100.0% |  |
 | eval-plan-qual-rowtype-alter | no | 1 / 4 | 25.0% | `returned record type does not match expected record type` |
-| eval-plan-qual-trigger | no | 0 / 39 | 0.0% | `duplicate key value violates unique constraint "trigtest_pkey"` |
+| eval-plan-qual-trigger | no | 3 / 39 | 7.7% | `duplicate key value violates unique constraint "trigtest_pkey"` |
 | eval-plan-qual-partition-prune | yes | 2 / 2 | 100.0% |  |
 | inplace-inval | yes | 2 / 2 | 100.0% |  |
 | intra-grant-inplace | no | 4 / 10 | 40.0% | stopped: timeout |

@@ -677,7 +677,7 @@ Different from PostgreSQL:
 
 ## Transaction isolation
 
-- **READ COMMITTED**, the default: every statement sees what is committed when it starts, table definitions included. A statement that meets a row changed or locked by another transaction waits for it, then runs again from its start with a new snapshot; what the transaction did before stays. Deferred constraints are checked against the latest state at COMMIT. READ UNCOMMITTED is the same, as in PostgreSQL.
+- **READ COMMITTED**, the default: every statement sees what is committed when it starts, table definitions included. A statement that meets a row locked by another transaction waits for it; for what it does with a row that has changed, see below. Deferred constraints are checked against the latest state at COMMIT. READ UNCOMMITTED is the same, as in PostgreSQL.
 - **REPEATABLE READ:** one snapshot, taken by the first query. Writing a row that changed since is error 40001.
 - **SERIALIZABLE:** what is committed is what the transactions would have done one after the other. As in PostgreSQL (Serializable Snapshot Isolation, `storage/predicate.rs`), nobody waits for it: what a transaction reads is remembered, and one of them fails with error 40001 when a read and a write of others make a dangerous pattern. The application has to run that one again.
   - Single statements, functions, procedures, foreign keys and DDL follow it too, and so does `default_transaction_isolation`. All transactions that matter have to be SERIALIZABLE: others are not looked at.
@@ -685,7 +685,8 @@ Different from PostgreSQL:
   - `pg_locks` shows what is remembered, as `SIReadLock`.
   - **Difference from PostgreSQL:** it remembers pages of an index, here it is the range of keys that was searched, so that other keys on the same page are no conflict. After 31 ranges or 10,000 rows of one table or index in one transaction, it is all of it. A sequential scan is all of the table, as in PostgreSQL. `max_pred_locks_per_transaction` and its relatives have no effect.
 - **READ ONLY / READ WRITE** and `[NOT] DEFERRABLE`, in BEGIN, START TRANSACTION, `SET TRANSACTION`, `SET SESSION CHARACTERISTICS` and as parameters (`transaction_isolation`, `default_transaction_read_only`, ...), with PostgreSQL's rules on when they can change. DEFERRABLE matters for SERIALIZABLE READ ONLY.
-- **Difference from PostgreSQL:** at READ COMMITTED, PostgreSQL continues an UPDATE or DELETE that waited with the latest version of just the rows it had found (EvalPlanQual). Here the whole statement runs again, so it can also find rows that only match since the other transaction committed, and its subqueries see the new state too.
+- **Rows changed meanwhile:** at READ COMMITTED, an UPDATE or DELETE of one table that waited goes on with the latest version of just the rows it had found, if they still match (EvalPlanQual), as in PostgreSQL. `tests/driver/recheck_check.py` compares that.
+- **Difference from PostgreSQL:** with FROM, USING, partitions or inheritance, and in MERGE, the whole statement runs again instead, so it can also find rows that only match since the other transaction committed, and its subqueries see the new state too. And rows are stored by their primary key: one that was deleted and inserted again with the same key counts as changed, where PostgreSQL takes it for another row.
 - **Read-only transactions** can change temporary tables and sequences, and nothing else.
 
 ## ALTER TABLE and savepoints
@@ -1037,6 +1038,7 @@ python3 tests/driver/spill_check.py 5433 5440     # random joins, groupings and 
 python3 tests/driver/index_check.py 5433 5440     # expression and partial indexes under concurrency
 python3 tests/driver/upsert_check.py 5433 5440    # ON CONFLICT under concurrency, and a stress run
 python3 tests/driver/fk_race_check.py 5433 5440   # foreign keys under concurrency, and a stress run
+python3 tests/driver/recheck_check.py 5433 5440 1 # UPDATE and DELETE of rows that others change
 python3 tests/driver/role_check.py target/release/rustyelephant-server   # logging in with passwords, pg_hba.conf, GRANTs at the same time, kill -9
 python3 tests/driver/cancel_check.py 5440         # cancel requests and clients that go away
 python3 tests/driver/frame_check.py 5433 5440     # random window frames, in memory and on disk

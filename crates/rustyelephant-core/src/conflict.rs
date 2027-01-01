@@ -359,6 +359,7 @@ pub(crate) fn plan<'t>(cat: &Catalog, rel: &TargetRel, target: &Target<'t>, c: &
 }
 
 /// What becomes of a row proposed for insertion
+#[derive(Clone)]
 pub(crate) enum Action {
     Insert(Row),
     Update { key: Vec<Datum>, old: Row, new: Row },
