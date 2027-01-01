@@ -165,7 +165,7 @@ fn index() -> &'static Index {
 
 /// SearchSysCache(TYPEOID)
 pub fn type_row(oid: u32) -> Option<&'static PgType> {
-    if oid >= FIRST_NORMAL_OID {
+    if crate::pgtype::kept(oid) {
         return crate::pgtype::row(oid);
     }
     index().types.get(&oid).copied()
@@ -180,7 +180,7 @@ pub fn cast_row(source: u32, target: u32) -> Option<&'static PgCast> {
         let mut made = MADE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
         return Some(made.entry((source, target)).or_insert_with(|| Box::leak(Box::new(PgCast { source, target, func, context: 'e', method: 'f' }))));
     }
-    index().casts.get(&(source, target)).copied()
+    index().casts.get(&(source, target)).copied().or_else(|| user_cast(source, target))
 }
 
 /// The first oid of objects that are not built in (FirstNormalObjectId)
@@ -345,13 +345,35 @@ pub struct UserOper {
     pub comment: Option<String>,
 }
 
+/// A cast made with CREATE CAST
+#[derive(Debug, Clone)]
+pub struct UserCast {
+    pub oid: u32,
+    pub row: &'static PgCast,
+    pub comment: Option<String>,
+}
+
 thread_local! {
+    static USER_CASTS: std::cell::RefCell<std::sync::Arc<Vec<UserCast>>> = Default::default();
     /// Those that the running statement can see
     static USER_OPERS: std::cell::RefCell<std::sync::Arc<Vec<UserOper>>> = Default::default();
 }
 
 pub fn set_user_opers(o: std::sync::Arc<Vec<UserOper>>) {
     USER_OPERS.with(|u| *u.borrow_mut() = o);
+}
+
+pub fn set_user_casts(c: std::sync::Arc<Vec<UserCast>>) {
+    USER_CASTS.with(|u| *u.borrow_mut() = c);
+}
+
+pub fn user_casts() -> std::sync::Arc<Vec<UserCast>> {
+    USER_CASTS.with(|u| u.borrow().clone())
+}
+
+/// The cast between these types, if it is one of CREATE CAST
+pub fn user_cast(source: u32, target: u32) -> Option<&'static PgCast> {
+    USER_CASTS.with(|u| u.borrow().iter().filter(|_| source != target).find(|c| c.row.source == source && c.row.target == target).map(|c| c.row))
 }
 
 pub fn user_procs() -> std::sync::Arc<Vec<UserProc>> {
@@ -435,7 +457,7 @@ pub fn type_is_enum(oid: u32) -> bool {
 /// format_type_be() for built-in types: the SQL-standard spellings that
 /// format_type.c uses, otherwise the type name; arrays get "[]".
 pub fn format_type_be(oid: u32) -> String {
-    if oid >= FIRST_NORMAL_OID {
+    if crate::pgtype::kept(oid) {
         return crate::pgtype::format(oid).unwrap_or_else(|| "???".into());
     }
     let Some(t) = type_row(oid) else { return "???".into() };

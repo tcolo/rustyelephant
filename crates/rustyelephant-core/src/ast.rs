@@ -109,6 +109,10 @@ pub enum Statement {
     DropSequence { names: Vec<String>, if_exists: bool, cascade: bool },
     CreateAggregate(Box<CreateAggregateStmt>),
     CreateOperator { name: String, defs: Vec<DefElem> },
+    CreateCast(Box<CastStmt>),
+    /// CLUSTER and REPACK
+    Cluster(ClusterStmt),
+    DropCast { source: TypeName, target: TypeName, if_exists: bool, cascade: bool },
     /// CREATE TEXT SEARCH PARSER, DICTIONARY, TEMPLATE, CONFIGURATION
     CreateTsObject { class: TsClass, name: String, defs: Vec<DefElem> },
     AlterTsDictionary { name: String, defs: Vec<DefElem> },
@@ -819,6 +823,10 @@ pub struct CreateTableStmt {
     pub inherits: Vec<(String, Loc)>,
     /// PARTITION OF parent
     pub of: Option<(String, Loc)>,
+    /// OF type
+    pub of_type: Option<TypeName>,
+    /// stored definitions: TYPED oid
+    pub typed: u32,
     /// FOR VALUES ... or DEFAULT
     pub bound: Option<BoundSpec>,
     /// PARTITION BY
@@ -914,6 +922,8 @@ pub struct IndexTail {
     pub with: Vec<crate::reloptions::RelOption>,
     /// stored definitions: the table's replica identity
     pub replident: bool,
+    /// and is the table clustered by it?
+    pub clustered: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1053,6 +1063,7 @@ pub enum CommentOn {
     Schema(String),
     Function(RoutineKind, FunctionRef),
     Operator(OperatorRef),
+    Cast(TypeName, TypeName),
     /// OPERATOR CLASS, or FAMILY, name USING method
     OpObject { class: bool, name: String, method: String },
     Statistics(String),
@@ -1490,6 +1501,8 @@ pub enum TypeDef {
     Domain { ty: TypeName, collation: bool, constraints: Vec<DomainConstraint> },
     /// AS RANGE: the attributes with their values, as written
     Range(Vec<RangeAttr>),
+    /// with input and output functions
+    Base(Vec<DefElem>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1836,6 +1849,13 @@ pub enum AlterAction {
     SetLogged(bool),
     /// INHERIT parent (true), NO INHERIT parent
     Inherit { parent: String, loc: Loc, on: bool },
+    /// CLUSTER ON index, SET WITHOUT CLUSTER (mark); of CLUSTER and REPACK
+    /// with `rewrite`
+    Cluster { index: Option<String>, mark: bool, rewrite: bool },
+    /// OF type
+    OfType(TypeName),
+    /// reloftype, after a change of the type too; 0: NOT OF
+    Typed(u32),
     AttachPartition { table: String, loc: Loc, bound: BoundSpec },
     DetachPartition { table: String, loc: Loc, concurrently: bool, finalize: bool },
     /// ALTER CONSTRAINT name [NOT] ENFORCED, [NOT] DEFERRABLE [INITIALLY
@@ -2316,4 +2336,25 @@ pub struct ReindexStmt {
     pub verbose: bool,
     pub concurrently: bool,
     pub tablespace: Option<String>,
+}
+
+/// CreateCastStmt
+#[derive(Debug, Clone, PartialEq)]
+pub struct CastStmt {
+    pub source: TypeName,
+    pub target: TypeName,
+    pub func: Option<FunctionRef>,
+    pub inout: bool,
+    /// castcontext: 'i', 'a' or 'e'
+    pub context: char,
+}
+
+/// RepackStmt
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClusterStmt {
+    pub repack: bool,
+    pub table: Option<String>,
+    pub index: Option<String>,
+    /// by an index, the one of last time if it is not named
+    pub using: bool,
 }

@@ -1987,7 +1987,7 @@ pub fn before(cat: &Catalog, info: &SessionInfo, stmt: &Statement) -> PgResult<(
             },
             CommentOn::Function(kind, f) => owns_function(*kind, f, false),
             // operatorcmds::comment() checks
-            CommentOn::Operator(_) | CommentOn::OpObject { .. } | CommentOn::Statistics(_) | CommentOn::Publication(_) | CommentOn::Subscription(_) | CommentOn::TextSearch(..) => Ok(()),
+            CommentOn::Operator(_) | CommentOn::Cast(..) | CommentOn::OpObject { .. } | CommentOn::Statistics(_) | CommentOn::Publication(_) | CommentOn::Subscription(_) | CommentOn::TextSearch(..) => Ok(()),
             CommentOn::Type(t) | CommentOn::Domain(t) | CommentOn::DomainConstraint(_, t) => owns_type(t, false),
             CommentOn::Schema(n) => match cat.schemas.get(n) {
                 Some(s) if !sec.owns(me, CLASS_SCHEMA, s.oid) => Err(not_owner(Kind::Schema, n)),
@@ -2141,7 +2141,7 @@ pub fn after(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, stmt: 
         Statement::DropView { names, cascade, .. } | Statement::DropMatView { names, cascade, .. } | Statement::DropSequence { names, cascade, .. } => *cascade || names.iter().any(|n| has_table(n)),
         Statement::DropFunction { kind, names, cascade, .. } => *cascade || names.iter().any(|f| !matches!(crate::functions::lookup(cat, *kind, f, true), Ok(Some(f)) if !has(CLASS_PROC, f.oid))),
         Statement::DropType { names, cascade, .. } => *cascade || names.iter().any(|t| crate::pgtype::token_oid(&t.name).is_none_or(|o| has(CLASS_TYPE, o))),
-        Statement::DropSchema { .. } | Statement::DropOwned { .. } | Statement::DropOperator { .. } | Statement::DropOpObject { .. } | Statement::DropTsObject { .. } => true,
+        Statement::DropSchema { .. } | Statement::DropOwned { .. } | Statement::DropOperator { .. } | Statement::DropCast { .. } | Statement::DropOpObject { .. } | Statement::DropTsObject { .. } => true,
         Statement::AlterTable(a) => a.actions.iter().any(|x| match x {
             AlterAction::DropColumn { cascade, .. } => *cascade || has_table(&a.table),
             AlterAction::DropIdentity { .. } => has_table(&a.table),

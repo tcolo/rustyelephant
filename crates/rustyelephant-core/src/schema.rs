@@ -229,6 +229,7 @@ pub enum Object {
     Function(u32),
     Type(u32),
     Operator(u32),
+    Cast(u32),
     OpClass(u32),
     OpFamily(u32),
     Statistics(u32),
@@ -298,6 +299,7 @@ impl Found<'_> {
             Object::Publication(o) => crate::publication::describe(self.cat, 6104, *o).unwrap_or_default(),
             Object::Published(o, _) => crate::publication::describe(self.cat, 6106, *o).unwrap_or_default(),
             Object::Statistics(o) => crate::statext::by_oid(self.cat, *o).map_or(String::new(), |s| s.describe()),
+            Object::Cast(o) => self.cat.casts.iter().find(|c| c.oid == *o).map(crate::castcmds::describe).unwrap_or_default(),
             Object::Operator(o) => format!("operator {}", crate::operatorcmds::format(*o).unwrap_or_default()),
             Object::Column(t, c) => format!("column {} of {}", c, relation_described(self.cat, t)),
             Object::Attribute(o, c) => format!("column {} of composite type {}", c, crate::pgcat::format_type_be(*o)),
@@ -339,6 +341,7 @@ impl Found<'_> {
             v.extend(t.checks.iter().filter(|c| own(&c.expr)).map(|c| (t.oid, Object::Constraint(t.name.clone(), c.name.clone()))));
             v.extend(t.indexes.iter().filter(|i| i.exprs().any(in_expr) && !goes(i)).map(|i| (i.oid, Object::Index(t.name.clone(), i.name.clone()))));
         }
+        v.extend(cat.tables.values().filter(|t| t.of_type == oid).map(|t| (t.oid, Object::Table(t.name.clone()))));
         for w in cat.rules() {
             if w.query_sql.contains(&token) || w.columns.iter().any(|c| uses(&c.1)) && w.oid != crate::pgtype::relation_of(oid).unwrap_or(0) {
                 v.push(rule_object(cat, w.name.clone()));
@@ -347,6 +350,7 @@ impl Found<'_> {
         v.extend(cat.functions.values().filter(|f| crate::functions::uses_type(f, oid)).map(|f| (f.oid, Object::Function(f.oid))));
         let array = crate::pgtype::array_oid(oid);
         let takes = |t: u32| t != 0 && (t == oid || t == array);
+        v.extend(cat.casts.iter().filter(|c| takes(c.row.source) || takes(c.row.target)).map(|c| (c.oid, Object::Cast(c.oid))));
         v.extend(cat.operators.iter().filter(|o| takes(o.row.left) || takes(o.row.right) || takes(o.row.result)).map(|o| (o.row.oid, Object::Operator(o.row.oid))));
         v.extend(cat.opclasses.classes.iter().filter(|c| takes(c.input) || takes(c.stored)).map(|c| (c.oid, Object::OpClass(c.oid))));
         let needs = |m: &&crate::opclasscmds::Member| [m.left, m.right].into_iter().any(|t| takes(t) && crate::opclasscmds::type_needed(m, t));
@@ -442,13 +446,16 @@ impl Found<'_> {
                     v.extend(t.indexes.iter().filter(of).map(|i| (i.oid, Object::Index(t.name.clone(), i.name.clone()))));
                 }
             }
-            Object::OpMember(_) | Object::Statistics(_) | Object::Publication(_) | Object::Published(..) | Object::Wrapper(_) | Object::Server(_) | Object::Mapping(_) => {}
+            Object::Cast(_) | Object::OpMember(_) | Object::Statistics(_) | Object::Publication(_) | Object::Published(..) | Object::Wrapper(_) | Object::Server(_) | Object::Mapping(_) => {}
             Object::TextSearch(c, o) => v.extend(cat.tsearch.iter().filter(|x| x.needs().contains(&(*c, *o))).map(|x| (x.oid, Object::TextSearch(x.class(), x.oid)))),
             Object::Function(o) | Object::Operator(o) => {
                 let func = matches!(self.cat.functions.get(o), Some(_));
                 v.extend(cat.opclasses.members.iter().filter(|m| m.object == *o && m.func == func).map(Self::member));
                 let of = |a: &crate::aggregatecmds::Agg| a.functions().contains(o) || a.sortop == *o;
                 v.extend(cat.functions.values().filter(|f| f.agg.as_ref().is_some_and(|a| of(a))).map(|f| (f.oid, Object::Function(f.oid))));
+                let io = |t: &crate::pgtype::UserType| func && t.base().is_some_and(|b| b.oids[..6].contains(o));
+                v.extend(cat.types.list().into_iter().filter(|t| io(t)).map(|t| (t.oid, Object::Type(t.oid))));
+                v.extend(cat.casts.iter().filter(|c| c.row.func == *o).map(|c| (c.oid, Object::Cast(c.oid))));
                 v.extend(cat.operators.iter().filter(|x| [x.row.code, x.rest, x.join].contains(o)).map(|x| (x.row.oid, Object::Operator(x.row.oid))));
                 for d in crate::functions::dependents(cat, self.info, *o) {
                     v.push(match d {
@@ -543,13 +550,13 @@ pub fn row_types_used(cat: &Catalog, info: &SessionInfo, list: &[String]) -> boo
 
 /// Are operators or aggregates among what depends on these objects?
 pub fn reaches_operators(cat: &Catalog, info: &SessionInfo, roots: &[Object]) -> bool {
-    if cat.operators.is_empty() && cat.opclasses.members.is_empty() && cat.functions.values().all(|f| f.agg.is_none()) {
+    if cat.operators.is_empty() && cat.opclasses.members.is_empty() && cat.functions.values().all(|f| f.agg.is_none()) && cat.casts.is_empty() && !cat.types.list().iter().any(|t| t.base().is_some()) {
         return false;
     }
     let mut found = Found { cat, info, seen: vec![], out: vec![] };
     roots.iter().for_each(|o| found.visit(o.clone(), String::new()));
     found.seen.iter().any(|o| match o {
-        Object::Operator(_) | Object::OpClass(_) | Object::OpMember(_) => true,
+        Object::Operator(_) | Object::OpClass(_) | Object::OpMember(_) | Object::Cast(_) | Object::Type(_) => true,
         Object::Function(f) => !roots.contains(o) && cat.functions.get(f).is_some_and(|f| f.agg.is_some()),
         _ => false,
     })
@@ -642,6 +649,10 @@ pub fn drop_objects(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo,
             }
             Object::Published(o, _) => {
                 crate::publication::drop_members(&db.storage, txn, &cat, &[*o])?;
+                continue;
+            }
+            Object::Cast(o) => {
+                crate::castcmds::remove(&db.storage, txn, *o)?;
                 continue;
             }
             Object::Operator(o) => {

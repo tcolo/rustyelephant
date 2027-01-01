@@ -573,7 +573,8 @@ fn edited(sql: &str, mut edits: Vec<(usize, Edit)>) -> Option<String> {
             }
             Edit::Operator(new) => {
                 let end = text[at..].iter().position(|c| !"~!@#^&|`?+-*/%<>=".contains(*c)).map_or(text.len(), |n| at + n);
-                text.splice(at..end, new.chars());
+                // (a word now: there may be no space around the operator)
+                text.splice(at..end, format!(" {new} ").chars());
             }
         }
     }
@@ -859,6 +860,9 @@ pub fn statement(cat: &Catalog, info: &SessionInfo, s: &mut Statement) -> PgResu
             for (n, _) in c.inherits.iter_mut().chain(&mut c.of) {
                 existing(n, false)?;
             }
+            if let Some(t) = &mut c.of_type {
+                type_name(cat, path, t);
+            }
             for l in &mut c.likes {
                 let written = l.table.clone();
                 existing(&mut l.table, false)?;
@@ -1060,6 +1064,11 @@ pub fn statement(cat: &Catalog, info: &SessionInfo, s: &mut Statement) -> PgResu
                 existing(n, false)?;
             }
         }
+        Statement::Cluster(c) => {
+            if let Some(n) = &mut c.table {
+                existing(n, false)?;
+            }
+        }
         Statement::Vacuum { rels, only, .. } => {
             for (n, _, _) in rels {
                 existing(n, false)?;
@@ -1120,6 +1129,7 @@ pub fn statement(cat: &Catalog, info: &SessionInfo, s: &mut Statement) -> PgResu
                         type_name(cat, path, t);
                         using.iter_mut().for_each(|e| Walk::new(&mut live()).expr(e));
                     }
+                    AlterAction::OfType(t) => type_name(cat, path, t),
                     AlterAction::Inherit { parent: n, .. } | AlterAction::AttachPartition { table: n, .. } | AlterAction::DetachPartition { table: n, .. } => existing(n, false)?,
                     AlterAction::AddIdentity { options, .. } | AlterAction::SetIdentity { options, .. } => sequence_options(cat, path, options),
                     _ => {}
@@ -1180,6 +1190,7 @@ pub fn statement(cat: &Catalog, info: &SessionInfo, s: &mut Statement) -> PgResu
             CommentOn::Table(n) | CommentOn::Column(n, _) | CommentOn::Index(n) | CommentOn::Sequence(n) | CommentOn::View(n) | CommentOn::MatView(n) | CommentOn::ForeignTable(n) | CommentOn::Constraint(_, n) | CommentOn::Trigger(_, n) | CommentOn::Rule(_, n) | CommentOn::Policy(_, n) => existing(n, false)?,
             CommentOn::Function(_, f) => routine(cat, path, f, false)?,
             CommentOn::Operator(_) | CommentOn::OpObject { .. } | CommentOn::Statistics(_) | CommentOn::Publication(_) | CommentOn::Subscription(_) | CommentOn::TextSearch(..) => {}
+            CommentOn::Cast(a, b) => [a, b].into_iter().for_each(|t| type_name(cat, path, t)),
             CommentOn::Type(t) | CommentOn::Domain(t) | CommentOn::DomainConstraint(_, t) => type_name(cat, path, t),
             CommentOn::Schema(_) | CommentOn::Role(_) => {}
         },

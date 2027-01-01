@@ -50,6 +50,8 @@ impl FnType {
     fn stored(&self) -> String {
         match DataType::from_oid(self.oid) {
             Some(t) if self.oid >= pgcat::FIRST_NORMAL_OID => t.stored(),
+            // (a shell)
+            None if self.oid >= pgcat::FIRST_NORMAL_OID => format!("\"{}\"", crate::pgtype::token(self.oid)),
             _ => pgcat::format_type_be(self.oid),
         }
     }
@@ -254,6 +256,14 @@ pub fn type_oid(cat: &Catalog, t: &TypeName) -> PgResult<u32> {
     Ok(resolve_type(Some(cat), t, &mut vec![])?.oid)
 }
 
+/// A shell type in the signature of a function
+fn shell_type(cat: Option<&Catalog>, t: &TypeName) -> Option<FnType> {
+    let oid = crate::pgtype::token_oid(&t.name).or_else(|| crate::pgtype::current().named(&t.name))?;
+    // (a stored definition may be read before its types are whole)
+    let shell = crate::pgtype::get(oid).is_some_and(|t| t.kind == crate::pgtype::Kind::Shell);
+    (shell || cat.is_none() && crate::pgtype::data_type(oid).is_none()).then_some(FnType { oid })
+}
+
 fn resolve_type(cat: Option<&Catalog>, t: &TypeName, notices: &mut Vec<(&'static str, String)>) -> PgResult<FnType> {
     if let Some((rel, col)) = t.name.strip_suffix("%TYPE").and_then(|n| n.rsplit_once('.')) {
         let cat = cat.expect("not stored");
@@ -372,7 +382,15 @@ fn from_statement(cat: Option<&Catalog>, info: &SessionInfo, c: &CreateFunctionS
     // interpret_function_parameter_list()
     let (mut variadic, mut defaults, mut outputs) = (false, false, Vec::new());
     for (i, p) in c.params.iter().enumerate() {
-        let ty = resolve_type(cat, &p.ty, notices).map_err(|e| if e.message.ends_with("does not exist") && e.sqlstate == code::UNDEFINED_OBJECT { PgError { message: e.message.replace('"', ""), ..e } } else { e }).map_err(|e| at(e, p.ty.loc))?;
+        let shell = shell_type(cat, &p.ty);
+        if let (Some(t), Some(_)) = (&shell, cat) {
+            if f.lang == Lang::Sql {
+                return Err(at(invalid(format!("SQL function cannot accept shell type {}", t.format())), p.ty.loc));
+            }
+            let at = p.ty.loc.get().map_or_else(String::new, |l| format!("\u{1}\u{1}\u{1}\u{1}\u{1}{}", l + 1));
+            notices.push(("NOTICE", format!("argument type {} is only a shell{at}", t.format())));
+        }
+        let ty = shell.map_or_else(|| resolve_type(cat, &p.ty, notices), Ok).map_err(|e| if e.message.ends_with("does not exist") && e.sqlstate == code::UNDEFINED_OBJECT { PgError { message: e.message.replace('"', ""), ..e } } else { e }).map_err(|e| at(e, p.ty.loc))?;
         if p.setof {
             return Err(at(invalid(format!("{}s cannot accept set arguments", if c.procedure { "procedure" } else { "function" })), p.loc));
         }
@@ -423,7 +441,18 @@ fn from_statement(cat: Option<&Catalog>, info: &SessionInfo, c: &CreateFunctionS
     };
     match (&c.returns, required) {
         (Some((t, setof)), required) if !c.table => {
-            f.ret = resolve_type(cat, t, notices)?;
+            f.ret = match shell_type(cat, t) {
+                Some(s) => {
+                    if cat.is_some() {
+                        if f.lang == Lang::Sql {
+                            return Err(invalid(format!("SQL function cannot return shell type {}", s.format())));
+                        }
+                        notices.push(("NOTICE", format!("return type {} is only a shell", s.format())));
+                    }
+                    s
+                }
+                None => resolve_type(cat, t, notices)?,
+            };
             f.retset = *setof;
             if let Some(r) = required
                 && r != f.ret
@@ -730,6 +759,19 @@ fn remove(storage: &Storage, txn: &Txn, f: &Function) -> PgResult<()> {
 // ----------------------------------------------------------------------
 // Commands
 // ----------------------------------------------------------------------
+
+/// The type that an input function returns, if it does not exist yet: its key
+pub fn shell_needed(cat: &Catalog, c: &CreateFunctionStmt) -> PgResult<Option<String>> {
+    let internal = c.options.iter().any(|o| matches!(&o.0, FnOption::Language(l) if l.eq_ignore_ascii_case("internal")));
+    let Some((t, _)) = c.returns.as_ref().filter(|_| internal && !c.table) else { return Ok(None) };
+    if t.typmod.is_some() || t.name.ends_with("[]") || t.name.ends_with("%TYPE") || shell_type(Some(cat), t).is_some() {
+        return Ok(None);
+    }
+    match resolve_type(Some(cat), t, &mut vec![]) {
+        Err(e) if e.sqlstate == code::UNDEFINED_OBJECT => Ok(Some(names::to_create(cat, &names::path(), &t.name)?)),
+        _ => Ok(None),
+    }
+}
 
 /// CreateFunction() and ProcedureCreate()
 pub fn create(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, c: &CreateFunctionStmt) -> PgResult<ExecResult> {
@@ -1354,7 +1396,7 @@ pub fn body_relations(f: &Function) -> BTreeSet<String> {
 /// Is the type in the function's signature, or in a body in SQL-standard
 /// form?
 pub fn uses_type(f: &Function, oid: u32) -> bool {
-    let uses = |t: &FnType| data_type(t.oid).is_some_and(|t| crate::pgtype::mentions(&t, oid));
+    let uses = |t: &FnType| t.oid == oid || data_type(t.oid).is_some_and(|t| crate::pgtype::mentions(&t, oid));
     let token = format!("\"{}\"", crate::pgtype::token(oid));
     uses(&f.ret)
         || f.params.iter().any(|p| uses(&p.ty) || p.default.as_ref().is_some_and(|d| d.to_sql().contains(&token)))

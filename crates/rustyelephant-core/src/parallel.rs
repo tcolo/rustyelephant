@@ -173,6 +173,7 @@ struct Here {
     types: Arc<crate::pgtype::Types>,
     procs: Arc<Vec<crate::pgcat::UserProc>>,
     opers: Arc<Vec<crate::pgcat::UserOper>>,
+    casts: Arc<Vec<crate::pgcat::UserCast>>,
     classes: Arc<crate::opclasscmds::Classes>,
     tsearch: Arc<Vec<crate::tsearch::objects::Object>>,
     clock: crate::datetime::Ctx,
@@ -188,6 +189,7 @@ impl Here {
             types: crate::pgtype::current(),
             procs: crate::pgcat::user_procs(),
             opers: crate::pgcat::user_opers(),
+            casts: crate::pgcat::user_casts(),
             classes: crate::opclasscmds::user_classes(),
             tsearch: crate::tsearch::objects::user_objects(),
             clock: crate::datetime::ctx(),
@@ -204,6 +206,7 @@ impl Here {
         crate::pgtype::enter(self.types.clone());
         crate::pgcat::set_user_procs(self.procs.clone());
         crate::pgcat::set_user_opers(self.opers.clone());
+        crate::pgcat::set_user_casts(self.casts.clone());
         crate::opclasscmds::set_user_classes(self.classes.clone());
         crate::tsearch::objects::set_user_objects(self.tsearch.clone());
         crate::datetime::set_ctx(self.clock.clone());
@@ -603,10 +606,11 @@ fn one(e: &BExpr) -> Hazard {
             | CatFunc::GetConstraintDef
             | CatFunc::RecordImage(_)
             | CatFunc::FloatCombine(_)
+            | CatFunc::RowTid
             | CatFunc::HasPrivilege(_) => Safe,
             _ => Unsafe,
         },
-        BExpr::OuterColumn { .. } | BExpr::SrfCall { .. } | BExpr::TableOid => Restricted,
+        BExpr::OuterColumn { .. } | BExpr::SrfCall { .. } | BExpr::TableOid | BExpr::Ctid => Restricted,
         BExpr::Domain { .. } => Restricted,
         // (an InitPlan runs before the workers start)
         BExpr::SubLink { kind, plan, .. } => {

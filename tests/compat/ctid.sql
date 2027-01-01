@@ -1,0 +1,14 @@
+create table d(a int, b text); insert into d values (1,'x'),(1,'x'),(2,'y'),(3,'z'),(3,'z'),(3,'w');
+select ctid, * from d; select d.ctid, a from d where a = 3; select ctid from d where ctid = '(0,2)'; select * from d where ctid > '(0,4)'; select ctid, tableoid::regclass from d limit 1;
+delete from d where ctid not in (select min(ctid) from d group by a, b); select * from d order by a,b;
+insert into d values (2,'y'); delete from d x using d y where x.ctid > y.ctid and x.a = y.a and x.b = y.b; select * from d order by a,b;
+select count(*), max(ctid) from d; select ctid, count(*) from d group by ctid order by 1; select ctid from d union select ctid from d order by 1;
+select (select ctid from d x where x.a = y.a limit 1) from d y order by 1;
+select d1.ctid, d2.ctid from d d1 join d d2 on d1.ctid = d2.ctid order by 1; select ctid from d d1, d d2; select nope.ctid from d;
+select row_number() over (order by ctid), ctid from d; select x from (select ctid as x from d) s order by 1;
+select array_agg(ctid order by ctid desc) from d; with q as (select ctid c, * from d) select * from q order by 1;
+select ctid from d for update; select ctid, a from d where a in (1) for update;
+create table pk(id int primary key, v int); insert into pk values (1,1),(2,2); select ctid, * from pk; delete from pk where ctid = '(0,1)'; select * from pk;
+create table par(a int); create table chi() inherits(par); insert into par values (1); insert into chi values (2); select ctid, tableoid::regclass, * from par; delete from par where ctid='(0,1)' and tableoid='chi'::regclass; select * from par;
+merge into d using (select ctid as c, a from d) s on d.ctid = s.c when matched and s.a = 2 then delete; select * from d order by 1,2;
+drop table d, pk, par cascade;

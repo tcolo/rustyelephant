@@ -352,6 +352,10 @@ A whole row (`RETURNING old`) in which every column is NULL is shown as NULL, no
 
 Different from PostgreSQL, or not yet:
 
+- **Casts:** `CREATE CAST` with a function, `WITH INOUT` and `WITHOUT FUNCTION`, explicit, for assignment or implicit, `DROP CAST` and comments. Not there: foreign keys whose columns need such a cast.
+- **Base types:** `CREATE TYPE name (INPUT = ..., OUTPUT = ..., ...)` if the two functions are those of one built-in type under other names (`LANGUAGE internal`): the values look like those of that type, with operators, casts and operator classes of their own.
+- **Typed tables:** `CREATE TABLE ... OF type`, `ALTER TABLE ... OF` and `NOT OF`, and `ALTER TYPE ... CASCADE`, which changes the tables too. A row can be given where the row of a table that it inherits from, or of its type, is expected.
+- **The domains of information_schema** (`cardinal_number`, `character_data`, `sql_identifier`, `time_stamp`, `yes_or_no`) can be used as types; the columns of its views still have the types below them.
 - **Not there:** base types with functions in C, `ALTER TYPE ... SET (...)`, sorting and unique indexes with `record_image_ops`, and the rows of system tables as a type (`pg_class` as a column's type).
 - **One place in an enum** takes about 50 insertions with `BEFORE` or `AFTER` next to each other; then `ADD VALUE` there fails with an error. PostgreSQL renumbers the labels.
 - **Renaming an attribute** that a view or a table's CHECK constraint uses is refused. Domains' constraints follow it.
@@ -738,6 +742,8 @@ The planner compares what the possible plans would cost, with PostgreSQL's formu
 - **`UNION`, `INTERSECT` and `EXCEPT`** use a hash table, or sort and merge, whichever costs less.
 - **Constants:** a subquery without FROM, or a VALUES list with one row, becomes part of the query. `USING (x)` or `COALESCE(a.x, b.x)` of a full join with a constant is looked up on both sides.
 - **An OR over several tables** also limits each of them, if every arm says something of it.
+- **ctid** is there for tables without a primary key, or with one that is a single integer: in queries, in the conditions of UPDATE, DELETE and MERGE, in joins and groups. It is made of the key that the row is stored under, so it is unique, but it does not move when the row is updated, and its pages are not PostgreSQL's. With another primary key it is an error. A condition on it reads the whole table. Not there: `WHERE CURRENT OF`, the other system columns (`xmin` and so on), and ctid in `RETURNING` of a table without a primary key.
+- **CLUSTER and REPACK** put the rows of a table without a primary key in the order of an index. One with a primary key is always in the order of that; only the index is marked. Not there: `REPACK (CONCURRENTLY)` and `(ANALYZE)`.
 - **Joins that change nothing** are left out: a left join of which nothing is read and that has a match at most, and a join of a table with itself by a unique key.
 - **Conditions above groups** go below `DISTINCT`, `PARTITION BY`, `UNION` and `GROUP BY` only if they cannot tell equal rows apart (PostgreSQL 19's rule): `*=` on a row, or a comparison as another type, stays above.
 - **Functions in FROM** that are immutable and have constant arguments are computed while the query is planned.

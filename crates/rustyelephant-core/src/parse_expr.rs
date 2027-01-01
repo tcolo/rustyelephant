@@ -1341,8 +1341,8 @@ impl Transformer<'_> {
         let base = crate::pgtype::base_oid(target);
         if base != target && (input == UNKNOWNOID || (input == RECORDOID && crate::pgtype::row_desc(base).is_some()) || find_coercion_pathway(target, input, ccontext) != CoercionPath::None) {
             let ty = crate::pgtype::base_type(&DataType::Domain(target));
-            let mut arg = if crate::pgtype::base_oid(input) == base { hide_coercion_node(n) } else { self.coerce_type(n, input, base, crate::syscat::typmod_of(&ty), ccontext, CoercionForm::ImplicitCast)? };
-            arg = self.coerce_type_typmod(arg, base, crate::syscat::typmod_of(&ty), ccontext, CoercionForm::ImplicitCast, true)?;
+            let mut arg = if crate::pgtype::base_oid(input) == base { n } else { self.coerce_type(n, input, base, crate::syscat::typmod_of(&ty), ccontext, CoercionForm::ImplicitCast)? };
+            arg = self.coerce_type_typmod(arg, base, crate::syscat::typmod_of(&ty), ccontext, CoercionForm::ImplicitCast, crate::pgtype::base_oid(input) != base)?;
             return Ok(Node::CoerceToDomain { arg: Box::new(arg), ty: target, format: cformat });
         }
         if input == UNKNOWNOID {
@@ -1379,6 +1379,9 @@ impl Transformer<'_> {
                 // coercing a specific complex type to RECORD or record[]
                 if target == RECORDOID || target == RECORDARRAYOID {
                     return Ok(n);
+                }
+                if crate::pgtype::is_row_of(crate::pgtype::base_oid(input), target) {
+                    return Ok(Node::RelabelType { arg: Box::new(n), ty: target, typmod: -1, format: cformat });
                 }
                 pg_err!(code::INTERNAL_ERROR, "failed to find conversion function from {} to {}", format_type_be(input), format_type_be(target))
             }

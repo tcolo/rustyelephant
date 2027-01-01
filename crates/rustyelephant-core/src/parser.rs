@@ -98,6 +98,12 @@ pub fn parse_type_name(s: &str) -> PgResult<TypeName> {
     Ok(t)
 }
 
+/// A column without constraints, whose type is still to be set
+pub fn plain_column(name: &str) -> PgResult<ColumnDef> {
+    let sql = format!("\"{}\"", name.replace('"', "\"\""));
+    Parser::new(tokenize(&sql), &sql).column("", true)
+}
+
 pub fn is_reserved_keyword(w: &str) -> bool {
     RESERVED.contains(&w)
 }
@@ -606,6 +612,9 @@ impl<'a> Parser<'a> {
                         } else {
                             CommentOn::Constraint(name, self.qualified_name()?)
                         }
+                    } else if self.eat_kw("cast") {
+                        let (s, t) = self.cast_types()?;
+                        CommentOn::Cast(s, t)
                     } else if self.eat_kw("type") {
                         CommentOn::Type(self.type_name()?)
                     } else if self.eat_kw("domain") {
@@ -821,6 +830,53 @@ impl<'a> Parser<'a> {
                     Ok(Statement::Explain { options, stmt: Box::new(self.statement()?) })
                 }
                 "import" => self.import_foreign(),
+                "cluster" | "repack" => {
+                    let repack = self.is_kw("repack");
+                    let what = if repack { "REPACK" } else { "CLUSTER" };
+                    self.next();
+                    if self.eat(&Token::LParen) {
+                        // utility_option_list
+                        loop {
+                            let loc = self.loc();
+                            let name = self.label()?;
+                            match name.as_str() {
+                                "verbose" => {}
+                                "analyze" | "analyse" | "concurrently" if repack => return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("REPACK ({}) is not implemented yet", name.to_uppercase()))),
+                                "analyze" | "analyse" | "concurrently" => {
+                                    return Err(errpos_loc(PgError::new(code::SYNTAX_ERROR, format!("{} option not supported for {what}", if name == "concurrently" { "CONCURRENTLY" } else { "ANALYZE" })), loc));
+                                }
+                                _ => return Err(errpos_loc(PgError::new(code::SYNTAX_ERROR, format!("unrecognized {what} option \"{name}\"")), loc)),
+                            }
+                            if !matches!(self.peek(), Token::Comma | Token::RParen) {
+                                self.next();
+                            }
+                            if !self.eat(&Token::Comma) {
+                                break;
+                            }
+                        }
+                        self.expect(&Token::RParen)?;
+                    } else if !repack {
+                        self.eat_kw("verbose");
+                    }
+                    let (mut table, mut index, mut using) = (None, None, !repack);
+                    if !matches!(self.peek(), Token::Semicolon | Token::Eof) && !self.is_kw("using") {
+                        let name = self.qualified_name()?;
+                        if !repack && self.eat_kw("on") {
+                            index = Some(crate::names::bare(&name).to_string());
+                            table = Some(self.qualified_name()?);
+                        } else {
+                            table = Some(name);
+                        }
+                    }
+                    if index.is_none() && self.eat_kw("using") {
+                        using = true;
+                        let by = repack && { self.expect_kw("index")?; true };
+                        if !by || table.is_some() && !matches!(self.peek(), Token::Semicolon | Token::Eof) {
+                            index = Some(self.ident()?);
+                        }
+                    }
+                    Ok(Statement::Cluster(crate::ast::ClusterStmt { repack, table, index, using }))
+                }
                 "vacuum" | "analyze" | "analyse" => {
                     let vacuum = self.is_kw("vacuum");
                     let mut analyze = !vacuum;
@@ -1316,6 +1372,30 @@ impl<'a> Parser<'a> {
             let name = self.any_operator()?;
             return Ok(Statement::CreateOperator { name, defs: self.definition()? });
         }
+        if self.is_kw("cast") && self.peek_at(1) == &Token::LParen {
+            self.next();
+            let (source, target) = self.cast_types()?;
+            let (mut func, mut inout) = (None, false);
+            if self.eat_kw("without") {
+                self.expect_kw("function")?;
+            } else {
+                self.expect_kw("with")?;
+                inout = self.eat_kw("inout");
+                if !inout {
+                    self.expect_kw("function")?;
+                    func = Some(self.function_with_argtypes(RoutineKind::Function)?);
+                }
+            }
+            let context = if !self.eat_kw("as") {
+                'e'
+            } else if self.eat_kw("implicit") {
+                'i'
+            } else {
+                self.expect_kw("assignment")?;
+                'a'
+            };
+            return Ok(Statement::CreateCast(Box::new(CastStmt { source, target, func, inout, context })));
+        }
         if self.eat_kw("policy") {
             return self.create_policy();
         }
@@ -1415,7 +1495,13 @@ impl<'a> Parser<'a> {
             let loc = self.loc();
             of = Some((self.qualified_name()?, loc));
         }
-        let list = of.is_none() || self.peek() == &Token::LParen;
+        let mut of_type = None;
+        if of.is_none() && self.eat_kw("of") {
+            let loc = self.loc();
+            of_type = Some(TypeName { name: self.qualified_name()?, typmod: None, scale: None, loc });
+        }
+        let typeless = of.is_some() || of_type.is_some();
+        let list = !typeless || self.peek() == &Token::LParen;
         if list {
             self.expect(&Token::LParen)?;
         }
@@ -1423,15 +1509,15 @@ impl<'a> Parser<'a> {
         let mut constraints = Vec::new();
         let mut likes = Vec::new();
         // OptTableElementList may be empty
-        if of.is_some() && list && self.peek() == &Token::RParen {
+        if typeless && list && self.peek() == &Token::RParen {
             return Err(self.syntax_error());
         }
         while list && self.peek() != &Token::RParen {
             if self.is_kw("constraint") || self.is_kw("primary") || self.is_kw("unique") || self.is_kw("check") || self.is_kw("foreign") || self.is_kw("not") || self.at_exclude() {
                 constraints.push(self.table_constraint()?);
-            } else if of.is_none() && self.is_kw("like") {
+            } else if !typeless && self.is_kw("like") {
                 likes.push(self.like_clause(columns.len())?);
-            } else if of.is_some() {
+            } else if typeless {
                 columns.push(self.column_options(&name)?);
             } else {
                 columns.push(self.column_def(&name)?);
@@ -1449,7 +1535,7 @@ impl<'a> Parser<'a> {
         let end = self.toks[self.i].pos;
         let source = self.sql[start..end].trim().to_string();
         let mut inherits = Vec::new();
-        if of.is_none() && self.eat_kw("inherits") {
+        if !typeless && self.eat_kw("inherits") {
             self.expect(&Token::LParen)?;
             loop {
                 let loc = self.loc();
@@ -1473,6 +1559,7 @@ impl<'a> Parser<'a> {
             }
             self.expect(&Token::RParen)?;
         }
+        let typed = if self.eat_kw("typed") { self.oid()? } else { 0 };
         let bound = if of.is_some() || (!parents.is_empty() && (self.is_kw("for") || self.is_kw("default"))) { Some(self.partition_bound()?) } else { None };
         let mut foreign = if foreign {
             let f = self.foreign_clause()?;
@@ -1538,7 +1625,7 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        Ok(Statement::CreateTable(CreateTableStmt { name, loc: name_loc, on_commit, unlogged: false, foreign, if_not_exists, columns, constraints, source, comments, likes, inherits, of, bound, partition_by, parents, options, replident, matview }))
+        Ok(Statement::CreateTable(CreateTableStmt { name, loc: name_loc, on_commit, unlogged: false, foreign, if_not_exists, columns, constraints, source, comments, likes, inherits, of, of_type, typed, bound, partition_by, parents, options, replident, matview }))
     }
 
     /// ColId or DEFAULT
@@ -1762,7 +1849,7 @@ impl<'a> Parser<'a> {
         if self.eat_kw("include") {
             include = self.paren_ident_list()?.into_iter().map(|n| IndexElem { name: Some(n), ..Default::default() }).collect();
         }
-        Ok(IndexTail { include, nulls_not_distinct, with: self.index_options()?, replident: false })
+        Ok(IndexTail { include, nulls_not_distinct, with: self.index_options()?, replident: false, clustered: false })
     }
 
     /// rustyelephant extension, in stored definitions
@@ -1801,6 +1888,7 @@ impl<'a> Parser<'a> {
             let parent = self.parent_index()?;
             let invalid = self.eat_kw("invalid");
             tail.replident = self.is_replica_identity();
+            tail.clustered = self.eat_kw("clustered");
             let mut tc = TableConstraint { name, loc, primary: true, columns, period, parent, invalid, tail, ..Default::default() };
             self.constraint_attrs(&mut tc, "PRIMARY KEY constraints", true)?;
             return Ok(tc);
@@ -2472,6 +2560,26 @@ impl<'a> Parser<'a> {
             self.next();
             self.next();
             return Ok(AlterAction::OwnerTo { role: self.role_spec()? });
+        }
+        if self.is_kw("cluster") && self.is_kw_at(1, "on") {
+            self.next();
+            self.next();
+            return Ok(AlterAction::Cluster { index: Some(self.ident()?), mark: true, rewrite: false });
+        }
+        if self.is_kw("set") && self.is_kw_at(1, "without") && self.is_kw_at(2, "cluster") {
+            (0..3).for_each(|_| {
+                self.next();
+            });
+            return Ok(AlterAction::Cluster { index: None, mark: true, rewrite: false });
+        }
+        if self.eat_kw("of") {
+            let loc = self.loc();
+            return Ok(AlterAction::OfType(TypeName { name: self.qualified_name()?, typmod: None, scale: None, loc }));
+        }
+        if self.is_kw("not") && self.is_kw_at(1, "of") {
+            self.next();
+            self.next();
+            return Ok(AlterAction::Typed(0));
         }
         if self.is_kw("inherit") || (self.is_kw("no") && self.is_kw_at(1, "inherit")) {
             let on = !self.eat_kw("no");
@@ -3264,7 +3372,7 @@ impl<'a> Parser<'a> {
             return Ok(Statement::CreateType { name, def: TypeDef::Composite(attrs) });
         }
         if self.peek() == &Token::LParen {
-            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "CREATE TYPE with input and output functions is not implemented yet"));
+            return Ok(Statement::CreateType { name, def: TypeDef::Base(self.definition()?) });
         }
         Ok(Statement::CreateType { name, def: TypeDef::Shell })
     }
@@ -4372,7 +4480,7 @@ impl<'a> Parser<'a> {
             self.next();
             self.next();
         }
-        let tail = IndexTail { include, nulls_not_distinct, with, replident: self.is_replica_identity() };
+        let tail = IndexTail { include, nulls_not_distinct, with, replident: self.is_replica_identity(), clustered: self.eat_kw("clustered") };
         Ok(Statement::CreateIndex(CreateIndexStmt { name, table, method, elems, pred, unique, if_not_exists, only, parent, invalid, period, tail }))
     }
 
@@ -4627,8 +4735,30 @@ impl<'a> Parser<'a> {
         Ok(found)
     }
 
+    /// '(' Typename AS Typename ')'
+    fn cast_types(&mut self) -> PgResult<(TypeName, TypeName)> {
+        self.expect(&Token::LParen)?;
+        let source = self.type_name()?;
+        self.expect_kw("as")?;
+        let target = self.type_name()?;
+        self.expect(&Token::RParen)?;
+        Ok((source, target))
+    }
+
     fn drop(&mut self) -> PgResult<Statement> {
         self.expect_kw("drop")?;
+        if self.eat_kw("cast") {
+            let if_exists = self.eat_kw("if");
+            if if_exists {
+                self.expect_kw("exists")?;
+            }
+            let (source, target) = self.cast_types()?;
+            let cascade = self.eat_kw("cascade");
+            if !cascade {
+                self.eat_kw("restrict");
+            }
+            return Ok(Statement::DropCast { source, target, if_exists, cascade });
+        }
         if let Some(s) = self.drop_role()? {
             return Ok(s);
         }

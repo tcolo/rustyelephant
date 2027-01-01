@@ -139,6 +139,7 @@ impl Database {
                 crate::pgtype::enter(cat.types.clone());
                 crate::pgcat::set_user_procs(procs);
                 crate::pgcat::set_user_opers(cat.operators.clone());
+                crate::pgcat::set_user_casts(cat.casts.clone());
                 crate::opclasscmds::set_user_classes(cat.opclasses.clone());
                 crate::tsearch::objects::set_user_objects(cat.tsearch.clone());
                 return Ok((cat, version));
@@ -275,6 +276,17 @@ impl Database {
         let mut opers: Vec<_> = opers.collect();
         opers.sort_by_key(|o| o.row.oid);
         cat.operators = Arc::new(opers);
+        let casts = rows.iter().filter_map(|(_, r)| of_kind(r, &["cast"])).filter_map(|(_, oid, text)| {
+            let c = crate::castcmds::load(oid, &text);
+            if c.is_none() {
+                eprintln!("catalog: the definition of a cast (oid {oid}) cannot be read; stored as: {text}");
+            }
+            c
+        });
+        let mut casts: Vec<_> = casts.collect();
+        casts.sort_by_key(|c| c.oid);
+        cat.casts = Arc::new(casts);
+        crate::pgcat::set_user_casts(cat.casts.clone());
         crate::pgcat::set_user_opers(cat.operators.clone());
         let mut classes = crate::opclasscmds::Classes::default();
         for (_, r) in &rows {
@@ -322,7 +334,7 @@ impl Database {
                 _ => "table".to_string(),
             };
             let oid = *oid as u32;
-            if matches!(kind.as_str(), "function" | "type" | "operator" | "opclass" | "opfamily" | "opmember") || crate::roles::is_ours(&kind) || crate::tsearch::objects::is_ours(&kind) {
+            if matches!(kind.as_str(), "function" | "type" | "operator" | "cast" | "opclass" | "opfamily" | "opmember") || crate::roles::is_ours(&kind) || crate::tsearch::objects::is_ours(&kind) {
                 continue;
             }
             if kind == "view" {
@@ -511,7 +523,7 @@ impl Database {
             let y = match known.get(&t.oid) {
                 Some((RowTypeOf::Table(x), y)) if Arc::ptr_eq(x, t) => y.clone(),
                 _ => {
-                    let y = Arc::new(crate::pgtype::of_relation(t.oid, &t.name, t.columns.iter().map(|c| (c.name.clone(), c.ty.clone())).collect()));
+                    let y = Arc::new(crate::pgtype::of_table(t));
                     known.insert(t.oid, (RowTypeOf::Table(t.clone()), y.clone()));
                     y
                 }
@@ -1299,6 +1311,10 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
             Statement::AlterOpObject { class, name, method, action } => crate::opclasscmds::alter(storage, txn, cat, info, *class, name, method, action),
             Statement::DropOpObject { class, name, method, if_exists, cascade } => crate::opclasscmds::drop(db, txn, cat, info, *class, name, method, *if_exists, *cascade, ri),
             Statement::Comment { on: crate::ast::CommentOn::OpObject { class, name, method }, text } => crate::opclasscmds::comment(storage, txn, cat, info, *class, name, method, text.clone().filter(|t| !t.is_empty())),
+            Statement::Cluster(c) => crate::cluster::exec(db, txn, cat, info, c),
+            Statement::CreateCast(c) => crate::castcmds::create(storage, txn, cat, info, c),
+            Statement::DropCast { source, target, if_exists, cascade } => crate::castcmds::drop(db, txn, cat, info, source, target, *if_exists, *cascade, ri),
+            Statement::Comment { on: crate::ast::CommentOn::Cast(s, t), text } => crate::castcmds::comment(storage, txn, cat, info, s, t, text.clone().filter(|t| !t.is_empty())),
             Statement::CreateOperator { name, defs } => crate::operatorcmds::create(storage, txn, cat, info, name, defs),
             Statement::CreateTsObject { class, name, defs } => crate::tsearch::commands::create(storage, txn, cat, info, *class, name, defs),
             Statement::AlterTsDictionary { name, defs } => crate::tsearch::commands::alter_dictionary(storage, txn, cat, info, name, defs),
@@ -1388,7 +1404,23 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
                 crate::inherit::validate_index(db, txn, info, index)?;
                 Ok(r)
             }
-            Statement::CreateFunction(c) => crate::functions::create(storage, txn, cat, info, c),
+            Statement::CreateFunction(c) => match crate::functions::shell_needed(cat, c)? {
+                // compute_return_type(): this looks like an input function
+                Some(key) => {
+                    crate::acl::check_create(cat, info, &key)?;
+                    crate::typecmds::create(db, txn, cat, info, &key, &crate::ast::TypeDef::Shell)?;
+                    let cat = db.catalog(txn, info)?;
+                    let mut c = c.clone();
+                    if let Some((t, _)) = &mut c.returns {
+                        t.name = crate::pgtype::token(cat.types.named(&key).unwrap_or(0));
+                    }
+                    let mut r = crate::functions::create(storage, txn, &cat, info, &c)?;
+                    r.notices.retain(|n| !n.1.starts_with("return type "));
+                    r.notices.insert(0, ("NOTICE", format!("type \"{}\" is not yet defined\u{1}Creating a shell type definition.", names::bare(&key))));
+                    Ok(r)
+                }
+                None => crate::functions::create(storage, txn, cat, info, c),
+            },
             Statement::AlterFunction { kind, name, action } => crate::functions::alter(storage, txn, cat, info, *kind, name, action),
             Statement::DropFunction { kind, names, if_exists, cascade } => crate::functions::drop(db, txn, cat, info, *kind, names, *if_exists, *cascade, ri),
             Statement::CreateTrigger(s) => crate::trigger::create(storage, txn, cat, info, s),
@@ -1788,6 +1820,9 @@ pub(crate) fn defines(stmt: &Statement) -> bool {
             | Statement::AlterOpObject { .. }
             | Statement::DropOpObject { .. }
             | Statement::CreateOperator { .. }
+            | Statement::CreateCast(_)
+            | Statement::Cluster(_)
+            | Statement::DropCast { .. }
             | Statement::CreateTsObject { .. }
             | Statement::AlterTsDictionary { .. }
             | Statement::AlterTsConfig(_)
@@ -2022,6 +2057,9 @@ pub(crate) fn writes(s: &Statement) -> Option<&'static str> {
         Statement::AlterOpObject { class, .. } => if *class { "ALTER OPERATOR CLASS" } else { "ALTER OPERATOR FAMILY" },
         Statement::DropOpObject { class, .. } => if *class { "DROP OPERATOR CLASS" } else { "DROP OPERATOR FAMILY" },
         Statement::CreateOperator { .. } => "CREATE OPERATOR",
+        Statement::CreateCast(_) => "CREATE CAST",
+        Statement::Cluster(c) => if c.repack { "REPACK" } else { "CLUSTER" },
+        Statement::DropCast { .. } => "DROP CAST",
         Statement::CreateTsObject { class, .. } => match class {
             TsClass::Parser => "CREATE TEXT SEARCH PARSER",
             TsClass::Dictionary => "CREATE TEXT SEARCH DICTIONARY",
@@ -2611,6 +2649,35 @@ fn same_if_equal(t: &DataType) -> bool {
 /// directly, or a secondary tree whose entries end with the primary key.
 fn rows_by_index(storage: &Storage, txn: &Txn, cat: &Catalog, t: &Table, index: &str, range: &KeyRange, keep: Option<&[bool]>) -> PgResult<Vec<(Vec<Datum>, Row)>> {
     rows_by_index_ranges(storage, txn, cat, t, index, std::slice::from_ref(range), keep)
+}
+
+/// All rows of a table in the order of a btree index
+fn rows_in_order(storage: &Storage, txn: &Txn, t: &Table, index: &str) -> PgResult<Vec<(Vec<Datum>, Row)>> {
+    let Some(idx) = t.indexes.iter().find(|i| i.name == index) else { return storage.scan(txn, t.oid) };
+    let options = idx.more.as_ref().map_or(&[][..], |m| &m.options);
+    let width = idx.columns.len();
+    let mut entries: Vec<(Vec<Datum>, Vec<Datum>)> = storage.scan_range(txn, idx.oid, &KeyRange::default())?.into_iter().map(|(mut e, _)| {
+        let key = e.split_off(width);
+        (e, key)
+    }).collect();
+    entries.sort_by(|a, b| {
+        (0..width).map(|k| {
+            let (desc, nulls_first) = options.get(k).map_or((false, false), |o| (o.desc, o.nulls_first));
+            match (a.0[k].is_null(), b.0[k].is_null()) {
+                (true, true) => Ordering::Equal,
+                (true, false) => if nulls_first { Ordering::Less } else { Ordering::Greater },
+                (false, true) => if nulls_first { Ordering::Greater } else { Ordering::Less },
+                _ => if desc { compare_datums(&b.0[k], &a.0[k]) } else { compare_datums(&a.0[k], &b.0[k]) },
+            }
+        }).find(|o| o.is_ne()).unwrap_or(Ordering::Equal)
+    });
+    let mut out = Vec::with_capacity(entries.len());
+    for (_, key) in entries {
+        if let Some(row) = storage.get_some(txn, t.oid, &key, None)? {
+            out.push((key, row));
+        }
+    }
+    Ok(out)
 }
 
 fn rows_by_index_ranges(storage: &Storage, txn: &Txn, cat: &Catalog, t: &Table, index: &str, ranges: &[KeyRange], keep: Option<&[bool]>) -> PgResult<Vec<(Vec<Datum>, Row)>> {
@@ -3869,6 +3936,9 @@ impl Session {
             Statement::AlterTable(a) if self.txn.as_ref().is_some_and(|t| !t.implicit) && a.actions.iter().any(|x| matches!(x, AlterAction::DetachPartition { concurrently: true, .. })) => {
                 return Err(self.not_in_block("ALTER TABLE ... DETACH CONCURRENTLY"));
             }
+            Statement::Cluster(c) if c.table.is_none() && self.txn.as_ref().is_some_and(|t| !t.implicit) => {
+                return Err(self.not_in_block(if c.repack { "REPACK" } else { "CLUSTER" }));
+            }
             Statement::Vacuum { vacuum: true, .. } if self.txn.as_ref().is_some_and(|t| !t.implicit) => {
                 return Err(self.not_in_block("VACUUM"));
             }
@@ -4989,7 +5059,7 @@ fn build_table(c: &CreateTableStmt, oid: u32, info: &SessionInfo, validate: bool
             }
         }
     }
-    let mut t = Table { name: c.name.clone(), oid, columns, unique, indexes: vec![], checks: inherited_checks, fkeys: vec![], comments: c.comments.iter().cloned().collect(), parents: c.parents.clone(), partition_by: c.partition_by.clone().map(Arc::new), bound: c.bound.clone().map(Arc::new), pk_invalid: c.constraints.iter().any(|t| t.invalid), options: c.options.clone(), replident: c.replident.unwrap_or('d'), unlogged: c.unlogged, foreign: c.foreign.as_ref().and_then(|f| f.stored.clone()).map(Arc::new), matview: None };
+    let mut t = Table { name: c.name.clone(), oid, columns, unique, indexes: vec![], checks: inherited_checks, fkeys: vec![], comments: c.comments.iter().cloned().collect(), parents: c.parents.clone(), of_type: c.typed, partition_by: c.partition_by.clone().map(Arc::new), bound: c.bound.clone().map(Arc::new), pk_invalid: c.constraints.iter().any(|t| t.invalid), options: c.options.clone(), replident: c.replident.unwrap_or('d'), unlogged: c.unlogged, foreign: c.foreign.as_ref().and_then(|f| f.stored.clone()).map(Arc::new), matview: None };
     if let Some(m) = &c.matview {
         let view = crate::catalog::View {
             name: t.name.clone(),
@@ -5083,7 +5153,7 @@ fn key_index(columns: &[Column], cols: &[usize], tc: &TableConstraint, check: bo
     if check {
         crate::reloptions::check_index_options(if more.method == 0 { crate::opclasscmds::BTREE } else { more.method }, &tc.tail.with)?;
     }
-    (more.nulls_not_distinct, more.with, more.replident) = (tc.tail.nulls_not_distinct, tc.tail.with.clone(), tc.tail.replident);
+    (more.nulls_not_distinct, more.with, more.replident, more.clustered) = (tc.tail.nulls_not_distinct, tc.tail.with.clone(), tc.tail.replident, tc.tail.clustered);
     Ok(more.settled())
 }
 
@@ -5523,6 +5593,9 @@ pub(crate) fn resolve_fkey(cat: &Catalog, t: &Table, k: usize) -> PgResult<Vec<S
                 0
             }
         };
+        if crate::pgcat::user_cast(ft.oid(), pt.oid()).is_some_and(|c| c.context == 'i' && c.method != 'b') {
+            return pg_err!(code::FEATURE_NOT_SUPPORTED, "foreign keys whose columns need a cast of CREATE CAST are not implemented yet");
+        }
         let ok = ft.oid() == pt.oid() || (family(ft) != 0 && family(ft) == family(pt)) || crate::types::can_coerce(ft, pt, false);
         if !ok {
             let fname = &t.columns[fc].name;
@@ -7192,7 +7265,7 @@ fn join_plan(b: &mut Binder, cat: &Catalog, target: &Target, name: String, from:
     if let Some(w) = w {
         b.set_expr_kind("WHERE");
         let q = target.on_join(b.bind_bool(w, "WHERE")?, key, width);
-        quals.push(if target.family.is_some() { crate::family::table_oid_column(&q, t.columns.len()) } else { q });
+        quals.push(if target.family.is_some() { crate::family::table_oid_column(&q, t.columns.len()) } else { key_column(&q, t.columns.len()) });
     }
     let mut plan = Plan::NestLoop {
         join: crate::plan::JoinType::Inner,
@@ -7208,6 +7281,11 @@ fn join_plan(b: &mut Binder, cat: &Catalog, target: &Target, name: String, from:
     }
     let q = optimizer::optimize_query(Query { plan, columns: vec![] }, cat, &optimizer::no_self_joins(ps));
     Ok((q, width))
+}
+
+/// The key of the target's row, which comes after its columns
+pub(crate) fn key_column(e: &BExpr, at: usize) -> BExpr {
+    e.transform(&mut |x| matches!(x, BExpr::Ctid).then_some(BExpr::Column(at)))
 }
 
 /// A scan of the target, for a join: its rows with their key, if that is
@@ -7405,6 +7483,9 @@ fn matching_rows(
     };
     let mut out = Vec::new();
     for (k, r) in rows {
+        if let [k] = k.as_slice() {
+            ctx.ctid.replace(k.clone());
+        }
         if crate::exec::holds(&q, &r, &ctx, None)? {
             out.push((k, r));
         }
@@ -8080,6 +8161,9 @@ pub(crate) fn table_sql(t: &Table) -> String {
         if u.primary && u.more.as_ref().is_some_and(|m| m.replident) {
             s.push_str(" REPLICA IDENTITY");
         }
+        if u.primary && u.more.as_ref().is_some_and(|m| m.clustered) {
+            s.push_str(" CLUSTERED");
+        }
         if u.deferrable {
             s.push_str(" DEFERRABLE");
         }
@@ -8108,6 +8192,9 @@ pub(crate) fn table_sql(t: &Table) -> String {
     let mut sql = format!("CREATE {}TABLE {} ({})", if t.unlogged { "UNLOGGED " } else { "" }, quote_ident(&t.name), parts.join(", "));
     if !t.parents.is_empty() {
         sql.push_str(&format!(" PARENTS ({})", t.parents.iter().map(u32::to_string).collect::<Vec<_>>().join(", ")));
+    }
+    if t.of_type != 0 {
+        sql.push_str(&format!(" TYPED {}", t.of_type));
     }
     if let Some(b) = &t.bound {
         sql.push_str(&format!(" {}", crate::partition::bound_sql(b)));
@@ -8199,7 +8286,7 @@ pub(crate) fn index_sql(t: &Table, i: &Index) -> String {
         .collect();
     let pred = i.more.as_ref().and_then(|m| m.pred.as_ref()).map_or(String::new(), |p| format!(" WHERE ({})", p.to_sql()));
     let using = if i.method() == crate::opclasscmds::BTREE { String::new() } else { format!(" USING {}", crate::opclasscmds::method_name(i.method())) };
-    format!("CREATE {}INDEX {} ON {}{using} ({}){}{pred}", if i.unique { "UNIQUE " } else { "" }, quote_ident(&i.name), quote_ident(&t.name), cols.join(", "), indexing::tail_sql(t, i.more.as_deref(), true)) + &parent_sql(i.parent) + if i.valid { "" } else { " INVALID" } + if i.more.as_ref().is_some_and(|m| m.period) { " WITHOUT OVERLAPS" } else { "" } + if i.more.as_ref().is_some_and(|m| m.replident) { " REPLICA IDENTITY" } else { "" }
+    format!("CREATE {}INDEX {} ON {}{using} ({}){}{pred}", if i.unique { "UNIQUE " } else { "" }, quote_ident(&i.name), quote_ident(&t.name), cols.join(", "), indexing::tail_sql(t, i.more.as_deref(), true)) + &parent_sql(i.parent) + if i.valid { "" } else { " INVALID" } + if i.more.as_ref().is_some_and(|m| m.period) { " WITHOUT OVERLAPS" } else { "" } + if i.more.as_ref().is_some_and(|m| m.replident) { " REPLICA IDENTITY" } else { "" } + if i.more.as_ref().is_some_and(|m| m.clustered) { " CLUSTERED" } else { "" }
 }
 
 /// Is a relation or constraint name taken (in the catalog or in the table
@@ -8476,6 +8563,8 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
     let mut src: Vec<ColSrc> = (0..t.columns.len()).map(ColSrc::Old).collect();
     let mut rewrite = false;
     let mut check_nulls = false;
+    // (CLUSTER)
+    let mut by_index: Option<String> = None;
     let mut notices = Vec::new();
     let col_of = |t: &Table, name: &str| t.column_index(name).ok_or_else(|| no_column(name, &t.name));
     let col_or_system = |t: &Table, name: &str| match t.column_index(name) {
@@ -8501,6 +8590,15 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
     while let Some(act) = queue.pop_front() {
         match &act {
             AlterAction::SetViewOptions { .. } => return pg_err!(code::WRONG_OBJECT_TYPE, "\"{}\" is not a view", a.table),
+            AlterAction::OfType(n) => t.of_type = crate::typecmds::attach_type(cat, info, &t, n)?,
+            AlterAction::Typed(0) if t.of_type == 0 && a.actions.len() == 1 => return pg_err!(code::WRONG_OBJECT_TYPE, "\"{}\" is not a typed table", names::bare(&t.name)),
+            AlterAction::Typed(oid) => t.of_type = *oid,
+            AlterAction::AddColumn { .. } if t.of_type != 0 => return pg_err!(code::WRONG_OBJECT_TYPE, "cannot add column to typed table"),
+            AlterAction::DropColumn { .. } if t.of_type != 0 => return pg_err!(code::WRONG_OBJECT_TYPE, "cannot drop column from typed table"),
+            AlterAction::RenameColumn { .. } if t.of_type != 0 => return pg_err!(code::WRONG_OBJECT_TYPE, "cannot rename column of typed table"),
+            AlterAction::AlterType { loc, .. } if t.of_type != 0 => {
+                return Err(crate::analyze::errpos(PgError::new(code::WRONG_OBJECT_TYPE, "cannot alter column type of typed table"), loc.get()));
+            }
             AlterAction::AddColumn { col, if_not_exists } => {
                 check_attribute_name(&col.name)?;
                 if t.column_index(&col.name).is_some() {
@@ -8674,6 +8772,23 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                     return pg_err!(code::INVALID_TABLE_DEFINITION, "could not change table \"{bare}\" to {to} because it references {of} table \"{}\"", names::bare(&o.name));
                 }
                 t.unlogged = !on;
+            }
+            AlterAction::Cluster { index, .. } if t.partitioned() => {
+                let what = if index.is_some() { "CLUSTER ON" } else { "SET WITHOUT CLUSTER" };
+                return Err(PgError::new(code::WRONG_OBJECT_TYPE, format!("ALTER action {what} cannot be performed on relation \"{}\"", names::bare(&t.name))).with_detail("This operation is not supported for partitioned tables."));
+            }
+            AlterAction::Cluster { index, mark, rewrite: again } => {
+                if let Some(n) = index {
+                    crate::cluster::check_index(cat, &t, n)?;
+                }
+                if *mark && (index.is_some() || !again) {
+                    crate::cluster::mark(&mut t, index.as_deref());
+                }
+                if *again && t.pk_columns().is_none() {
+                    rewrite = true;
+                    // (there is no order in a GiST index)
+                    by_index = index.clone().filter(|i| t.indexes.iter().any(|x| x.name == *i && x.method() == crate::opclasscmds::BTREE));
+                }
             }
             AlterAction::ReplicaIdentity { kind, index } => {
                 if let Some(n) = index {
@@ -8993,7 +9108,13 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                             )
                             .with_hint(format!("You might need to specify \"USING {}::{}\".", quote_ident_min(column), to.name())));
                         }
-                        BExpr::Cast { expr: Box::new(BExpr::Column(*j)), from: old.columns[*j].ty.clone(), to: to.clone(), explicit: false }
+                        if crate::pgcat::user_cast(from.oid(), to.oid()).is_some() {
+                            let mut b = Binder::new(cat, info, &[]);
+                            b.push_table_scope(old, None);
+                            b.coerce_assign(BExpr::Column(*j), &old.columns[*j].ty, column, &to)?
+                        } else {
+                            BExpr::Cast { expr: Box::new(BExpr::Column(*j)), from: old.columns[*j].ty.clone(), to: to.clone(), explicit: false }
+                        }
                     }
                     _ => return pg_err!(code::FEATURE_NOT_SUPPORTED, "changing the type of column \"{column}\" twice in one ALTER TABLE is not implemented yet"),
                 };
@@ -9294,7 +9415,10 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
     let need_rows = rewrite || check_nulls || new_indexes.iter().any(|b| *b) || !verify_checks.is_empty();
     let mut rows: Vec<(Vec<Datum>, Row)> = Vec::new();
     if need_rows {
-        let old_rows = storage.scan(txn, old.oid)?;
+        let old_rows = match &by_index {
+            Some(i) => rows_in_order(storage, txn, old, i)?,
+            None => storage.scan(txn, old.oid)?,
+        };
         let source = TxnRows { storage, txn, catalog: cat };
         let ectx = ExecCtx::new(cat, &source, &[], info);
         let rules = crate::ri::compile_checks(cat, info, &t)?;
@@ -9538,7 +9662,7 @@ fn comment_on(storage: &Storage, txn: &Txn, cat: &Catalog, on: &crate::ast::Comm
             crate::sequence::set_comment(storage, txn, cat, s, text)?;
             return Ok(ExecResult::command("COMMENT"));
         }
-        O::Operator(_) | O::OpObject { .. } | O::TextSearch(..) => return pg_err!(code::INTERNAL_ERROR, "not a comment of a table"),
+        O::Operator(_) | O::Cast(..) | O::OpObject { .. } | O::TextSearch(..) => return pg_err!(code::INTERNAL_ERROR, "not a comment of a table"),
         O::Schema(s) => {
             return crate::schema::comment(storage, txn, cat, s, text.as_deref());
         }
@@ -9682,6 +9806,11 @@ fn without_repeated_keys(c: &CreateTableStmt) -> Option<CreateTableStmt> {
 }
 
 fn create_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, c: &CreateTableStmt) -> PgResult<ExecResult> {
+        let typed = match &c.of_type {
+            Some(t) if !cat.relation_exists(&c.name) => Some(crate::typecmds::typed_table(cat, info, c, t)?),
+            _ => None,
+        };
+        let c = typed.as_ref().unwrap_or(c);
         let less = without_repeated_keys(c);
         let c = less.as_ref().unwrap_or(c);
         if cat.tables.contains_key(&c.name) {

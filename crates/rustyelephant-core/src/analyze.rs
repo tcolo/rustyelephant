@@ -48,6 +48,9 @@ struct RangeEntry {
     /// a table that others inherit from: the place of the tableoid, counted
     /// from `offset`. usize::MAX: of the target of a statement
     oid_col: Option<usize>,
+    /// what ctid is made of: the place of the row's key, counted from
+    /// `offset`, or of its only column. usize::MAX: of a statement's target
+    ctid: Option<usize>,
     /// the left side of a RIGHT or FULL join, for the right one
     bad_join: bool,
     /// a join's alias: how far before each column the one is that it is
@@ -150,6 +153,8 @@ struct Scope {
     mode: Mode,
     /// bound again because a subquery holds an aggregate of this level
     force_agg: bool,
+    /// bound again because something reads the ctid of its tables
+    keys: bool,
     /// p_windowdefs: the WINDOW clause, then the OVER (...) clauses met
     windows: Vec<ast::WindowSpec>,
     /// the window functions of this query level
@@ -160,7 +165,7 @@ struct Scope {
 
 impl Scope {
     fn new() -> Self {
-        Scope { entries: vec![], unseen: vec![], siblings: vec![], lateral: false, plain: usize::MAX, width: 0, agg: None, mode: Mode::NoAgg("this context"), force_agg: false, windows: vec![], win_funcs: vec![], win_forbid: None }
+        Scope { entries: vec![], unseen: vec![], siblings: vec![], lateral: false, plain: usize::MAX, width: 0, agg: None, mode: Mode::NoAgg("this context"), force_agg: false, keys: false, windows: vec![], win_funcs: vec![], win_forbid: None }
     }
 }
 
@@ -287,6 +292,8 @@ pub struct Binder<'a> {
     /// the scope (by position) whose query must be bound again as an
     /// aggregated query
     force_agg: Option<usize>,
+    /// the scope that must be bound with the keys of its tables
+    need_keys: Option<usize>,
     /// the levels of what is met in the arguments of an aggregate, while
     /// they are analyzed only for that
     levels: Option<std::cell::RefCell<Levels>>,
@@ -393,7 +400,7 @@ type InlineArgs = (Vec<Typed>, usize, Option<std::sync::Arc<crate::functions::Fn
 
 impl<'a> Binder<'a> {
     pub fn new(catalog: &'a Catalog, session: &'a SessionInfo, param_hints: &[Option<DataType>]) -> Self {
-        Binder { catalog, session, params: param_hints.to_vec(), scopes: vec![Scope::new()], inline_args: Vec::new(), called_by_operator: Default::default(), inlining: Vec::new(), inlined: None, no_vars: false, needs: Vec::new(), recording: !catalog.sec.allows_all(session.me.role), as_role: None, below: 0, called: Default::default(), keyed: Default::default(), set_at: None, srfs: (0, None), filters: Vec::new(), no_inline: false, no_below: false, in_rule: false, call_at: None, case_test: Vec::new(), ctes: Vec::new(), agg_saved: Vec::new(), force_agg: None, levels: None, levels_of: Default::default(), next_worktable: 0, hidden_ctes: Vec::new(), modifying_with: false, keep_virtual: false, secure: true, policies: Vec::new(), view_depth: 0, explain: None, became: Vec::new(), explain_depth: 0, stars: None, trace: None, locking: Vec::new(), pushed_lock: None, marks_up: Vec::new(), lock_node: false }
+        Binder { catalog, session, params: param_hints.to_vec(), scopes: vec![Scope::new()], inline_args: Vec::new(), called_by_operator: Default::default(), inlining: Vec::new(), inlined: None, no_vars: false, needs: Vec::new(), recording: !catalog.sec.allows_all(session.me.role), as_role: None, below: 0, called: Default::default(), keyed: Default::default(), set_at: None, srfs: (0, None), filters: Vec::new(), no_inline: false, no_below: false, in_rule: false, call_at: None, case_test: Vec::new(), ctes: Vec::new(), agg_saved: Vec::new(), force_agg: None, need_keys: None, levels: None, levels_of: Default::default(), next_worktable: 0, hidden_ctes: Vec::new(), modifying_with: false, keep_virtual: false, secure: true, policies: Vec::new(), view_depth: 0, explain: None, became: Vec::new(), explain_depth: 0, stars: None, trace: None, locking: Vec::new(), pushed_lock: None, marks_up: Vec::new(), lock_node: false }
     }
 
     /// For the expressions and queries of the catalog
@@ -729,6 +736,7 @@ impl<'a> Binder<'a> {
         if has_children(self.catalog, table) {
             e.oid_col = Some(usize::MAX);
         }
+        e.ctid = int_key(table).filter(|_| e.oid_col.is_none()).or((table.pk_columns().is_none() || e.oid_col.is_some()).then_some(usize::MAX));
         s.entries.push(e);
         s.width = table.columns.len();
         self.scopes.push(s);
@@ -745,7 +753,7 @@ impl<'a> Binder<'a> {
             offset: 0,
             scalar: false,
             nullable: false,
-            marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false, back: vec![], traced: None,
+            marks: vec![], row_type: 0, perm: None, oid_col: None, ctid: None, bad_join: false, back: vec![], traced: None,
         });
         s.width = v.columns.len();
         self.scopes.push(s);
@@ -788,6 +796,8 @@ impl<'a> Binder<'a> {
         let s = self.scope();
         let mut e = s.entries[0].clone();
         e.alias = "excluded".into();
+        e.ctid = None;
+        e.oid_col = None;
         e.perm = None;
         e.row_type = e.table_oid.map_or(0, crate::pgtype::row_type);
         e.table_oid = None;
@@ -818,7 +828,7 @@ impl<'a> Binder<'a> {
                 // the source's columns come first in a *
                 s.entries.rotate_left(1);
                 let col = ScopeCol { name: "merge_action".into(), ty: DataType::Text, hidden: true, attnum: None };
-                s.entries.push(RangeEntry { alias: MERGE.into(), table_oid: None, cols: vec![col], offset, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false, back: vec![], traced: None });
+                s.entries.push(RangeEntry { alias: MERGE.into(), table_oid: None, cols: vec![col], offset, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, ctid: None, bad_join: false, back: vec![], traced: None });
                 offset += 1;
             }
             // addNSItemForReturning(): only for qualified names
@@ -1095,11 +1105,13 @@ impl<'a> Binder<'a> {
         let me = self.scopes.len() - 1;
         let mut r = self.bind_select_core(s, tail, lock);
         self.scopes.pop();
-        if r.is_err() && self.force_agg == Some(me) {
+        let (mut agg, mut keys) = (false, false);
+        while r.is_err() && (self.force_agg == Some(me) && !agg || self.need_keys == Some(me) && !keys) {
             // parseCheckAggregates(): a subquery's aggregate belongs here
-            self.force_agg = None;
+            agg |= self.force_agg.take_if(|x| *x == me).is_some();
+            keys |= self.need_keys.take_if(|x| *x == me).is_some();
             let mut scope = Scope::new();
-            scope.force_agg = true;
+            (scope.force_agg, scope.keys) = (agg, keys);
             self.scopes.push(scope);
             r = self.bind_select_core(s, tail, lock);
             self.scopes.pop();
@@ -1136,6 +1148,8 @@ impl<'a> Binder<'a> {
     /// the target; the columns of the list come after its own. Returns the
     /// list's plan and width
     pub fn bind_dml_from(&mut self, from: &[FromItem]) -> PgResult<(Plan, usize)> {
+        // (the condition, which may want their ctid, is bound later)
+        self.scope().keys = true;
         // subqueries and functions there cannot reference the target
         let s = self.scope();
         let target = std::mem::take(&mut s.entries);
@@ -1867,7 +1881,7 @@ impl<'a> Binder<'a> {
                     .iter()
                     .map(|c| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), hidden: false, attnum: None })
                     .collect(),
-                offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false, back: vec![], traced: None,
+                offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, ctid: None, bad_join: false, back: vec![], traced: None,
             });
             scope.width = columns.len();
             scope.mode = Mode::NoAgg("ORDER BY");
@@ -2163,7 +2177,7 @@ impl<'a> Binder<'a> {
                 let starred = if up > 0 || cte.worktable.is_some() { cols.len() - cte.added.len() } else { cols.len() };
                 let scols: Vec<ScopeCol> = cols.iter().enumerate().map(|(i, c)| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), hidden: false, attnum: if i < starred { None } else { NOT_IN_STAR } }).collect();
                 let width = scols.len();
-                let mut ent = RangeEntry { alias: alias.clone().unwrap_or_else(|| name.clone()), table_oid: None, cols: scols, offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false, back: vec![], traced: None };
+                let mut ent = RangeEntry { alias: alias.clone().unwrap_or_else(|| name.clone()), table_oid: None, cols: scols, offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, ctid: None, bad_join: false, back: vec![], traced: None };
                 apply_col_aliases(&mut ent, col_aliases)?;
                 let mut plan = plan;
                 if let Plan::WorkTableScan { rel, .. } | Plan::SubqueryScan { rel, .. } | Plan::CteScan { rel, .. } = &mut plan {
@@ -2178,7 +2192,7 @@ impl<'a> Binder<'a> {
                 let t = self.session.transitions.iter().find(|t| t.name == *name).expect("found").clone();
                 let cols: Vec<ScopeCol> = t.columns.iter().map(|(n, ty)| ScopeCol { name: n.clone(), ty: ty.clone(), hidden: false, attnum: None }).collect();
                 let width = cols.len();
-                let mut ent = RangeEntry { alias: alias.clone().unwrap_or_else(|| name.clone()), table_oid: None, cols, offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false, back: vec![], traced: None };
+                let mut ent = RangeEntry { alias: alias.clone().unwrap_or_else(|| name.clone()), table_oid: None, cols, offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, ctid: None, bad_join: false, back: vec![], traced: None };
                 apply_col_aliases(&mut ent, col_aliases)?;
                 Ok((Plan::Values { rows: (*t.rows).clone(), rel: ent.rel(name) }, vec![ent], width))
             }
@@ -2198,7 +2212,7 @@ impl<'a> Binder<'a> {
                             .enumerate()
                             .map(|(i, (n, ty))| ScopeCol { name: n.clone(), ty: ty.clone(), hidden: false, attnum: Some(i as i16 + 1) })
                             .collect(),
-                        offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false, back: vec![], traced: None,
+                        offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, ctid: None, bad_join: false, back: vec![], traced: None,
                     };
                     apply_col_aliases(&mut ent, col_aliases)?;
                     ent.perm = self.need(def.oid, def.name, if def.kind == 'v' { crate::acl::Kind::View } else { crate::acl::Kind::Table }, cols.iter().map(|c| c.0.clone()).collect(), false);
@@ -2288,7 +2302,7 @@ impl<'a> Binder<'a> {
                         alias: alias.clone().unwrap_or_else(|| names::bare(name).to_string()),
                         table_oid: Some(v.oid),
                         cols: v.columns.iter().enumerate().map(|(i, (cn, ty))| ScopeCol { name: cn.clone(), ty: ty.clone(), hidden: false, attnum: Some(i as i16 + 1) }).collect(),
-                        offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false, back: vec![], traced: None,
+                        offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, ctid: None, bad_join: false, back: vec![], traced: None,
                     };
                     apply_col_aliases(&mut ent, col_aliases)?;
                     let width = n + marks.iter().map(|m| m.key.len()).sum::<usize>();
@@ -2307,7 +2321,7 @@ impl<'a> Binder<'a> {
                         alias: alias.clone().unwrap_or_else(|| names::bare(name).to_string()),
                         table_oid: Some(s.oid),
                         cols: cols.iter().enumerate().map(|(i, (n, ty))| ScopeCol { name: n.to_string(), ty: ty.clone(), hidden: false, attnum: Some(i as i16 + 1) }).collect(),
-                        offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false, back: vec![], traced: None,
+                        offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, ctid: None, bad_join: false, back: vec![], traced: None,
                     };
                     apply_col_aliases(&mut ent, col_aliases)?;
                     ent.perm = self.need(s.oid, name, crate::acl::Kind::Sequence, cols.iter().map(|c| c.0.to_string()).collect(), false);
@@ -2353,19 +2367,31 @@ impl<'a> Binder<'a> {
                 let mut table = name.to_string();
                 if !*only && has_children(self.catalog, t) {
                     let lock = self.lock_of(&ent.alias);
-                    let tag = if lock.is_some() { Tag::Key } else { Tag::Oid };
+                    let keys = self.scope().keys;
+                    let tag = if lock.is_some() || keys { Tag::Key } else { Tag::Oid };
                     let plan = expand(self.catalog, self.session, t, &rel, tag)?;
                     ent.oid_col = Some(width);
-                    if let Some(l) = lock {
+                    if let Some(l) = &lock {
                         ent.marks.push(RowMark { table, oid: 0, key: vec![width, width + 1], unique: vec![], strength: l.strength, wait: l.wait });
+                    }
+                    if lock.is_some() || keys {
                         width += 1;
+                        ent.ctid = Some(width);
                     }
                     return Ok((filtered(plan), vec![ent], width + 1));
                 }
-                if let Some(l) = self.lock_of(&ent.alias) {
+                ent.ctid = int_key(t);
+                let lock = self.lock_of(&ent.alias);
+                if lock.is_none() && self.scope().keys && t.pk_columns().is_none() && t.foreign.is_none() {
+                    table.insert(0, crate::catalog::KEYED);
+                    ent.ctid = Some(width);
+                    width += 1;
+                }
+                if let Some(l) = lock {
                     let key = t.pk_columns().map(|c| c.to_vec()).unwrap_or_else(|| {
                         // the key comes with the row
                         table.insert(0, crate::catalog::KEYED);
+                        ent.ctid = Some(width);
                         width += 1;
                         vec![width - 1]
                     });
@@ -2413,7 +2439,7 @@ impl<'a> Binder<'a> {
                 }
                 let width = cols.len();
                 let cols = cols.into_iter().map(|(name, ty)| ScopeCol { name, ty, hidden: false, attnum: None }).collect();
-                let mut ent = RangeEntry { alias: alias_name, table_oid: None, cols, offset: 0, scalar, nullable: false, marks: vec![], row_type: if *ordinality { 0 } else { composite }, perm: None, oid_col: None, bad_join: false, back: vec![], traced: None };
+                let mut ent = RangeEntry { alias: alias_name, table_oid: None, cols, offset: 0, scalar, nullable: false, marks: vec![], row_type: if *ordinality { 0 } else { composite }, perm: None, oid_col: None, ctid: None, bad_join: false, back: vec![], traced: None };
                 apply_col_aliases(&mut ent, col_aliases)?;
                 Ok((Plan::FunctionScan { func, args: bargs, ordinality: *ordinality, rel: ent.rel(&shown) }, vec![ent], width))
             }
@@ -2429,7 +2455,7 @@ impl<'a> Binder<'a> {
                 self.scope().lateral = active;
                 let (cols, call) = bound?;
                 let width = cols.len();
-                let mut ent = RangeEntry { alias: t.refname().to_string(), table_oid: None, cols, offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false, back: vec![], traced: None };
+                let mut ent = RangeEntry { alias: t.refname().to_string(), table_oid: None, cols, offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, ctid: None, bad_join: false, back: vec![], traced: None };
                 if t.col_aliases.len() > width {
                     return pg_err!(code::INVALID_COLUMN_REFERENCE, "JSON_TABLE function has {width} columns available but {} columns specified", t.col_aliases.len());
                 }
@@ -2451,7 +2477,7 @@ impl<'a> Binder<'a> {
                     .map(|c| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), hidden: false, attnum: None })
                     .collect::<Vec<_>>();
                 let width = cols.len() + marks.iter().map(|m| m.key.len()).sum::<usize>();
-                let mut ent = RangeEntry { alias: alias.clone(), table_oid: None, cols, offset: 0, scalar: false, nullable: false, marks, row_type: 0, perm: None, oid_col: None, bad_join: false, back: vec![], traced: None };
+                let mut ent = RangeEntry { alias: alias.clone(), table_oid: None, cols, offset: 0, scalar: false, nullable: false, marks, row_type: 0, perm: None, oid_col: None, ctid: None, bad_join: false, back: vec![], traced: None };
                 apply_col_aliases(&mut ent, col_aliases)?;
                 self.lock_node |= locks_itself;
                 Ok((Plan::SubqueryScan { query: Box::new(q), rel: ent.rel("") }, vec![ent], width))
@@ -2465,7 +2491,7 @@ impl<'a> Binder<'a> {
                 // the join's columns once more, as those of the alias, which
                 // hides everything in it
                 let mut exprs: Vec<BExpr> = (0..width).map(BExpr::Column).collect();
-                let mut ent = RangeEntry { alias: name.clone(), table_oid: None, cols: vec![], offset: width, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false, back: vec![], traced: None };
+                let mut ent = RangeEntry { alias: name.clone(), table_oid: None, cols: vec![], offset: width, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, ctid: None, bad_join: false, back: vec![], traced: None };
                 let mut from = Vec::new();
                 for (place, e) in ents.iter_mut().enumerate() {
                     for (i, c) in e.cols.iter_mut().enumerate().filter(|(_, c)| !c.hidden) {
@@ -2620,7 +2646,7 @@ impl<'a> Binder<'a> {
                     exprs.push(e);
                     cols.push(ScopeCol { name, ty, hidden: false, attnum: None });
                 }
-                let mut ents = vec![RangeEntry { alias: String::new(), table_oid: None, cols, offset: lw + rw, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false, back: vec![], traced: None }];
+                let mut ents = vec![RangeEntry { alias: String::new(), table_oid: None, cols, offset: lw + rw, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, ctid: None, bad_join: false, back: vec![], traced: None }];
                 ents.extend(lents);
                 ents.extend(rents);
                 // the alias of USING has the merged columns, for those who
@@ -2819,6 +2845,14 @@ impl<'a> Binder<'a> {
     }
 
     fn resolve_column(&mut self, parts: &[String]) -> PgResult<Typed> {
+        // (the key of a row, which its ctid is made of, has no type)
+        match self.resolve_raw(parts)? {
+            (e, DataType::Void) => Ok((tid_of(e), DataType::Basic(crate::adt::basic::BasicType::Tid))),
+            r => Ok(r),
+        }
+    }
+
+    fn resolve_raw(&mut self, parts: &[String]) -> PgResult<Typed> {
         let mut schema = None;
         let (qual, name) = match parts {
             [n] => (None, n.as_str()),
@@ -2864,6 +2898,16 @@ impl<'a> Binder<'a> {
                             self.mark_system(perm, name);
                             return Ok((BExpr::Const(Datum::Oid(oid)), DataType::Oid));
                         }
+                        None if name == "ctid" && ent.ctid == Some(usize::MAX) => return Ok((BExpr::Ctid, DataType::Void)),
+                        None if name == "ctid" && ent.ctid.is_some() => Some((ent.offset + ent.ctid.expect("just seen"), DataType::Void)),
+                        None if name == "ctid" && ent.table_oid.and_then(|o| self.catalog.table_by_oid(o)).is_some_and(|t| t.pk_columns().is_none() || has_children(self.catalog, t)) && !scope.keys => {
+                            // (the keys are read only if somebody wants them)
+                            self.need_keys = Some(depth - 1 - level);
+                            return Err(self.missing_column(Some(q), name));
+                        }
+                        None if name == "ctid" && ent.table_oid.and_then(|o| self.catalog.table_by_oid(o)).is_some_and(|t| t.pk_columns().is_some()) => {
+                            return pg_err!(code::FEATURE_NOT_SUPPORTED, "the ctid of a table with this primary key is not implemented: its rows are found by the key");
+                        }
                         None => return Err(self.missing_column(Some(q), name)),
                     }
                 }
@@ -2878,6 +2922,12 @@ impl<'a> Binder<'a> {
                         .with_detail("The combining JOIN type must be INNER or LEFT for a LATERAL reference."));
                 }
                 if level == 0 {
+                    if scope.mode == Mode::PostAgg && ty == DataType::Void {
+                        let want = tid_of(BExpr::Column(idx));
+                        if let Some(k) = scope.agg.as_ref().and_then(|a| a.group_exprs.iter().position(|k| *k == want)) {
+                            return Ok((BExpr::Column(k), DataType::Basic(crate::adt::basic::BasicType::Tid)));
+                        }
+                    }
                     if scope.mode == Mode::PostAgg {
                         let colname = grouped_name(scope, idx, name);
                         if let Some(k) = self.dependent(0, idx, &ty)? {
@@ -2907,6 +2957,19 @@ impl<'a> Binder<'a> {
                 }
                 self.mark(level, idx);
                 return Ok((BExpr::OuterColumn { levels_up: level, index: idx }, ty));
+            }
+        }
+        // ctid, by its qualified name
+        if name == "ctid" && qual.is_none() {
+            for scope in self.scopes.iter().rev() {
+                let mut hits = scope.entries.iter().take(scope.plain).filter(|e| e.table_oid.and_then(|o| self.catalog.table_by_oid(o)).is_some());
+                if let Some(e) = hits.next() {
+                    if hits.next().is_some() {
+                        return pg_err!(code::AMBIGUOUS_COLUMN, "column reference \"ctid\" is ambiguous");
+                    }
+                    let q = e.alias.clone();
+                    return self.resolve_raw(&[q, name.to_string()]);
+                }
             }
         }
         // the system column tableoid: the relation's oid
@@ -3926,6 +3989,24 @@ impl<'a> Binder<'a> {
         if let BExpr::Const(Datum::Null) = e {
             return Ok(e);
         }
+        // (CREATE CAST)
+        match pgcat::user_cast(from.oid(), to.oid()) {
+            Some(c) if c.method == 'f' => {
+                let typmod = crate::syscat::typmod_of(to);
+                let mut args = vec![Node::Bound { expr: e, ty: from.clone() }];
+                let nargs = pgcat::proc_row(c.func).map_or(1, |p| p.args.len());
+                if nargs >= 2 {
+                    args.push(Node::Const { ty: DataType::Int4.oid(), typmod: -1, value: Datum::Int4(typmod) });
+                }
+                if nargs == 3 {
+                    args.push(Node::Const { ty: pgcat::BOOLOID, typmod: -1, value: Datum::Bool(explicit) });
+                }
+                let format = if explicit { CoercionForm::ExplicitCast } else { CoercionForm::ImplicitCast };
+                return Ok(self.exec_node(Node::FuncExpr { funcid: c.func, ret: c.target, variadic: false, format, args })?.0);
+            }
+            Some(c) if c.method == 'b' && crate::pgtype::form(from).same_base(&crate::pgtype::form(to)) => return Ok(e),
+            _ => {}
+        }
         Ok(BExpr::Cast { expr: Box::new(e), from: from.clone(), to: to.clone(), explicit })
     }
 
@@ -4325,7 +4406,7 @@ fn grouped_name(scope: &Scope, idx: usize, name: &str) -> String {
 
 /// Is it computed as a whole, where its input is?
 fn is_leaf(e: &BExpr) -> bool {
-    matches!(e, BExpr::Column(_) | BExpr::WindowRef(_) | BExpr::TableOid | BExpr::SubLink { .. })
+    matches!(e, BExpr::Column(_) | BExpr::WindowRef(_) | BExpr::TableOid | BExpr::Ctid | BExpr::SubLink { .. })
 }
 
 /// The expression with what it reads of its input as columns of `leaves`
@@ -4471,7 +4552,7 @@ fn table_entry(t: &Table, alias: Option<&str>, offset: usize) -> RangeEntry {
             .enumerate()
             .map(|(i, c)| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), hidden: false, attnum: Some(i as i16 + 1) })
             .collect(),
-        offset, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false, back: vec![], traced: None,
+        offset, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, ctid: None, bad_join: false, back: vec![], traced: None,
     }
 }
 
@@ -5057,7 +5138,7 @@ fn window_agg_plan(input: Plan, windows: Vec<WindowClause>, mut funcs: Vec<WinFu
 fn refs_current_row(e: &BExpr) -> bool {
     match e {
         BExpr::Column(_) | BExpr::WindowRef(_) => true,
-        BExpr::TableOid | BExpr::Const(_) | BExpr::Param(_) | BExpr::OuterColumn { .. } | BExpr::SubValue(_) => false,
+        BExpr::TableOid | BExpr::Ctid | BExpr::Const(_) | BExpr::Param(_) | BExpr::OuterColumn { .. } | BExpr::SubValue(_) => false,
         // (it stands for the grouping sets of this query level)
         BExpr::Grouping { .. } => true,
         BExpr::Context { expr, .. } => refs_current_row(expr),
@@ -5165,11 +5246,25 @@ pub(crate) fn has_order(ty: &DataType) -> bool {
         DataType::Json | DataType::Geo(_) => false,
         DataType::Basic(b) => b.has_order(),
         DataType::Array(e) => has_order(&e),
+        t @ DataType::Base(_) => matches!(crate::opclasscmds::default_class(crate::opclasscmds::BTREE, t.oid()), Ok(Some(_))),
         _ => true,
     }
 }
 
 /// get_sort_group_operators(): json has no equality or ordering operator
+/// The place of a primary key that is one integer
+fn int_key(t: &Table) -> Option<usize> {
+    match t.pk_columns() {
+        Some([c]) if t.columns[*c].ty.is_integer() => Some(*c),
+        _ => None,
+    }
+}
+
+/// ctid, from the key of a row
+pub(crate) fn tid_of(key: BExpr) -> BExpr {
+    BExpr::Cat { func: crate::syscat::CatFunc::RowTid, args: vec![key], ty: DataType::Basic(crate::adt::basic::BasicType::Tid) }
+}
+
 /// addTargetToSortList(): does it sort downwards? The operator of USING must
 /// be the "<" or ">" of a btree operator family for the sort type
 pub(crate) fn sort_desc(o: &ast::OrderItem, ty: &DataType) -> PgResult<bool> {
@@ -5480,7 +5575,7 @@ fn expr_refs(e: &BExpr, depth: usize, hit: &dyn Fn(usize, usize) -> bool) -> boo
     let r = |x: &BExpr| expr_refs(x, depth, hit);
     match e {
         BExpr::OuterColumn { levels_up, .. } => hit(*levels_up, depth),
-        BExpr::TableOid | BExpr::Const(_) | BExpr::Param(_) | BExpr::Column(_) | BExpr::WindowRef(_) | BExpr::SubValue(_) => false,
+        BExpr::TableOid | BExpr::Ctid | BExpr::Const(_) | BExpr::Param(_) | BExpr::Column(_) | BExpr::WindowRef(_) | BExpr::SubValue(_) => false,
         BExpr::Grouping { set, args, .. } => r(set) || args.iter().any(r),
         BExpr::Context { expr, .. } => r(expr),
         BExpr::Arith { left, right, .. }
@@ -7266,6 +7361,25 @@ impl Binder<'_> {
             };
             return Ok((e, ty));
         }
+        // (a built-in function under another name, for a type that is like
+        // one of its own)
+        if proc.oid >= pgcat::FIRST_NORMAL_OID && (matches!(ty, DataType::Base(_)) || bound.iter().any(|b| matches!(b.1, DataType::Base(_)))) {
+            for (b, t) in &mut bound {
+                *t = crate::pgtype::form(t);
+                if let Some(want) = pgcat::data::PROCS.iter().find(|p| p.src == proc.src).and_then(|p| DataType::from_oid(*p.args.first()?))
+                    && !want.same_base(t)
+                    && proc.args.len() == 1
+                {
+                    *b = BExpr::Cast { expr: Box::new(b.clone()), from: t.clone(), to: want.clone(), explicit: true };
+                    *t = want;
+                }
+            }
+            let real = pgcat::data::PROCS.iter().find(|p| p.src == proc.src && p.args.len() == proc.args.len()).ok_or_else(|| not_implemented(proc.name))?;
+            let format = CoercionForm::ExplicitCall;
+            let args = bound.into_iter().map(|(expr, ty)| Node::Bound { expr, ty }).collect();
+            let (e, t) = self.exec_node_guts(Node::FuncExpr { funcid: real.oid, ret: real.ret, variadic, format, args })?;
+            return Ok((e, if matches!(ty, DataType::Base(_)) { ty } else { t }));
+        }
         if let Some(e) = self.json_call(proc.src, variadic, &mut bound)? {
             return Ok((e, ty));
         }
@@ -7355,6 +7469,7 @@ fn type_is_hashable(t: &DataType) -> bool {
     match t {
         DataType::Bit(_) | DataType::Varbit(_) | DataType::Json | DataType::JsonPath | DataType::TsVector | DataType::TsQuery | DataType::Range(_) | DataType::Multirange(_) | DataType::Geo(_) => false,
         DataType::Basic(b) => b.has_hash(),
+        DataType::Base(o) => matches!(crate::opclasscmds::default_class(crate::opclasscmds::HASH, *o), Ok(Some(_))),
         DataType::Array(e) => type_is_hashable(e),
         _ => true,
     }

@@ -98,6 +98,10 @@ pub struct Composite {
     pub desc: RowDesc,
     /// made by CREATE TYPE, not with a table or view
     pub alone: bool,
+    /// of a typed table: the type that it is of
+    pub of_type: u32,
+    /// of a table: the row types of those that it inherits from
+    pub parents: Vec<u32>,
     /// comments on the attributes
     pub comments: Vec<(String, String)>,
 }
@@ -108,11 +112,60 @@ pub enum Kind {
     Shell,
     Enum(Vec<Label>),
     Domain(Domain),
+    Base(Box<Base>),
     Composite(Composite),
     Range(Range),
     /// of this range type; its constructors, without arguments, of a range,
     /// and of an array of them
     Multirange { range: u32, make: [u32; 3] },
+}
+
+/// A type with input and output functions, which are those of a built-in
+/// type under other names
+#[derive(Debug, Clone, PartialEq)]
+pub struct Base {
+    /// what its values are like
+    pub form: DataType,
+    /// typinput, typoutput, typreceive, typsend, typmodin, typmodout and
+    /// typelem
+    pub oids: [u32; 7],
+    pub len: i16,
+    pub byval: bool,
+    pub align: char,
+    pub storage: char,
+    pub category: char,
+    pub preferred: bool,
+    pub delim: char,
+    pub collation: u32,
+    pub default: Option<String>,
+}
+
+/// The oids of the domains of information_schema.sql, which are kept like
+/// those that users make
+const SHIPPED: std::ops::Range<u32> = 13541..13551;
+
+/// Is a type of this oid one of those in `Types`?
+pub fn kept(oid: u32) -> bool {
+    oid >= pgcat::FIRST_NORMAL_OID || SHIPPED.contains(&oid)
+}
+
+fn shipped() -> &'static [Arc<UserType>] {
+    static ALL: OnceLock<Vec<Arc<UserType>>> = OnceLock::new();
+    ALL.get_or_init(|| {
+        let domain = |k: u32, name: &str, base: DataType, default: Option<&str>, check: Option<(&str, &str)>| {
+            let expr = |s: &str| crate::parser::parse_expr(s).expect("an expression");
+            let checks = check.iter().map(|(name, sql)| DomainCheck { name: name.to_string(), oid: SHIPPED.start + 6 + k, expr: expr(sql), valid: true, comment: None }).collect();
+            let kind = Kind::Domain(Domain { base, default: default.map(expr), not_null: None, checks });
+            Arc::new(UserType { oid: SHIPPED.start + k, key: names::key("information_schema", name), array_oid: 0, array_name: String::new(), comment: None, kind })
+        };
+        vec![
+            domain(0, "cardinal_number", DataType::Int4, None, Some(("cardinal_number_domain_check", "VALUE >= 0"))),
+            domain(1, "character_data", DataType::Varchar(None), None, None),
+            domain(2, "sql_identifier", DataType::Name, None, None),
+            domain(3, "time_stamp", DataType::TimestampTz(Some(2)), Some("CURRENT_TIMESTAMP(2)"), None),
+            domain(4, "yes_or_no", DataType::Varchar(Some(3)), None, Some(("yes_or_no_check", "VALUE IN ('YES', 'NO')"))),
+        ]
+    })
 }
 
 /// A pg_range row
@@ -153,6 +206,12 @@ impl UserType {
             _ => None,
         }
     }
+    pub fn base(&self) -> Option<&Base> {
+        match &self.kind {
+            Kind::Base(b) => Some(b),
+            _ => None,
+        }
+    }
     pub fn composite(&self) -> Option<&Composite> {
         match &self.kind {
             Kind::Composite(c) => Some(c),
@@ -181,6 +240,7 @@ impl UserType {
             Kind::Shell => 'p',
             Kind::Enum(_) => 'e',
             Kind::Domain(_) => 'd',
+            Kind::Base(_) => 'b',
             Kind::Composite(_) => 'c',
             Kind::Range(_) => 'r',
             Kind::Multirange { .. } => 'm',
@@ -302,6 +362,7 @@ pub fn data_type(oid: u32) -> Option<DataType> {
         Kind::Shell => return None,
         Kind::Enum(_) => DataType::Enum(oid),
         Kind::Domain(_) => DataType::Domain(oid),
+        Kind::Base(_) => DataType::Base(oid),
         Kind::Composite(_) => DataType::Composite(oid),
         Kind::Range(_) => DataType::Range(oid),
         Kind::Multirange { .. } => DataType::Multirange(oid),
@@ -333,9 +394,18 @@ pub fn base_type(t: &DataType) -> DataType {
     t
 }
 
+/// The built-in type that the values of a type are like
+pub fn form(t: &DataType) -> DataType {
+    match base_type(t) {
+        DataType::Base(oid) => get(oid).and_then(|t| t.base().map(|b| b.form.clone())).unwrap_or(DataType::Text),
+        DataType::Array(e) => DataType::Array(Box::new(form(&e))),
+        t => t,
+    }
+}
+
 /// getBaseType() by oid
 pub fn base_oid(oid: u32) -> u32 {
-    if oid < pgcat::FIRST_NORMAL_OID || !matches!(get(oid).map(|t| t.typtype()), Some('d')) { oid } else { base_type(&DataType::Domain(oid)).oid() }
+    if !kept(oid) || !matches!(get(oid).map(|t| t.typtype()), Some('d')) { oid } else { base_type(&DataType::Domain(oid)).oid() }
 }
 
 /// Does a value of this type have to pass a domain's constraints, itself or
@@ -362,7 +432,7 @@ pub fn domain_has_constraints(oid: u32) -> bool {
 /// Does the type have to do with this one?
 pub fn mentions(t: &DataType, oid: u32) -> bool {
     match t {
-        DataType::Enum(o) | DataType::Domain(o) | DataType::Composite(o) | DataType::Range(o) | DataType::Multirange(o) => *o == oid,
+        DataType::Enum(o) | DataType::Domain(o) | DataType::Base(o) | DataType::Composite(o) | DataType::Range(o) | DataType::Multirange(o) => *o == oid,
         DataType::Array(e) => mentions(e, oid),
         _ => false,
     }
@@ -463,12 +533,17 @@ pub fn row(oid: u32) -> Option<&'static PgType> {
             let c = match (base, &t.kind) {
                 (Some(b), _) => (b.align, b.collation, b.delim),
                 (None, Kind::Composite(_)) => ('d', 0, ','),
+                (None, Kind::Base(b)) => (b.align, b.collation, b.delim),
                 (None, Kind::Range(_) | Kind::Multirange { .. }) => (align, 0, ','),
                 _ => ('i', 0, ','),
             };
             PgType { elem: e, align: if c.0 == 'd' { 'd' } else { 'i' }, collation: c.1, delim: c.2, ..plain }
         }
         (None, Kind::Shell) => PgType { len: 4, byval: true, typtype: 'p', category: 'P', input: "shell_in", output: "shell_out", align: 'i', storage: 'p', ..plain },
+        (None, Kind::Base(b)) => {
+            let name = |oid: u32| pgcat::proc_row(oid).map_or("-", |p| p.name);
+            PgType { len: b.len, byval: b.byval, category: b.category, preferred: b.preferred, delim: b.delim, elem: b.oids[6], array: t.array_oid, input: name(b.oids[0]), output: name(b.oids[1]), align: b.align, storage: b.storage, collation: b.collation, ..plain }
+        }
         (None, Kind::Enum(_)) => PgType { len: 4, byval: true, typtype: 'e', category: 'E', array: t.array_oid, input: "enum_in", output: "enum_out", align: 'i', storage: 'p', ..plain },
         (None, Kind::Composite(_)) => PgType { typtype: 'c', category: 'C', array: t.array_oid, input: "record_in", output: "record_out", ..plain },
         (None, Kind::Range(_)) => PgType { typtype: 'r', category: 'R', array: t.array_oid, input: "range_in", output: "range_out", align, ..plain },
@@ -508,7 +583,7 @@ pub fn enum_in(oid: u32, s: &str) -> PgResult<Datum> {
 /// Is it a user's type, or an array of one?
 pub fn is_users(t: &DataType) -> bool {
     match t {
-        DataType::Enum(_) | DataType::Domain(_) | DataType::Composite(_) => true,
+        DataType::Enum(_) | DataType::Domain(_) | DataType::Base(_) | DataType::Composite(_) => true,
         DataType::Range(o) | DataType::Multirange(o) => *o >= pgcat::FIRST_NORMAL_OID,
         DataType::Array(e) => is_users(e),
         _ => false,
@@ -621,6 +696,11 @@ pub fn save(t: &UserType) -> String {
                 v.extend([c.name.clone(), c.oid.to_string(), c.expr.to_sql(), c.valid.to_string(), opt(&c.comment)]);
             }
         }
+        Kind::Base(b) => {
+            v.push(b.form.stored());
+            v.extend(b.oids.map(|n| n.to_string()));
+            v.extend([b.len.to_string(), b.byval.to_string(), [b.align, b.storage, b.category, b.delim].iter().collect(), b.preferred.to_string(), b.collation.to_string(), opt(&b.default)]);
+        }
         Kind::Range(r) => {
             v.push(r.subtype.stored());
             v.extend([r.multirange, r.collation, r.opclass, r.diff, r.make[0], r.make[1]].map(|n| n.to_string()));
@@ -643,10 +723,11 @@ fn sketch(oid: u32, v: &[String]) -> Option<UserType> {
         "p" => Kind::Shell,
         "e" => Kind::Enum(vec![]),
         "d" => Kind::Domain(Domain { base: DataType::Text, default: None, not_null: None, checks: vec![] }),
+        "b" => Kind::Base(Box::new(Base { form: DataType::from_sql_name(v.get(5)?, None).ok()?, oids: [0; 7], len: -1, byval: false, align: 'i', storage: 'p', category: 'U', preferred: false, delim: ',', collation: 0, default: None })),
         // (what these are of is needed to read values, so it comes at once)
         "r" => Kind::Range(Range { subtype: DataType::Void, multirange: v.get(6)?.parse().ok()?, collation: 0, opclass: 0, diff: 0, make: [0; 2] }),
         "m" => Kind::Multirange { range: v.get(5)?.parse().ok()?, make: [0; 3] },
-        "c" => Kind::Composite(Composite { relid: 0, desc: Default::default(), alone: true, comments: vec![] }),
+        "c" => Kind::Composite(Composite { relid: 0, desc: Default::default(), alone: true, of_type: 0, parents: vec![], comments: vec![] }),
         _ => return None,
     };
     let given = |s: &String| s.strip_prefix('=').map(str::to_string);
@@ -677,6 +758,15 @@ fn whole(mut t: UserType, v: &[String]) -> PgResult<UserType> {
                 d.checks.push(DomainCheck { name: name.clone(), oid: num(oid)?, expr: crate::parser::parse_expr(expr)?, valid: valid == "true", comment: given(comment) });
             }
         }
+        Kind::Base(b) => {
+            let [_, a, c, d, e, f, g, h, len, byval, chars, preferred, collation, default] = v else { return Err(bad()) };
+            for (o, s) in b.oids.iter_mut().zip([a, c, d, e, f, g, h]) {
+                *o = num(s)?;
+            }
+            let [align, storage, category, delim] = chars.chars().collect::<Vec<_>>()[..] else { return Err(bad()) };
+            (b.len, b.byval, b.preferred, b.collation, b.default) = (len.parse().map_err(|_| bad())?, byval == "true", preferred == "true", num(collation)?, given(default));
+            (b.align, b.storage, b.category, b.delim) = (align, storage, category, delim);
+        }
         Kind::Range(r) => {
             let [sub, multirange, collation, opclass, diff, two, three] = v else { return Err(bad()) };
             *r = Range { subtype: ty(sub)?, multirange: num(multirange)?, collation: num(collation)?, opclass: num(opclass)?, diff: num(diff)?, make: [num(two)?, num(three)?] };
@@ -703,6 +793,7 @@ fn whole(mut t: UserType, v: &[String]) -> PgResult<UserType> {
 /// The types that the catalog has rows for; the thread sees them from now on
 pub fn load(rows: &[(u32, &str)], report: &mut dyn FnMut(u32, &PgError)) -> Types {
     let mut first = Types::default();
+    shipped().iter().for_each(|t| first.share(t.clone()));
     let mut read = Vec::new();
     for (oid, text) in rows {
         match unpack(text).and_then(|v| Some((sketch(*oid, &v)?, v))) {
@@ -715,6 +806,7 @@ pub fn load(rows: &[(u32, &str)], report: &mut dyn FnMut(u32, &PgError)) -> Type
     }
     enter(Arc::new(first));
     let mut types = Types::default();
+    shipped().iter().for_each(|t| types.share(t.clone()));
     for (t, v) in read {
         let oid = t.oid;
         match whole(t, &v) {
@@ -726,6 +818,21 @@ pub fn load(rows: &[(u32, &str)], report: &mut dyn FnMut(u32, &PgError)) -> Type
 }
 
 /// The row type of a table or view
+pub fn of_table(t: &crate::catalog::Table) -> UserType {
+    let mut new = of_relation(t.oid, &t.name, t.columns.iter().map(|c| (c.name.clone(), c.ty.clone())).collect());
+    if let Kind::Composite(c) = &mut new.kind {
+        c.of_type = t.of_type;
+        c.parents = t.parents.iter().map(|p| row_type(*p)).collect();
+    }
+    new
+}
+
+/// typeInheritsFrom() and typeIsOfTypedTable(): does a row of one type have
+/// all that the other one needs?
+pub fn is_row_of(row: u32, ty: u32) -> bool {
+    get(row).is_some_and(|t| t.composite().is_some_and(|c| c.of_type != 0 && c.of_type == ty || c.parents.iter().any(|p| *p == ty || is_row_of(*p, ty))))
+}
+
 pub fn of_relation(rel: u32, key: &str, columns: Vec<(String, DataType)>) -> UserType {
     UserType {
         oid: row_type(rel),
@@ -733,6 +840,6 @@ pub fn of_relation(rel: u32, key: &str, columns: Vec<(String, DataType)>) -> Use
         array_oid: ROW_ARRAY | rel,
         array_name: format!("_{}", names::bare(key)),
         comment: None,
-        kind: Kind::Composite(Composite { relid: rel, desc: Arc::new(columns), alone: false, comments: vec![] }),
+        kind: Kind::Composite(Composite { relid: rel, desc: Arc::new(columns), alone: false, of_type: 0, parents: vec![], comments: vec![] }),
     }
 }

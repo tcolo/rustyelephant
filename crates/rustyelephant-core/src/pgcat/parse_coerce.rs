@@ -105,7 +105,11 @@ pub fn can_coerce_types(inputs: &[u32], targets: &[u32], ccontext: CoercionConte
         if target == RECORDARRAYOID && get_element_type(input) != 0 && is_complex(get_element_type(input)) {
             continue;
         }
-        // (no inheritance or typed tables)
+        // input is a class type that inherits from the target, or is the row
+        // type of a typed table
+        if crate::pgtype::is_row_of(crate::pgtype::base_oid(input), target) {
+            continue;
+        }
         return false;
     }
     // if we found any generic argument types, cross-check them

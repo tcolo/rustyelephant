@@ -861,6 +861,7 @@ fn check_actions(a: &AlterTableStmt) -> PgResult<()> {
             A::SetTablespace(_) => "SET TABLESPACE",
             A::SetLogged(on) => if *on { "SET LOGGED" } else { "SET UNLOGGED" },
             A::ReplicaIdentity { .. } => "REPLICA IDENTITY",
+            A::Cluster { index, .. } => if index.is_some() { "CLUSTER ON" } else { "SET WITHOUT CLUSTER" },
             A::SetCompression { .. } => "ALTER COLUMN ... SET COMPRESSION",
             A::EnableRule { state, .. } => match state {
                 'D' => "DISABLE RULE",

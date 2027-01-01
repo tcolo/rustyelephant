@@ -1254,6 +1254,9 @@ pub fn apply(db: &Database, txn: &Txn, info: &SessionInfo, oid: u32, act: &Alter
             if t.bound.is_some() {
                 return Err(wrong_type("cannot change inheritance of a partition".into()));
             }
+            if t.of_type != 0 {
+                return Err(wrong_type("cannot change inheritance of typed table".into()));
+            }
             if t.partitioned() {
                 return Err(wrong_type(format!("ALTER action {}INHERIT cannot be performed on relation \"{name}\"", if *on { "" } else { "NO " })).with_detail("This operation is not supported for partitioned tables."));
             }

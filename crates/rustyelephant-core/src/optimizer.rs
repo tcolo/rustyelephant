@@ -2471,7 +2471,7 @@ fn leaks(e: &BExpr) -> bool {
     let mut found = false;
     e.transform(&mut |x| {
         found |= match x {
-            BExpr::Column(_) | BExpr::Const(_) | BExpr::Param(_) | BExpr::OuterColumn { .. } | BExpr::TableOid | BExpr::SubValue(_) => false,
+            BExpr::Column(_) | BExpr::Const(_) | BExpr::Param(_) | BExpr::OuterColumn { .. } | BExpr::TableOid | BExpr::Ctid | BExpr::SubValue(_) => false,
             BExpr::And(..) | BExpr::Or(..) | BExpr::Not(_) | BExpr::IsNull { .. } | BExpr::IsBool { .. } | BExpr::Case { .. } | BExpr::Secure { .. } | BExpr::Func { func: ScalarFunc::Coalesce, .. } => false,
             // (the comparisons of numeric, arrays and so on may fail)
             BExpr::Cmp { left, right, .. } | BExpr::IsDistinct { left, right, .. } => [left, right].iter().any(|x| matches!(***x, BExpr::Const(Datum::Numeric(_) | Datum::Array(_) | Datum::Record(_)))),
