@@ -213,6 +213,39 @@ pub trait Walk {
     /// The union of what is below a child, in each column (gistunion())
     fn union_of(&mut self, tree: TreeId, pid: PageId, idx: usize) -> PgResult<&[Union]>;
 
+    /// Where a piece of so many leaf pages ends that starts where the range
+    /// does, or that ends there (`back`): at the first key of what follows,
+    /// or the first key of the piece. None: there is not more than that
+    fn piece(&mut self, tree: TreeId, range: &codec::KeyRange, back: bool, leaves: usize) -> PgResult<Option<Key>> {
+        let mut pid = self.root_page(tree)?;
+        let mut edge = None;
+        loop {
+            let (idx, next) = match &self.here().page(pid).body {
+                Body::Leaf(_) => return Ok(edge),
+                Body::Inner { level, keys, children } => {
+                    let idx = match if back { &range.hi } else { &range.lo } {
+                        None if back => keys.len(),
+                        None => 0,
+                        Some((b, true)) if back => keys.partition_point(|k| codec::cmp_prefix(k, b) != Ordering::Greater),
+                        Some((b, false)) if back => keys.partition_point(|k| codec::cmp_prefix(k, b) == Ordering::Less),
+                        // (what has the same beginning may be before that key)
+                        Some((b, true)) if keys.first().is_some_and(|k| b.len() < k.len()) => keys.partition_point(|k| codec::cmp_prefix(k, b) == Ordering::Less),
+                        Some((b, _)) => keys.partition_point(|k| codec::cmp_prefix(k, b) != Ordering::Greater),
+                    };
+                    if *level == 1 {
+                        let there = if back { idx.checked_sub(leaves).map(|i| &keys[i]) } else { keys.get(idx + leaves - 1) };
+                        return Ok(there.cloned().or(edge));
+                    }
+                    debug_assert!(idx < children.len());
+                    let side = if back { idx.checked_sub(1).map(|i| &keys[i]) } else { keys.get(idx) };
+                    (idx, side.cloned())
+                }
+            };
+            edge = next.or(edge);
+            pid = self.child(tree, pid, idx)?;
+        }
+    }
+
     /// Descend to the leaf that holds `key`; returns the path of (inner page, child index).
     fn descend(&mut self, tree: TreeId, key: &[crate::types::Datum]) -> PgResult<(Vec<(PageId, usize)>, PageId)> {
         let mut path = Vec::new();

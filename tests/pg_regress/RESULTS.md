@@ -4,12 +4,12 @@ PostgreSQL 19.0's regression and isolation tests against rustyelephant, 1 Januar
 
 | Suite | Files identical | Passed | Share |
 |---|---:|---:|---:|
-| Regression (SQL) | 57 of 243 | 49,141 of 54,961 statements | 89.4% |
-| Isolation (concurrent sessions) | 93 of 139 | 1,401 of 1,751 interleavings | 80.0% |
+| Regression (SQL) | 58 of 243 | 49,454 of 54,961 statements | 90.0% |
+| Isolation (concurrent sessions) | 93 of 139 | 1,402 of 1,751 interleavings | 80.1% |
 
 A statement passes only if its whole output is byte for byte PostgreSQL's, messages and plans included. One different statement is enough for a file not to be identical.
 
-149 more statements return the right rows in another order, which SQL allows; they count as not passed.
+148 more statements return the right rows in another order, which SQL allows; they count as not passed.
 
 This file is written by `tests/pg_regress/results.py` from the two `baseline.json`. [README.md](README.md) says how to run the tests.
 
@@ -17,23 +17,22 @@ This file is written by `tests/pg_regress/results.py` from the two `baseline.jso
 
 | Statements passed | Files |
 |---|---:|
-| identical | 57 |
-| 95% and more | 55 |
-| 90% to 95% | 37 |
-| 75% to 90% | 46 |
-| 50% to 75% | 22 |
-| less than 50% | 26 |
+| identical | 58 |
+| 95% and more | 57 |
+| 90% to 95% | 38 |
+| 75% to 90% | 44 |
+| 50% to 75% | 21 |
+| less than 50% | 25 |
 
 ## Where most is missing: regression files
 
 | Test | Not passed | Statements | Share | Most frequent error |
 |---|---:|---:|---:|---|
 | stats_import | 266 | 135 / 401 | 33.7% | `function pg_restore_extended_stats(unknown, unknown, unknown, unknown, unknown, unknown, unknown, un...` |
-| join_hash | 244 | 37 / 281 | 13.2% | `savepoint "settings" does not exist` |
 | foreign_key | 234 | 1,492 / 1,726 | 86.4% | `CREATE CAST is not implemented yet` |
-| join | 196 | 886 / 1,082 | 81.9% | `syntax error at or near "left"` |
+| join | 195 | 887 / 1,082 | 82.0% | `syntax error at or near "left"` |
 | tablespace | 177 | 85 / 262 | 32.4% | `tablespace "regress_tblspace" does not exist` |
-| privileges | 176 | 1,306 / 1,482 | 88.1% | `function lo_open(oid, integer) is not implemented yet` |
+| privileges | 175 | 1,307 / 1,482 | 88.2% | `function lo_open(oid, integer) is not implemented yet` |
 | alter_table | 145 | 1,705 / 1,850 | 92.2% | `ALTER TABLE ... OF is not implemented yet` |
 | event_trigger | 137 | 95 / 232 | 40.9% | `CREATE EVENT is not implemented yet` |
 | create_am | 101 | 42 / 143 | 29.4% | `ALTER TABLE ... SET is not implemented yet` |
@@ -42,12 +41,13 @@ This file is written by `tests/pg_regress/results.py` from the two `baseline.jso
 | pg_dependencies | 93 | 0 / 93 | 0.0% | `input of values of type pg_dependencies is not implemented yet` |
 | window | 93 | 366 / 459 | 79.7% | `RANGE with offset PRECEDING/FOLLOWING is not supported for these types` |
 | largeobject | 93 | 58 / 151 | 38.4% | `function lo_open(oid, integer) is not implemented yet` |
-| rowtypes_alter | 93 | 404 / 497 | 81.3% | `cached plan must not change result type` |
 | subselect | 92 | 350 / 442 | 79.2% | `syntax error at or near "UNION"` |
+| rowtypes_alter | 92 | 405 / 497 | 81.5% | `cached plan must not change result type` |
 | misc_functions | 90 | 72 / 162 | 44.4% | `function test_canonicalize_path(unknown) does not exist` |
 | rangefuncs | 86 | 342 / 428 | 79.9% | `syntax error at or near "FROM"` |
 | portals | 82 | 272 / 354 | 76.8% | `syntax error at or near "OF"` |
 | create_type | 78 | 20 / 98 | 20.4% | `type "myvarchar" is only a shell` |
+| pg_ndistinct | 75 | 0 / 75 | 0.0% | `input of values of type pg_ndistinct is not implemented yet` |
 
 ## Where most is missing: isolation tests
 
@@ -56,7 +56,7 @@ This file is written by `tests/pg_regress/results.py` from the two `baseline.jso
 | reindex-concurrently-toast | 60 | 0 / 60 | 0.0% | `setup failed: ERROR:  syntax error at or near "-"` |
 | eval-plan-qual-trigger | 39 | 0 / 39 | 0.0% | `duplicate key value violates unique constraint "trigtest_pkey"` |
 | stats | 36 | 20 / 56 | 35.7% | `syntax error at or near "'a'"` |
-| eval-plan-qual | 22 | 34 / 56 | 60.7% | `tuple to be updated was already modified by an operation triggered by the current command` |
+| eval-plan-qual | 21 | 35 / 56 | 62.5% | `tuple to be updated was already modified by an operation triggered by the current command` |
 | detach-partition-concurrently-4 | 16 | 4 / 20 | 20.0% | `canceling statement due to user request` |
 | ddl-dependency-locking | 15 | 2 / 17 | 11.8% | `cannot drop schema testschema because other objects depend on it` |
 | detach-partition-concurrently-1 | 13 | 0 / 13 | 0.0% | stopped: timeout |
@@ -76,7 +76,7 @@ This file is written by `tests/pg_regress/results.py` from the two `baseline.jso
 
 ## Most frequent reasons in the regression files
 
-2,068 statements fail without an error, with different output (often a plan of EXPLAIN or a different message). 773 only follow an earlier error in their transaction. The errors of the others:
+2,001 statements fail without an error, with different output (often a plan of EXPLAIN or a different message). 557 only follow an earlier error in their transaction. The errors of the others:
 
 | Statements | Files | Error |
 |---:|---:|---|
@@ -88,13 +88,12 @@ This file is written by `tests/pg_regress/results.py` from the two `baseline.jso
 | 36 | 11 | `CREATE CAST is not implemented yet` |
 | 36 | 1 | `invalid regular expression: lookahead and lookbehind constraints are not implemented yet` |
 | 35 | 6 | `syntax error at or near "CLUSTER"` |
-| 33 | 7 | `syntax error at or near ":"` |
 | 33 | 2 | `function lo_open(oid, integer) is not implemented yet` |
+| 32 | 6 | `syntax error at or near ":"` |
 | 29 | 4 | `COPY FORMAT JSON is not implemented yet` |
 | 29 | 1 | `relation "rw_viewN" does not exist` |
 | 29 | 3 | `CREATE EVENT is not implemented yet` |
 | 25 | 2 | `invalid regular expression: back references are not implemented yet` |
-| 25 | 1 | `savepoint "settings" does not exist` |
 | 25 | 1 | `type "intNaliasN" is only a shell` |
 | 25 | 1 | `relation "ecN" does not exist` |
 | 24 | 1 | `function test_enc_conversion(bytea, text, text, boolean) does not exist` |
@@ -120,6 +119,7 @@ This file is written by `tests/pg_regress/results.py` from the two `baseline.jso
 | 15 | 1 | `relation "virtual_gen_stats" does not exist` |
 | 14 | 1 | `function binary_coercible(oid, oid) does not exist` |
 | 14 | 1 | `function pg_clear_extended_stats(text, text, text, text, boolean) is not implemented yet` |
+| 14 | 2 | `privileges on large objects are not implemented yet` |
 
 ## All regression files
 
@@ -177,7 +177,7 @@ This file is written by `tests/pg_regress/results.py` from the two `baseline.jso
 | expressions | no | 46 / 81 | 56.8% | `CREATE CAST is not implemented yet` |
 | unicode | no | 3 / 3 | 100.0% | different output |
 | xid | yes | 84 / 84 | 100.0% |  |
-| mvcc | no | 10 / 11 | 90.9% | `syntax error at or near ":"` |
+| mvcc | yes | 11 / 11 | 100.0% |  |
 | database | no | 14 / 27 | 51.9% | `this form of ALTER DATABASE is not implemented yet` |
 | stats_import | no | 135 / 401 | 33.7% | `function pg_restore_extended_stats(unknown, unknown, unknown, unknown, unknown, unknown, unknown, un...` |
 | pg_ndistinct | no | 0 / 75 | 0.0% | `input of values of type pg_ndistinct is not implemented yet` |
@@ -189,7 +189,7 @@ This file is written by `tests/pg_regress/results.py` from the two `baseline.jso
 | copyselect | no | 34 / 36 | 94.4% | `SELECT ... INTO is not allowed here` |
 | copydml | no | 58 / 62 | 93.5% | `COPY query must have a RETURNING clause` |
 | copyencoding | no | 26 / 36 | 72.2% | `argument to option "encoding" must be a valid encoding name` |
-| insert | no | 385 / 402 | 95.8% | `subfield "ifN" is of type text[] but expression is of type text` |
+| insert | no | 386 / 402 | 96.0% | `subfield "ifN" is of type text[] but expression is of type text` |
 | insert_conflict | no | 343 / 353 | 97.2% | `syntax error at or near "("` |
 | create_function_c | no | 6 / 10 | 60.0% | `syntax error at or near "LOAD"` |
 | create_misc | no | 87 / 88 | 98.9% | different output |
@@ -211,7 +211,7 @@ This file is written by `tests/pg_regress/results.py` from the two `baseline.jso
 | select | no | 89 / 91 | 97.8% | different output |
 | inherit | no | 975 / 1,003 | 97.2% | `cannot cast type derived to base` |
 | typed_table | no | 7 / 37 | 18.9% | `syntax error at or near "OF"` |
-| vacuum | no | 311 / 362 | 85.9% | `function pg_column_toast_chunk_id(text) is not implemented yet` |
+| vacuum | no | 313 / 362 | 86.5% | `function pg_column_toast_chunk_id(text) is not implemented yet` |
 | drop_if_exists | no | 132 / 161 | 82.0% | `DROP CAST is not implemented yet` |
 | updatable_views | no | 1,105 / 1,204 | 91.8% | `relation "rw_viewN" does not exist` |
 | roleattributes | yes | 80 / 80 | 100.0% |  |
@@ -221,15 +221,15 @@ This file is written by `tests/pg_regress/results.py` from the two `baseline.jso
 | infinite_recurse | yes | 8 / 8 | 100.0% |  |
 | sanity_check | no | 2 / 3 | 66.7% | different output |
 | select_into | no | 54 / 67 | 80.6% | `syntax error at or near "EXECUTE"` |
-| select_distinct | no | 93 / 101 | 92.1% | different output |
+| select_distinct | no | 94 / 101 | 93.1% | different output |
 | select_distinct_on | no | 20 / 23 | 87.0% | different output |
 | select_implicit | no | 42 / 44 | 95.5% | different output |
 | select_having | yes | 23 / 23 | 100.0% |  |
 | subselect | no | 350 / 442 | 79.2% | `syntax error at or near "UNION"` |
 | union | no | 186 / 213 | 87.3% | different output |
 | case | no | 57 / 64 | 89.1% | `function array_eq(arrdomain, arrdomain) is not implemented yet` |
-| join | no | 886 / 1,082 | 81.9% | `syntax error at or near "left"` |
-| aggregates | no | 564 / 617 | 91.4% | `function floatN_regr_combine(double precision[], double precision[]) is not implemented yet` |
+| join | no | 887 / 1,082 | 82.0% | `syntax error at or near "left"` |
+| aggregates | no | 566 / 617 | 91.7% | `function floatN_regr_combine(double precision[], double precision[]) is not implemented yet` |
 | transactions | no | 431 / 461 | 93.5% | `column a.xmin does not exist` |
 | random | yes | 68 / 68 | 100.0% |  |
 | portals | no | 272 / 354 | 76.8% | `syntax error at or near "OF"` |
@@ -244,7 +244,7 @@ This file is written by `tests/pg_regress/results.py` from the two `baseline.jso
 | gin | no | 58 / 59 | 98.3% | different output |
 | gist | no | 81 / 84 | 96.4% | different output |
 | spgist | no | 38 / 41 | 92.7% | `spgist indexes with operator class "text_ops" are not implemented yet` |
-| privileges | no | 1,306 / 1,482 | 88.1% | `function lo_open(oid, integer) is not implemented yet` |
+| privileges | no | 1,307 / 1,482 | 88.2% | `function lo_open(oid, integer) is not implemented yet` |
 | init_privs | yes | 4 / 4 | 100.0% |  |
 | security_label | no | 20 / 28 | 71.4% | `syntax error at or near "SECURITY"` |
 | collate | no | 103 / 149 | 69.1% | `CREATE COLLATION is not implemented yet` |
@@ -254,12 +254,12 @@ This file is written by `tests/pg_regress/results.py` from the two `baseline.jso
 | rowsecurity | no | 1,289 / 1,329 | 97.0% | `syntax error at or near "OF"` |
 | object_address | no | 87 / 90 | 96.7% | `CREATE TRANSFORM is not implemented yet` |
 | tablesample | no | 10 / 60 | 16.7% | `syntax error at or near "SYSTEM"` |
-| groupingsets | no | 173 / 225 | 76.9% | `function unnest(integer[], text[]) does not exist` |
+| groupingsets | no | 175 / 225 | 77.8% | `function unnest(integer[], text[]) does not exist` |
 | drop_operator | no | 8 / 12 | 66.7% | `column "ctid" does not exist` |
 | password | yes | 53 / 53 | 100.0% |  |
 | identity | no | 272 / 288 | 94.4% | `syntax error at or near "SET"` |
 | generated_stored | no | 500 / 510 | 98.0% | `relation "gtest_tableoid" does not exist` |
-| join_hash | no | 37 / 281 | 13.2% | `savepoint "settings" does not exist` |
+| join_hash | no | 275 / 281 | 97.9% | different output |
 | brin_bloom | no | 37 / 40 | 92.5% | `column "ctid" does not exist` |
 | brin_multi | no | 175 / 179 | 97.8% | `column "ctid" does not exist` |
 | create_table_like | no | 200 / 209 | 95.7% | `primary key constraints are not supported on foreign tables` |
@@ -278,7 +278,7 @@ This file is written by `tests/pg_regress/results.py` from the two `baseline.jso
 | tidrangescan | no | 18 / 74 | 24.3% | `column "ctid" does not exist` |
 | collate.utf8 | no | 3 / 3 | 100.0% | different output |
 | collate.icu.utf8 | yes | 3 / 3 | 100.0% |  |
-| incremental_sort | no | 119 / 134 | 88.8% | `path element at position N is not an integer: "Full-sort Groups"` |
+| incremental_sort | no | 125 / 134 | 93.3% | `path element at position N is not an integer: "Full-sort Groups"` |
 | create_role | no | 145 / 146 | 99.3% | `CREATE DATABASE is not implemented yet` |
 | without_overlaps | yes | 674 / 674 | 100.0% |  |
 | generated_virtual | no | 498 / 519 | 96.0% | `relation "gtest_tableoid" does not exist` |
@@ -290,9 +290,9 @@ This file is written by `tests/pg_regress/results.py` from the two `baseline.jso
 | stats_ext | no | 881 / 920 | 95.8% | `relation "virtual_gen_stats" does not exist` |
 | collate.linux.utf8 | yes | 3 / 3 | 100.0% |  |
 | collate.windows.win1252 | yes | 3 / 3 | 100.0% |  |
-| select_parallel | no | 199 / 250 | 79.6% | different output |
-| write_parallel | no | 16 / 22 | 72.7% | `syntax error at or near "execute"` |
-| vacuum_parallel | no | 13 / 15 | 86.7% | different output |
+| select_parallel | no | 240 / 250 | 96.0% | different output |
+| write_parallel | no | 19 / 22 | 86.4% | `syntax error at or near "execute"` |
+| vacuum_parallel | no | 14 / 15 | 93.3% | different output |
 | maintain_every | yes | 16 / 16 | 100.0% |  |
 | publication | no | 938 / 945 | 99.3% | `type "xml" does not exist` |
 | subscription | no | 234 / 265 | 88.3% | `subscription "regress_testsubN" does not exist` |
@@ -326,9 +326,9 @@ This file is written by `tests/pg_regress/results.py` from the two `baseline.jso
 | sqljson_jsontable | no | 143 / 145 | 98.6% | `value for domain dintN_N violates check constraint "dintN_N_check"` |
 | plancache | no | 90 / 97 | 92.8% | different output |
 | limit | no | 60 / 86 | 69.8% | `syntax error at or near "WITH"` |
-| plpgsql | no | 897 / 935 | 95.9% | `function fN(text) does not exist` |
+| plpgsql | no | 898 / 935 | 96.0% | `function fN(text) does not exist` |
 | copy2 | no | 297 / 321 | 92.5% | `domain dcheck_ign_errN does not allow null values` |
-| temp | no | 164 / 211 | 77.7% | `syntax error at or near "'twophase_tab'"` |
+| temp | no | 165 / 211 | 78.2% | `syntax error at or near "'twophase_tab'"` |
 | domain | no | 471 / 486 | 96.9% | `function pg_basetype(regtype) is not implemented yet` |
 | rangefuncs | no | 342 / 428 | 79.9% | `syntax error at or near "FROM"` |
 | prepare | no | 24 / 33 | 72.7% | `syntax error at or near "EXECUTE"` |
@@ -342,18 +342,18 @@ This file is written by `tests/pg_regress/results.py` from the two `baseline.jso
 | largeobject | no | 58 / 151 | 38.4% | `function lo_open(oid, integer) is not implemented yet` |
 | with | no | 284 / 307 | 92.5% | `operator does not exist: text < integer` |
 | xml | no | 1 / 7 | 14.3% | `relation "xmltest" does not exist` |
-| rowtypes_alter | no | 404 / 497 | 81.3% | `cached plan must not change result type` |
-| partition_join | no | 624 / 650 | 96.0% | `syntax error at or near "TABLESAMPLE"` |
-| partition_prune | no | 766 / 815 | 94.0% | `EXPLAIN of this statement is not implemented yet` |
-| reloptions | no | 63 / 72 | 87.5% | `relation "pg_class" does not exist` |
+| rowtypes_alter | no | 405 / 497 | 81.5% | `cached plan must not change result type` |
+| partition_join | no | 626 / 650 | 96.3% | `syntax error at or near "TABLESAMPLE"` |
+| partition_prune | no | 771 / 815 | 94.6% | `EXPLAIN of this statement is not implemented yet` |
+| reloptions | no | 64 / 72 | 88.9% | `relation "pg_class" does not exist` |
 | hash_part | no | 12 / 29 | 41.4% | `function satisfies_hash_partition(oid, integer, integer, integer[]) is not implemented yet` |
 | indexing | no | 621 / 654 | 95.0% | `relation "idxpartN_expr_idx" does not exist` |
 | partition_aggregate | no | 119 / 138 | 86.2% | different output |
 | partition_info | yes | 78 / 78 | 100.0% |  |
 | tuplesort | no | 96 / 108 | 88.9% | `syntax error at or near "CLUSTER"` |
 | explain | no | 34 / 63 | 54.0% | `EXPLAIN of this statement is not implemented yet` |
-| memoize | no | 84 / 96 | 87.5% | different output |
-| stats | no | 435 / 507 | 85.8% | `syntax error at or near ":"` |
+| memoize | no | 85 / 96 | 88.5% | different output |
+| stats | no | 436 / 507 | 86.0% | `syntax error at or near ":"` |
 | predicate | no | 129 / 137 | 94.2% | `type "record" does not exist` |
 | numa | no | 5 / 7 | 71.4% | `function pg_numa_available() is not implemented yet` |
 | eager_aggregate | no | 122 / 126 | 96.8% | different output |
@@ -416,7 +416,7 @@ This file is written by `tests/pg_regress/results.py` from the two `baseline.jso
 | fk-crosstype-recheck | no | 1 / 3 | 33.3% | `insert or update on table "fkct_fk" violates foreign key constraint "fkct_fk_t_fkey"` |
 | fk-fastpath-null-key | yes | 2 / 2 | 100.0% |  |
 | subxid-overflow | yes | 4 / 4 | 100.0% |  |
-| eval-plan-qual | no | 34 / 56 | 60.7% | `tuple to be updated was already modified by an operation triggered by the current command` |
+| eval-plan-qual | no | 35 / 56 | 62.5% | `tuple to be updated was already modified by an operation triggered by the current command` |
 | eval-plan-qual-dropped-column | no | 0 / 2 | 0.0% | `setup failed: ERROR:  CREATE CAST is not implemented yet` |
 | eval-plan-qual-resjunk | yes | 3 / 3 | 100.0% |  |
 | eval-plan-qual-rowtype-alter | no | 1 / 4 | 25.0% | `returned record type does not match expected record type` |

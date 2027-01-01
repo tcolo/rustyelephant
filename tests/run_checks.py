@@ -34,7 +34,7 @@ DRIVER = {
     "table_lock_check": [R, O], "row_lock_check": [R, O], "partition_check": [R, O], "read_committed_check": [R, O], "serializable_check": [R, O], "plancache_check": [R, O],
     "index_check": [R, O], "upsert_check": [R, O], "fk_race_check": [R, O],
     # random statements
-    "join_check": [R, O], "plan_check": [R, O, "1"], "partwise_check": [R, O, "1", "300"], "part_lookup_check": [R, O, "1", "400"], "refute_check": [R, O, "1", "600"], "union_all_check": [R, O, "1", "600"], "lateral_check": [R, O, "1", "500"], "bitmap_check": [R, O, "1", "600"], "eager_check": [R, O, "1", "400"], "group_check": [R, O], "aggregate_level_check": [R, O], "frame_check": [R, O],
+    "parallel_check": [R, O, "1", "400"], "join_check": [R, O], "plan_check": [R, O, "1"], "partwise_check": [R, O, "1", "300"], "part_lookup_check": [R, O, "1", "400"], "refute_check": [R, O, "1", "600"], "union_all_check": [R, O, "1", "600"], "lateral_check": [R, O, "1", "500"], "bitmap_check": [R, O, "1", "600"], "eager_check": [R, O, "1", "400"], "group_check": [R, O], "aggregate_level_check": [R, O], "frame_check": [R, O],
     "spill_check": [R, O], "index_only_check": [R, O], "column_follow_check": [R, O, "1"], "basic_check": [R, O, "1"],
     "array_check": [R, O, "1"], "geo_check": [R, O, "1"], "include_check": [R, O, "1"], "temporal_check": [R, O, "1"],
     "rule_check": [R, O, "1"], "rule_mix_check": [R, O, "1"], "gin_check": [R, O, "1"], "brin_check": [R, O, "1"], "toast_check": [R, O, "1"], "tsearch_check": [R, O, "1"],
@@ -130,6 +130,17 @@ class Runner:
         shutil.copy(os.path.join(os.path.dirname(data), "log"), os.path.join(self.out, f"{name}.postgresql.log"))
         shutil.rmtree(os.path.dirname(data), ignore_errors=True)
 
+    def activity(self, port, log):
+        """what the sessions of a server do while a check hangs, into its log"""
+        q = "select pid, state, wait_event_type, wait_event, pg_blocking_pids(pid), now() - state_change as since, left(query, 200) as query from pg_stat_activity where pid <> pg_backend_pid() and state is not null"
+        log.write(f"\nno end: the sessions of port {port}\n")
+        log.flush()
+        try:
+            subprocess.run([self.pg("psql"), "-X", "-h", "127.0.0.1", "-p", str(port), "-U", "postgres", "-c", q], stdout=log, stderr=log, env={**self.env, "PGCONNECT_TIMEOUT": "10"}, timeout=30)
+        except subprocess.TimeoutExpired:
+            log.write("no answer\n")
+            log.flush()
+
     def check(self, name):
         """the exit status of the check, or what kept it from having one"""
         a, env, limit = self.a, dict(self.env), a_limit(name, self.a.timeout)
@@ -165,6 +176,9 @@ class Runner:
                 try:
                     status = p.wait(limit)
                 except subprocess.TimeoutExpired:
+                    for port, there in ((REF, ref), (OURS, server)):
+                        if there:
+                            self.activity(port, log)
                     if WINDOWS:
                         subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], stdout=subprocess.DEVNULL)
                     else:

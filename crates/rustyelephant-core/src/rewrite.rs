@@ -493,10 +493,10 @@ impl Target<'_> {
             return Ok(());
         }
         let t = self.table;
-        let rel = Arc::new(Rel { alias: self.alias.clone(), name: t.name.clone(), system: false, cte: false, cols: crate::conflict::columns(t), barrier: false, pulled: 0, virt: None, keep: None, tlist: None, rule: false });
+        let rel = Arc::new(Rel { alias: self.alias.clone(), name: t.name.clone(), system: false, cte: false, cols: crate::conflict::columns(t), barrier: false, pulled: 0, virt: None, keep: None, tlist: None, rule: false, parallel: 0 });
         if only {
             // a partitioned table alone has no rows
-            self.family = Some(Append { parts: vec![], rel, tag: Tag::Key, steps: vec![], removed: 0, joined: None, order: vec![], merge: false, within: false, arms: false });
+            self.family = Some(Append { parts: vec![], rel, tag: Tag::Key, steps: vec![], removed: 0, joined: None, order: vec![], merge: false, within: false, arms: false, parallel: 0, alone: 0, places: vec![] });
             return Ok(());
         }
         if let Plan::Append(a) = crate::analyze::expand(cat, info, t, &rel, Tag::Key)? {
@@ -854,6 +854,7 @@ pub(crate) fn rewrite_plans(p: &Plan, depth: usize, leaf: &Leaf, node: &Node) ->
             let ranges = ranges.iter().map(|r| r.map(&e)).collect();
             Plan::IndexScan { table: table.clone(), index: index.clone(), ranges, rel: rel.clone(), order: *order, only: *only, tree: tree.as_ref().map(|t| Arc::new(t.map(&e))) }
         }
+        Plan::Gather(g) => Plan::Gather(Box::new(crate::plan::Gather { input: rewrite_plans(&g.input, depth, leaf, node), merge: g.merge.as_ref().map(|k| k.iter().map(|k| SortKey { expr: e(&k.expr), ..k.clone() }).collect()), ..(**g).clone() })),
         Plan::PartNestLoop(j) => Plan::PartNestLoop(Box::new(crate::plan::PartNestLoop {
             left: rewrite_plans(&j.left, depth, leaf, node),
             right: Query { plan: rewrite_plans(&j.right.plan, depth + 1, leaf, node), columns: j.right.columns.clone() },

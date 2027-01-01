@@ -46,6 +46,10 @@ fn scan(rel: &mut Arc<Rel>, need: &Need) {
 fn unused_outputs(p: &mut Plan, mut need: BTreeSet<usize>, types: &[DataType]) {
     match p {
         Plan::Trim { input, .. } | Plan::Limit { input, .. } | Plan::With { input, .. } => unused_outputs(input, need, types),
+        Plan::Gather(g) => {
+            need.extend(g.merge.iter().flatten().flat_map(|k| row_columns(&k.expr)));
+            unused_outputs(&mut g.input, need, types);
+        }
         Plan::Sort { input, keys, .. } => {
             need.extend(keys.iter().flat_map(|k| row_columns(&k.expr)));
             unused_outputs(input, need, types);
@@ -108,6 +112,7 @@ fn plan(p: &mut Plan, need: &Need) {
             let l = and(&l, keys.iter().flatten().chain(lower.iter().chain(&*upper).map(|b| &b.0)).chain(search.iter().map(|s| &s.value)).chain(memo.iter().flat_map(|m| &m.keys)));
             plan(left, &l);
         }
+        Plan::Gather(g) => plan(&mut g.input, &and(need, g.merge.iter().flatten().map(|k| &k.expr))),
         Plan::PartNestLoop(j) => {
             let need = and(need, &j.qual);
             let (_, r) = sides(&need, j.left_width);

@@ -150,7 +150,7 @@ fn member(cat: &Catalog, a: &Append, j: usize) -> (Plan, Vec<BExpr>) {
         Arc::make_mut(&mut rel).name = t.name.clone();
     }
     let parts = a.parts.iter().filter(|p| step.is_some_and(|t| t.below[j].contains(&p.oid))).cloned().collect();
-    let sub = Append { parts, rel, tag: a.tag, steps, removed: 0, joined: None, order: vec![], merge: false, within: true, arms: false };
+    let sub = Append { parts, rel, tag: a.tag, steps, removed: 0, joined: None, order: vec![], merge: false, within: true, arms: false, parallel: 0, alone: 0, places: vec![] };
     (Plan::Append(Box::new(sub)), (0..=width).map(BExpr::Column).collect())
 }
 
@@ -439,6 +439,8 @@ impl<'a> Planner<'a> {
             lost: false,
             again: HashMap::new(),
             eager: None,
+            parallel: self.parallel,
+            members: self.members,
             loop_now: std::cell::Cell::new(1.0),
             looks: Default::default(),
             loops: Some(self.loops.clone().unwrap_or_else(|| Rc::new((0..n).map(|l| (0..n).map(|i| self.loop_rows(l, i)).collect()).collect()))),
@@ -492,6 +494,7 @@ impl<'a> Planner<'a> {
             k.specials[i].unique = x.unique.as_ref().and_then(|u| u.iter().map(|c| if let BExpr::Column(n) = k.origin[*c] { Some(n) } else { None }).collect());
         }
         k.tlists.insert(here, self.tlist_below(k, here));
+        k.members |= here;
         let mut rel = k.base(leaf);
         // (foreign keys are those of the tables that the query names)
         k.tables[leaf] = None;
@@ -766,7 +769,7 @@ impl<'a> Planner<'a> {
             step.quals = step.quals.iter().map(deeper).collect();
             step.quals.extend(asked.iter().map(|q| q.map_columns(&|i| step.map.as_ref().map_or(i, |m| m[i]))));
         }
-        let plan = Plan::Append(Box::new(Append { parts, rel: source.rel.clone(), tag: source.tag, steps, removed: 0, joined: None, order: vec![], merge: false, within: false, arms: source.arms }));
+        let plan = Plan::Append(Box::new(Append { parts, rel: source.rel.clone(), tag: source.tag, steps, removed: 0, joined: None, order: vec![], merge: false, within: false, arms: source.arms, parallel: 0, alone: 0, places: vec![] }));
         let columns = (l.offset..l.offset + l.width).map(|c| crate::plan::OutputColumn { name: String::new(), ty: self.types[c].clone(), table_oid: None, attnum: None }).collect();
         (crate::plan::Query { plan, columns }, s.parts.iter().map(|p| p.1.loops).collect())
     }
@@ -896,7 +899,121 @@ impl<'a> Planner<'a> {
             let p = self.append_path(rel.rels, all, vec![], false);
             self.add_path(rel, p);
         }
+        self.partial_append(rel, &live);
         self.ordered_paths(rel, &live, None);
+    }
+
+    /// The partial paths of a table's partitions, or of the tables that
+    /// inherit from it
+    pub(super) fn partial_leaf(&mut self, i: usize, rel: &mut Rel) {
+        // (what costs less than to start a worker is never worth one)
+        if !rel.safe || rel.total.as_ref().or(rel.paths.first()).is_none_or(|p| p.cost.total <= self.conf.parallel_setup && p.disabled == 0) {
+            return;
+        }
+        let s = self.sources[i].as_ref().expect("a table with others below");
+        let there: Vec<usize> = match s.append.steps.first() {
+            Some(t) => (0..t.below.len()).filter(|j| t.below[*j].iter().any(|o| s.live.contains(o))).collect(),
+            None => (0..s.append.parts.len()).filter(|j| s.live.contains(&s.append.parts[*j].oid)).collect(),
+        };
+        let mut kids = std::mem::take(&mut self.kids);
+        let mut live: Vec<(usize, Rc<Rel>)> = Vec::new();
+        for j in there {
+            let k = self.kid_with(&mut kids, &[(i, j)]);
+            live.extend(kids[k].base[i].clone().filter(|r| !r.is_dummy()).map(|r| (k, r)));
+        }
+        self.kids = kids;
+        if !live.is_empty() {
+            self.partial_append(rel, &live);
+        }
+    }
+
+    /// add_paths_to_append_rel(): those that workers run
+    fn partial_append(&self, rel: &mut Rel, live: &[(usize, Rc<Rel>)]) {
+        if !rel.safe {
+            return;
+        }
+        type Items = Vec<(Vec<usize>, Rc<Path>)>;
+        // accumulate_append_subpath()
+        fn add(k: usize, p: &Rc<Path>, to: &mut Items, mut alone: Option<&mut Items>) {
+            let route = |r: &Vec<usize>| [&[k], &r[..]].concat();
+            if let Kind::Append { items, alone: n, merge: false, .. } = &p.kind {
+                let all = items.iter().map(|(r, p)| (route(r), p.clone()));
+                if !p.aware || *n == 0 {
+                    to.extend(all);
+                    return;
+                }
+                if let Some(a) = &mut alone {
+                    let (one, more): (Vec<_>, Vec<_>) = all.enumerate().partition(|x| x.0 < *n);
+                    a.extend(one.into_iter().map(|x| x.1));
+                    to.extend(more.into_iter().map(|x| x.1));
+                    return;
+                }
+            }
+            to.push((vec![k], p.clone()));
+        }
+        let mut only: Option<Items> = Some(vec![]);
+        let (mut one, mut more): (Items, Items) = Default::default();
+        let mut valid = self.s.enable.parallel_append;
+        for (k, r) in live {
+            let partial = r.partial.first();
+            match (partial, &mut only) {
+                (Some(p), Some(all)) => add(*k, p, all, None),
+                _ => only = None,
+            }
+            // get_cheapest_parallel_safe_total_inner()
+            let whole = r.paths.iter().filter(|p| p.safe).min_by(|a, b| (a.disabled, a.cost.total).partial_cmp(&(b.disabled, b.cost.total)).unwrap_or(std::cmp::Ordering::Equal));
+            match (partial, whole) {
+                (None, None) => valid = false,
+                (Some(p), w) if w.is_none_or(|w| p.cost.total < w.cost.total) => add(*k, p, &mut more, Some(&mut one)),
+                (_, Some(w)) => add(*k, w, &mut one, None),
+                (Some(_), None) => unreachable!("tested"),
+            }
+        }
+        let least = usize::BITS - live.len().leading_zeros();
+        let mut given = None;
+        if let Some(all) = only {
+            let mut n = all.iter().map(|p| p.1.workers).max().unwrap_or(0);
+            if self.s.enable.parallel_append {
+                n = n.max(least).min(self.conf.workers);
+            }
+            let p = self.shared_append(rel.rels, vec![], all, n, self.s.enable.parallel_append);
+            given = Some(p.cost.rows);
+            add_partial_path(rel, p);
+        }
+        if valid && !one.is_empty() {
+            let n = more.iter().map(|p| p.1.workers).max().unwrap_or(0).max(least).min(self.conf.workers);
+            let mut p = self.shared_append(rel.rels, one, more, n, true);
+            p.cost.rows = given.unwrap_or(p.cost.rows);
+            add_partial_path(rel, p);
+        }
+    }
+
+    /// create_append_path(), of partial paths and of others that one process
+    /// runs each
+    fn shared_append(&self, rels: Rels, mut one: Vec<(Vec<usize>, Rc<Path>)>, mut more: Vec<(Vec<usize>, Rc<Path>)>, workers: u32, aware: bool) -> Path {
+        let width = self.width(rels);
+        if aware {
+            let by = |x: f64, y: f64, a: f64, b: f64| (y, b).partial_cmp(&(x, a)).unwrap_or(std::cmp::Ordering::Equal);
+            one.sort_by(|a, b| a.1.disabled.cmp(&b.1.disabled).reverse().then(by(a.1.cost.total, b.1.cost.total, a.1.cost.startup, b.1.cost.startup)));
+            more.sort_by(|a, b| a.1.disabled.cmp(&b.1.disabled).reverse().then(by(a.1.cost.startup, b.1.cost.startup, a.1.cost.total, b.1.cost.total)));
+        }
+        let alone = one.len();
+        let items: Vec<(Vec<usize>, Rc<Path>)> = one.into_iter().chain(more).collect();
+        let disabled = items.iter().map(|i| i.1.disabled).sum();
+        let cost = match &items[..] {
+            [(_, p)] if p.aware == aware => p.cost,
+            _ if aware => self.conf.parallel_append(&items.iter().map(|i| (i.1.cost, i.1.workers)).collect::<Vec<_>>(), alone, workers),
+            _ => {
+                let mut c = Cost { startup: items[0].1.cost.startup, ..Default::default() };
+                for (_, p) in &items {
+                    c.rows += p.cost.rows;
+                    c.total += p.cost.total;
+                }
+                c.total += self.conf.cpu_tuple * 0.5 * c.rows;
+                c
+            }
+        };
+        Path { kind: Kind::Append { rels, items, keys: vec![], merge: false, alone }, cost: Cost { width, ..cost }, disabled, workers, aware, safe: true, ..Path::new() }
     }
 
     /// get_cheapest_fractional_path_for_pathkeys(), of the share of the rows
@@ -1046,7 +1163,8 @@ impl<'a> Planner<'a> {
             }
         }
         let order = own.filter(|o| o.starts_with(&keys)).unwrap_or_else(|| keys.clone());
-        Path { kind: Kind::Append { rels, items, keys, merge }, cost, disabled, keys: order }
+        let safe = items.iter().all(|i| i.1.safe);
+        Path { kind: Kind::Append { rels, items, keys, merge, alone: 0 }, cost, disabled, keys: order, safe, ..Path::new() }
     }
 
     // ------------------------------------------------------------------
@@ -1066,10 +1184,14 @@ impl<'a> Planner<'a> {
 
     /// prepare_sort_from_pathkeys(): the keys over a row with the global
     /// columns `have`
-    fn sort_keys(&self, keys: &[Key], rels: Rels, have: &[usize]) -> Vec<SortKey> {
+    pub(super) fn sort_keys(&self, keys: &[Key], rels: Rels, have: &[usize]) -> Vec<SortKey> {
         let place = |c: usize| have.iter().position(|h| *h == c);
+        // (find_ec_member_matching_expr(): one that is in the target list. A
+        // join gives no others: what is equal may have been left out below)
+        let given = |c: usize| self.needed.get(c).is_none_or(|n| n & !rels != 0);
         let key = |k: &Key| {
-            let e = self.classes[k.class].members.iter().find(|m| m.1 != 0 && within(m.1, rels) && row_columns(&m.0).into_iter().all(|c| place(c).is_some())).expect("a member there");
+            let there = || self.classes[k.class].members.iter().filter(|m| m.1 != 0 && within(m.1, rels) && row_columns(&m.0).into_iter().all(|c| place(c).is_some()));
+            let e = there().find(|m| row_columns(&m.0).into_iter().all(given)).or_else(|| there().next()).expect("a member there");
             SortKey { expr: e.0.map_columns(&|c| place(c).expect("tested")), desc: k.desc, nulls_first: k.nulls_first }
         };
         keys.iter().map(key).collect()
@@ -1149,7 +1271,7 @@ impl<'a> Planner<'a> {
         };
         let joined = Joined { set: false, tables, columns: columns.iter().map(of).collect(), order: place, groups: false };
         let order = self.sort_keys(keys, rels, &columns);
-        (Plan::Append(Box::new(Append { parts, rel: Arc::new(rel), tag: Tag::Oid, steps: vec![], removed: 0, joined: Some(Box::new(joined)), order, merge, within: false, arms: false })), columns)
+        (Plan::Append(Box::new(Append { parts, rel: Arc::new(rel), tag: Tag::Oid, steps: vec![], removed: 0, joined: Some(Box::new(joined)), order, merge, within: false, arms: false, parallel: 0, alone: 0, places: vec![] })), columns)
     }
 
     /// The same for the partitions of one table
@@ -1179,7 +1301,7 @@ impl<'a> Planner<'a> {
         let columns: Vec<usize> = (l.offset..l.offset + l.width).collect();
         let order = if parts.len() > 1 { self.sort_keys(keys, bit(i), &columns) } else { vec![] };
         let steps = now.first().map_or(vec![], |a| a.steps.clone());
-        (Plan::Append(Box::new(Append { parts, rel: source.rel.clone(), tag: source.tag, steps, removed: 0, joined: None, order, merge, within: false, arms: source.arms })), columns)
+        (Plan::Append(Box::new(Append { parts, rel: source.rel.clone(), tag: source.tag, steps, removed: 0, joined: None, order, merge, within: false, arms: source.arms, parallel: 0, alone: 0, places: vec![] })), columns)
     }
 
     /// The places in the range table of what `scans()` finds
@@ -1194,7 +1316,7 @@ impl<'a> Planner<'a> {
         match &p.kind {
             Kind::Dummy(rels) => (0..self.leaves.len()).filter(|i| rels & bit(*i) != 0).for_each(leaf),
             Kind::Whole(i) | Kind::Index { leaf: i, .. } | Kind::Bitmap { leaf: i, .. } => leaf(*i),
-            Kind::Unique { input, .. } | Kind::Partial { input, .. } => self.scan_order(input, picks, out),
+            Kind::Unique { input, .. } | Kind::Partial { input, .. } | Kind::Gather { input, .. } => self.scan_order(input, picks, out),
             Kind::Join(j) => {
                 self.scan_order(&j.outer, picks, out);
                 match &j.how {

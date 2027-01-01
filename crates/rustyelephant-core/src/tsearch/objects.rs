@@ -264,6 +264,10 @@ pub fn set_user_objects(o: Arc<Vec<Object>>) {
     });
 }
 
+pub fn user_objects() -> Arc<Vec<Object>> {
+    user()
+}
+
 fn user() -> Arc<Vec<Object>> {
     CURRENT.with_borrow(|c| c.user.clone())
 }

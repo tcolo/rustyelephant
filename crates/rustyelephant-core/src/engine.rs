@@ -847,7 +847,12 @@ fn read_settings(settings: &BTreeMap<String, String>) -> Settings {
             partwise_agg: set("enable_partitionwise_aggregate"),
             eager: set("enable_eager_aggregate"),
             pruning: on("enable_partition_pruning"),
+            parallel_append: on("enable_parallel_append"),
+            parallel_hash: on("enable_parallel_hash"),
+            gathermerge: on("enable_gathermerge"),
         },
+        parallel: false,
+        force_gather: settings.get("debug_parallel_query").is_some() && on("debug_parallel_query"),
         choices: None,
     }
 }
@@ -1372,7 +1377,7 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
                 let cat2 = db.catalog(txn, info)?;
                 let mut query = query.clone();
                 let with = if modifying { query.with.take() } else { None };
-                let ins = InsertStmt { table: name.clone(), with, table_loc: crate::ast::Loc::NONE, alias: None, on_conflict: None, columns: vec![], column_locs: vec![], indirection: vec![], source: InsertSource::Select(query), returning: Default::default(), overriding: None };
+                let ins = InsertStmt { table: name.clone(), with, table_loc: crate::ast::Loc::NONE, alias: None, on_conflict: None, columns: vec![], column_locs: vec![], indirection: vec![], source: InsertSource::Select(query), returning: Default::default(), overriding: None, fills: true };
                 let r = Part { cat: &cat2, checked: true, ..part }.run_statement(txn, &Statement::Insert(ins), ri)?;
                 let n = r.tag.rsplit(' ').next().unwrap_or("0").to_string();
                 Ok(ExecResult::command(&format!("SELECT {n}")))
@@ -2509,6 +2514,50 @@ impl RowSource for TxnRows<'_> {
         };
         let rows = found.into_iter().map(make).collect();
         Ok((rows, last.map(|k| after(range, k, back)), false))
+    }
+
+    fn piece(&self, table: &str, index: Option<&str>, range: &KeyRange, back: bool, leaves: usize) -> PgResult<Option<Vec<Datum>>> {
+        let t = self.catalog.scanned(table).ok_or_else(|| self.catalog.missing(table))?;
+        self.read_lock(t)?;
+        self.storage.piece(index.and_then(|n| t.indexes.iter().find(|i| i.name == n)).map_or(t.oid, |i| i.oid), range, back, leaves)
+    }
+
+    fn scan_piece(&self, table: &str, range: &KeyRange, n: usize, keep: Option<&[bool]>) -> PgResult<(Vec<Row>, Option<Vec<Datum>>)> {
+        let t = self.catalog.scanned(table).ok_or_else(|| self.catalog.missing(table))?;
+        let (rows, next) = self.storage.scan_piece(self.txn, t.oid, range, n, keep)?;
+        crate::stats::count(t.oid, |c| c.returned += rows.len() as i64);
+        Ok((rows, next))
+    }
+
+    fn bitmap_keys(&self, table: &str, b: &crate::exec::Found) -> PgResult<(Vec<Vec<Datum>>, Vec<u64>)> {
+        let t = self.catalog.scanned(table).ok_or_else(|| self.catalog.missing(table))?;
+        self.read_lock(t)?;
+        let mut counts = Vec::new();
+        let keys = keys_of_bitmap(self.storage, self.txn, self.catalog, t, b, &mut counts)?;
+        Ok((keys.into_iter().map(|k| k.0).collect(), counts))
+    }
+
+    fn rows_by_keys(&self, table: &str, keys: &[Vec<Datum>], keep: Option<&[bool]>) -> PgResult<Vec<Row>> {
+        let t = self.catalog.scanned(table).ok_or_else(|| self.catalog.missing(table))?;
+        let mut rows = Vec::with_capacity(keys.len());
+        for k in keys {
+            rows.extend(self.storage.get_some(self.txn, t.oid, k, keep)?);
+        }
+        Ok(rows)
+    }
+
+    fn reader(&self) -> Option<crate::parallel::Reader<'_>> {
+        Some(crate::parallel::Reader { storage: self.storage, txn: self.txn.reader()?, catalog: self.catalog })
+    }
+
+    fn started(&self, table: &str) {
+        if let Some(t) = self.catalog.scanned(table) {
+            crate::stats::scanned(t.oid, 0);
+        }
+    }
+
+    fn lock_to_read(&self, table: &str) -> PgResult<()> {
+        self.catalog.scanned(table).map_or(Ok(()), |t| self.read_lock(t))
     }
 
     fn transaction(&self) -> Option<(&Storage, &Txn)> {
@@ -5688,7 +5737,7 @@ fn explain_one(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
     }
     let planning = start.elapsed();
     let reg = b.explain.take().expect("set above");
-    let instr = Instrumentation { timing: o.timing, nodes: Default::default() };
+    let instr = Instrumentation::new(o.timing);
     let mut run = None;
     if o.analyze {
         if modify.is_some() || !ctes.is_empty() || made.is_some() {
@@ -5723,7 +5772,7 @@ fn plan_statement(b: &mut Binder, cat: &Catalog, info: &SessionInfo, stmt: &Stat
             system: false,
             cte: false,
             cols: t.columns.iter().map(|c| (c.name.clone(), c.ty.clone())).collect(),
-            barrier: false, pulled: 0, virt: None, keep: None, tlist: None, rule: false,
+            barrier: false, pulled: 0, virt: None, keep: None, tlist: None, rule: false, parallel: 0,
         });
         let scan = Plan::SeqScan { table: t.name.clone(), rel: r.clone() };
         if target.family.is_some() {
@@ -5743,7 +5792,7 @@ fn plan_statement(b: &mut Binder, cat: &Catalog, info: &SessionInfo, stmt: &Stat
         TargetRel::Table(t) => alias.unwrap_or(names::bare(&t.name)).to_string(),
         TargetRel::View(_) => target.alias.clone(),
     };
-    let plan_select = |b: &mut Binder, s: &SelectStmt| -> PgResult<Query> { Ok(optimizer::optimize_query(b.bind_select(s)?, cat, ps)) };
+    let plan_select = |b: &mut Binder, s: &SelectStmt| -> PgResult<Query> { Ok(optimizer::optimize_select(b.bind_select(s)?, cat, ps)) };
     let mut modify = None;
     let mut planned_conflict = None;
     let mut conflict_columns = Vec::new();
@@ -6690,6 +6739,8 @@ fn insert(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, i: &I
                     None => er,
                 })?);
             }
+            let ps = planner_settings(&info.settings);
+            let q = if i.fills { optimizer::optimize_select(q, cat, &ps) } else { optimizer::optimize_query(q, cat, &ps) };
             let src = TxnRows { storage, txn, catalog: cat };
             let ctx = ExecCtx::new(cat, &src, params, info);
             // (all rows, before the first one is written)
@@ -7157,7 +7208,7 @@ pub(crate) fn keyed_scan(target: &Target, name: String) -> (crate::plan::Plan, u
         // the oid and key of each row
         let mut a = scan.clone();
         let mut cols = crate::conflict::columns(t);
-        a.rel = std::sync::Arc::new(crate::plan::Rel { alias: name, name: t.name.clone(), system: false, cte: false, cols: std::mem::take(&mut cols), barrier: false, pulled: 0, virt: None, keep: None, tlist: None, rule: false });
+        a.rel = std::sync::Arc::new(crate::plan::Rel { alias: name, name: t.name.clone(), system: false, cte: false, cols: std::mem::take(&mut cols), barrier: false, pulled: 0, virt: None, keep: None, tlist: None, rule: false, parallel: 0 });
         for p in &mut a.parts {
             if let crate::plan::Plan::SeqScan { rel, .. } = &mut p.plan {
                 *rel = std::sync::Arc::new(crate::plan::Rel { alias: a.rel.alias.clone(), ..(**rel).clone() });
@@ -7170,7 +7221,7 @@ pub(crate) fn keyed_scan(target: &Target, name: String) -> (crate::plan::Plan, u
     let mut table = t.name.clone();
     if let Some(rows) = &target.rows {
         cols.push(("ctid".into(), DataType::Int8));
-        let rel = crate::plan::Rel { alias: name, name: t.name.clone(), system: false, cte: false, cols, barrier: false, pulled: 0, virt: None, keep: None, tlist: None, rule: false };
+        let rel = crate::plan::Rel { alias: name, name: t.name.clone(), system: false, cte: false, cols, barrier: false, pulled: 0, virt: None, keep: None, tlist: None, rule: false, parallel: 0 };
         let rows = rows.iter().map(|(k, r)| r.iter().chain(k).cloned().collect()).collect();
         return (crate::plan::Plan::Values { rows, rel: rel.into() }, 1);
     }
@@ -7178,7 +7229,7 @@ pub(crate) fn keyed_scan(target: &Target, name: String) -> (crate::plan::Plan, u
         table.insert(0, crate::catalog::KEYED);
         cols.push(("ctid".into(), DataType::Int8));
     }
-    let rel = std::sync::Arc::new(crate::plan::Rel { alias: name, name: t.name.clone(), system: false, cte: false, cols, barrier: false, pulled: 0, virt: None, keep: None, tlist: None, rule: false });
+    let rel = std::sync::Arc::new(crate::plan::Rel { alias: name, name: t.name.clone(), system: false, cte: false, cols, barrier: false, pulled: 0, virt: None, keep: None, tlist: None, rule: false, parallel: 0 });
     (crate::plan::Plan::SeqScan { table, rel }, key)
 }
 
@@ -9968,6 +10019,21 @@ struct Part<'a> {
 type Dest = std::cell::RefCell<Box<dyn crate::dest::DestReceiver>>;
 
 impl Part<'_> {
+    /// UPDATE pg_class SET reltuples = ..., relpages = ...: a catalog is no
+    /// table here, but what the planner takes for the size of a table can be
+    /// set as in PostgreSQL
+    fn update_sizes(&self, txn: &Txn, u: &crate::ast::UpdateStmt, assigned: &[crate::statistics::Size], ri: &mut crate::ri::RiState) -> PgResult<ExecResult> {
+        if !self.cat.sec.is_superuser(self.info.me.role) {
+            return pg_err!(code::INSUFFICIENT_PRIVILEGE, "permission denied for table pg_class");
+        }
+        let Part { storage, .. } = *self;
+        let found = Part { client: None, keep: None, ..*self }.run(txn, &crate::statistics::sizes_query(u)?, ri)?;
+        for r in &found.rows {
+            crate::statistics::set_sizes(storage, txn, self.cat, assigned, r)?;
+        }
+        Ok(ExecResult::command(&format!("UPDATE {}", found.rows.len())))
+    }
+
     fn run(&self, txn: &Txn, stmt: &Statement, ri: &mut crate::ri::RiState) -> PgResult<ExecResult> {
         let Part { storage, cat, info, params, param_types, ps, checked, .. } = *self;
         match stmt {
@@ -9985,7 +10051,7 @@ impl Part<'_> {
                 if !checked && s.with.as_ref().is_none_or(|w| w.outer.is_none() && w.modifying().is_none()) {
                     b.check_rights()?;
                 }
-                let q = Arc::new(optimizer::optimize_query(q, cat, ps));
+                let q = Arc::new(if txn.is_reader() { optimizer::optimize_query(q, cat, ps) } else { optimizer::optimize_select(q, cat, ps) });
                 if let Some((source, now)) = self.keep {
                     source.keep(now.clone(), param_types, Ready::new(storage, stmt.clone(), statement_locks(cat, stmt), Some(q.clone())));
                 }
@@ -10028,6 +10094,11 @@ impl Part<'_> {
     fn run_statement(&self, txn: &Txn, stmt: &Statement, ri: &mut crate::ri::RiState) -> PgResult<ExecResult> {
         if let Some(r) = notes(self.storage, txn, self.info, stmt) {
             return r;
+        }
+        if let Statement::Update(u) = stmt
+            && let Some(assigned) = crate::statistics::sizes_assigned(self.cat, u)
+        {
+            return self.update_sizes(txn, u, &assigned, ri);
         }
         if !self.rewritten {
             let with = crate::rules::rewrite_with(self.cat, self.info, stmt, self.param_types)?;

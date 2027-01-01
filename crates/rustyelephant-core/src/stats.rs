@@ -66,6 +66,32 @@ pub fn count(rel: u32, f: impl FnOnce(&mut Counts)) {
     }
 }
 
+/// What the thread of a parallel worker has counted; and that is added to what
+/// the statement's own has
+pub fn counted_here() -> Pending {
+    HERE.take()
+}
+
+pub fn add_worker(w: Pending) {
+    for (k, c) in w.rels {
+        count(k, |t| {
+            t.scans += c.scans;
+            t.returned += c.returned;
+            t.fetched += c.fetched;
+        });
+    }
+    HERE.with_borrow_mut(|h| {
+        h.temp_files += w.temp_files;
+        h.temp_bytes += w.temp_bytes;
+        for (k, c) in w.funcs {
+            let t = h.funcs.entry(k).or_default();
+            t.calls += c.calls;
+            t.total += c.total;
+            t.own += c.own;
+        }
+    });
+}
+
 /// A temporary file is gone
 pub fn temp_file(bytes: u64) {
     HERE.with_borrow_mut(|h| {

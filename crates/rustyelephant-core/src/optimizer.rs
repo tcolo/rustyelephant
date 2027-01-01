@@ -29,6 +29,10 @@ pub struct Settings {
     /// is made without the values of its parameters
     pub generic: bool,
     pub exclusion: crate::constraint_exclusion::Exclusion,
+    /// the statement can have parallel plans; and is one wanted in any case
+    /// (debug_parallel_query)?
+    pub parallel: bool,
+    pub force_gather: bool,
     /// of a statement that is kept
     pub choices: Option<std::sync::Arc<Choices>>,
 }
@@ -59,12 +63,22 @@ pub struct Enable {
     /// partial aggregates below joins
     pub eager: bool,
     pub pruning: bool,
+    pub parallel_append: bool,
+    pub parallel_hash: bool,
+    pub gathermerge: bool,
+}
+
+impl Enable {
+    /// Is no kind of node off? (Then the costs alone decide)
+    fn every_way(&self) -> bool {
+        self.seqscan && self.indexscan && self.bitmapscan && self.indexonlyscan && self.nestloop && self.hashjoin && self.mergejoin && self.sort && self.hashagg
+    }
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        let enable = Enable { seqscan: true, indexscan: true, bitmapscan: true, nestloop: true, hashjoin: true, mergejoin: true, material: true, sort: true, indexonlyscan: true, hashagg: true, incsort: true, memoize: true, selfjoin: true, groupkeys: true, distinctkeys: true, partwise_join: false, partwise_agg: false, eager: true, pruning: true };
-        Settings { secured: false, exact: false, generic: false, exclusion: Default::default(), config: crate::costsize::Config::new(&|_| None), enable, choices: None }
+        let enable = Enable { seqscan: true, indexscan: true, bitmapscan: true, nestloop: true, hashjoin: true, mergejoin: true, material: true, sort: true, indexonlyscan: true, hashagg: true, incsort: true, memoize: true, selfjoin: true, groupkeys: true, distinctkeys: true, partwise_join: false, partwise_agg: false, eager: true, pruning: true, parallel_append: true, parallel_hash: true, gathermerge: true };
+        Settings { secured: false, exact: false, generic: false, exclusion: Default::default(), config: crate::costsize::Config::new(&|_| None), enable, parallel: false, force_gather: false, choices: None }
     }
 }
 
@@ -75,6 +89,64 @@ pub fn no_self_joins(s: &Settings) -> Settings {
 
 pub fn optimize_query(q: Query, cat: &Catalog, s: &Settings) -> Query {
     query_for(q, cat, s, 0.0)
+}
+
+/// The same for a statement that only reads (CURSOR_OPT_PARALLEL_OK): there
+/// can be workers
+pub fn optimize_select(q: Query, cat: &Catalog, s: &Settings) -> Query {
+    if s.config.workers == 0 || !crate::parallel::is_allowed(&q.plan) {
+        return optimize_query(q, cat, s);
+    }
+    // (a plan that costs less than to start workers is not looked for twice.
+    // To plan a join of many is what takes long)
+    fn relations(p: &Plan, plain: &mut bool, nested: &mut bool) -> usize {
+        *nested |= matches!(p, Plan::SubqueryScan { .. });
+        *plain &= !matches!(p, Plan::With { .. } | Plan::RecursiveUnion { .. }) && !p.exprs().into_iter().any(has_sublink);
+        usize::from(matches!(p, Plan::SeqScan { .. })) + p.inputs().into_iter().map(|p| relations(p, plain, nested)).sum::<usize>()
+    }
+    let (setup, mut plain, mut nested) = (s.config.parallel_setup, true, false);
+    let n = relations(&q.plan, &mut plain, &mut nested);
+    if n == 0 && plain && !s.force_gather {
+        return optimize_query(q, cat, s);
+    }
+    if setup > 0.0 && !s.force_gather && s.enable.every_way() && n <= 3 {
+        planner::take_chosen();
+        let alone = optimize_query(q.clone(), cat, s);
+        let (total, rows) = planner::take_chosen();
+        // (what is above so few rows does not cost much)
+        let little = plain && !nested && total > 0.0 && total <= setup / 4.0 && rows <= setup;
+        if little || crate::explain::estimate(cat, s, &alone.plan, 0).0.total <= setup {
+            return alone;
+        }
+    }
+    let mut q = optimize_query(q, cat, &Settings { parallel: true, ..s.clone() });
+    // standard_planner(): debug_parallel_query
+    if s.force_gather && crate::parallel::safe_plan(&q.plan) {
+        q.plan = Plan::Gather(Box::new(Gather { input: q.plan, workers: 1, merge: None, single: true }));
+    }
+    q
+}
+
+/// A select list over a plan. That of a Gather is computed by the workers,
+/// if they can (apply_projection_to_path())
+pub fn project(input: Plan, exprs: Vec<BExpr>) -> Plan {
+    let Plan::Gather(mut g) = input else { return Plan::Project { input: Box::new(input), exprs } };
+    // (the keys, by the new columns)
+    let moved = |k: &SortKey| exprs.iter().position(|e| *e == k.expr).map(|c| SortKey { expr: BExpr::Column(c), ..k.clone() });
+    let merge: Option<Option<Vec<SortKey>>> = g.merge.as_ref().map(|keys| keys.iter().map(moved).collect());
+    if merge == Some(None) || !exprs.iter().all(crate::parallel::is_safe) {
+        return Plan::Project { input: Box::new(Plan::Gather(g)), exprs };
+    }
+    g.merge = merge.flatten();
+    g.input = Plan::Project { input: Box::new(std::mem::replace(&mut g.input, Plan::Result)), exprs };
+    Plan::Gather(g)
+}
+
+/// The rows of a partial plan in one process, in the order that they have
+/// with their workers (how many of `order`), or none
+fn gather(input: Plan, merge: Option<Vec<SortKey>>) -> Plan {
+    let workers = crate::parallel::planned(&input);
+    Plan::Gather(Box::new(Gather { input, workers, merge, single: false }))
 }
 
 thread_local! {
@@ -176,7 +248,7 @@ fn union_of_tables(q: &Query, cat: &Catalog) -> Option<Plan> {
         parts.push(AppendPart { plan: from.clone(), oid: parts.len() as u32 + 1, map: Some(map), key: vec![] });
     }
     let rel = Rel { cols: names, ..Default::default() };
-    let a = Append { parts, rel: std::sync::Arc::new(rel), tag: Tag::Oid, steps: vec![], removed: 0, joined: None, order: vec![], merge: false, within: false, arms: true };
+    let a = Append { parts, rel: std::sync::Arc::new(rel), tag: Tag::Oid, steps: vec![], removed: 0, joined: None, order: vec![], merge: false, within: false, arms: true, parallel: 0, alone: 0, places: vec![] };
     Some(Plan::Project { input: Box::new(Plan::Append(Box::new(a))), exprs: (0..width).map(BExpr::Column).collect() })
 }
 
@@ -197,6 +269,7 @@ fn has_secured(p: &Plan) -> bool {
         | Plan::Limit { input, .. }
         | Plan::LockRows { input, .. }
         | Plan::Trim { input, .. } => has_secured(input),
+        Plan::Gather(g) => has_secured(&g.input),
         _ => false,
     }
 }
@@ -355,6 +428,65 @@ fn rows_wanted(limit: &Option<BExpr>, offset: &Option<BExpr>, outer: f64) -> f64
 /// The best plan for `p`, and how far its rows are in the order that is
 /// wanted
 pub fn optimize_with(p: Plan, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, Sorted) {
+    if w.partial {
+        // (never chosen)
+        let width = width_of(&p).unwrap_or(0);
+        return partial_of(p, cat, s, w).unwrap_or_else(|| (Plan::ValuesScan { rows: vec![vec![BExpr::Const(Datum::Null); width]] }, Sorted { disabled: 1 << 20, ..Default::default() }));
+    }
+    // (the partitions of one table by themselves)
+    if s.parallel && w.eager.is_none() && w.picks.is_empty() && w.any == 0 {
+        let mut below = &p;
+        while let Plan::Filter { input, .. } = below {
+            below = input;
+        }
+        if matches!(below, Plan::Append(a) if a.tag == Tag::Oid && a.joined.is_none() && a.order.is_empty() && a.parallel == 0) {
+            let serial = optimize_whole(p.clone(), cat, s, w);
+            if crate::explain::estimate(cat, s, &serial.0, 0).0.total <= s.config.parallel_setup && serial.1.disabled == 0 {
+                return serial;
+            }
+            let Some((q, there)) = partial_of(p, cat, s, &Want { partial: true, ..w.clone() }) else { return serial };
+            let mut best = better(serial, (gather(q.clone(), None), Sorted { disabled: there.disabled, ..Default::default() }), w, cat, s);
+            let plain = |k: &SortKey| crate::parallel::is_safe(&k.expr);
+            if !w.order.is_empty() && w.order.iter().all(plain) {
+                let presorted = if there.keys == w.order.len() || s.enable.incsort { there.keys } else { 0 };
+                let disabled = there.disabled + u32::from(presorted == 0 && !s.enable.sort) + u32::from(!s.enable.gathermerge);
+                let q = if there.keys == w.order.len() { q } else { Plan::Sort { input: Box::new(q), keys: w.order.clone(), presorted, keep: kept(&w.columns, &w.order) } };
+                best = better(best, (gather(q, Some(w.order.clone())), Sorted { keys: w.order.len(), disabled, ..Default::default() }), w, cat, s);
+            }
+            return best;
+        }
+    }
+    optimize_whole(p, cat, s, w)
+}
+
+/// The best partial path of a scan, a join, or a select list over one
+fn partial_of(p: Plan, cat: &Catalog, s: &Settings, w: &Want) -> Option<(Plan, Sorted)> {
+    if !s.parallel || matches!(p, Plan::Gather(_)) {
+        return None;
+    }
+    let p = pull_up(move_quals(p));
+    if let Some(done) = planner::plan(&p, cat, s, w) {
+        return (crate::parallel::planned(&done.0) > 0).then_some(done);
+    }
+    let Plan::Project { input, exprs } = p else { return None };
+    if !exprs.iter().all(crate::parallel::is_safe) {
+        return None;
+    }
+    let order: Vec<SortKey> = w.order.iter().map(|k| SortKey { expr: crate::rewrite::substitute(&k.expr, &exprs), ..k.clone() }).collect();
+    let order = if order.iter().all(|k| !has_volatile(&k.expr) && !has_sublink(&k.expr)) { order } else { vec![] };
+    let known = !order.is_empty();
+    let below = Want { order, any: w.any, whole: w.whole, limit: w.limit, columns: read(&exprs), rows: rows_of(&exprs), picks: w.picks.clone(), eager: None, partial: true };
+    let (input, sorted) = partial_of(*input, cat, s, &below)?;
+    let (input, exprs) = over(input, exprs);
+    Some((Plan::Project { input: Box::new(input), exprs: exprs.into_iter().map(|e| expr(e, cat, s)).collect() }, if known { sorted } else { Sorted { disabled: sorted.disabled, ..Default::default() } }))
+}
+
+/// (without looking for workers for the partitions of a table)
+pub(crate) fn optimize_whole(p: Plan, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, Sorted) {
+    if let Plan::Gather(g) = &p {
+        let keys = g.merge.as_ref().map_or(0, |m| w.order.iter().zip(m).take_while(|(x, y)| x == y).count());
+        return (p, Sorted { keys, ..Default::default() });
+    }
     // (what is planned already stays as it is)
     if matches!(&p, Plan::IndexScan { .. } | Plan::IndexNestLoop { .. } | Plan::PartNestLoop(_)) || matches!(&p, Plan::NestLoop { method, .. } if *method != Method::Auto) {
         return (p, Sorted::default());
@@ -411,7 +543,7 @@ pub fn optimize_with(p: Plan, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, S
             let order: Vec<SortKey> = w.order.iter().map(|k| SortKey { expr: crate::rewrite::substitute(&k.expr, &exprs), ..k.clone() }).collect();
             let order = if order.iter().all(|k| plain(&k.expr)) { order } else { vec![] };
             let known = !order.is_empty();
-            let below = Want { order, any: w.any, whole: w.whole, limit: if sets && w.limit >= 1.0 { 0.0 } else { w.limit }, columns: read(&exprs), rows: rows_of(&exprs), picks: w.picks.clone(), eager: None };
+            let below = Want { order, any: w.any, whole: w.whole, limit: if sets && w.limit >= 1.0 { 0.0 } else { w.limit }, columns: read(&exprs), rows: rows_of(&exprs), picks: w.picks.clone(), eager: None, partial: false };
             let (input, sorted) = optimize_with(*input, cat, s, &below);
             // eval_const_expressions() of the select list
             let columns = match &input {
@@ -420,7 +552,7 @@ pub fn optimize_with(p: Plan, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, S
             };
             let not_null = |c: usize| columns.get(c).copied().unwrap_or(false);
             let (input, exprs) = over(input, exprs.iter().map(|e| crate::simplify::fold(e, &not_null)).collect());
-            return (Plan::Project { input: Box::new(input), exprs: exprs.into_iter().map(|e| expr(e, cat, s)).collect() }, if known { sorted } else { Sorted::default() });
+            return (project(input, exprs.into_iter().map(|e| expr(e, cat, s)).collect()), if known { sorted } else { Sorted::default() });
         }
         Plan::WindowAgg { input, mut windows, funcs, .. } => {
             // optimize_window_clauses(): the ranking functions do not look
@@ -515,13 +647,22 @@ pub fn optimize_with(p: Plan, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, S
             let width = a.rel.cols.len();
             for p in &mut a.parts {
                 let want = Want { limit: w.limit, columns: part_columns(p, width, &w.columns), ..Want::default() };
-                p.plan = optimize_with(std::mem::replace(&mut p.plan, Plan::Result), cat, s, &want).0;
+                // (they are no relations of their own: no Gather below an Append)
+                let own = Settings { parallel: s.parallel && matches!(part_scan(&p.plan), Plan::SubqueryScan { .. }), ..s.clone() };
+                p.plan = optimize_with(std::mem::replace(&mut p.plan, Plan::Result), cat, &own, &want).0;
             }
             Plan::Append(a)
         }
         other => other,
     };
     (p, Sorted::default())
+}
+
+fn part_scan(p: &Plan) -> &Plan {
+    match p {
+        Plan::Filter { input, .. } | Plan::Project { input, .. } => part_scan(input),
+        p => p,
+    }
 }
 
 /// The columns that a sort by `keys` keeps
@@ -662,6 +803,7 @@ fn aggregate(input: Plan, group_keys: Vec<BExpr>, sets: Vec<Vec<usize>>, aggs: V
     }
     let parts = if s.enable.partwise_agg && sets.is_empty() && !group_keys.is_empty() { by_partition(&input, &group_keys, &aggs, cat, s, w) } else { vec![] };
     let split = if sets.is_empty() { eager(&input, &group_keys, &aggs, cat, s, w) } else { None };
+    let shared = if sets.is_empty() { parallel_groups(&input, &group_keys, &aggs, cat, s, w) } else { vec![] };
     let mut best = aggregate_all(input, group_keys, sets, aggs, cat, s, w);
     if let Some(p) = split {
         best = better(best, p, w, cat, s);
@@ -669,7 +811,59 @@ fn aggregate(input: Plan, group_keys: Vec<BExpr>, sets: Vec<Vec<usize>>, aggs: V
     for p in parts {
         best = better(best, p, w, cat, s);
     }
+    for p in shared {
+        best = if w.limit == 0.0 { cheaper(best, p, w, cat, s) } else { better(best, p, w, cat, s) };
+    }
     best
+}
+
+/// (groups without aggregates do not show that they are only a part)
+fn marked_as(mut p: Plan, split: Split) -> Plan {
+    if let Plan::Agg { how, .. } = &mut p {
+        how.split = split;
+    }
+    p
+}
+
+/// create_partial_grouping_paths(), gather_grouping_paths(): each worker
+/// groups its rows, and the leader takes their groups together
+fn parallel_groups(input: &Plan, group_keys: &[BExpr], aggs: &[AggSpec], cat: &Catalog, s: &Settings, w: &Want) -> Vec<(Plan, Sorted)> {
+    let n = group_keys.len();
+    if !s.parallel || w.partial || w.eager.is_some() || n + aggs.len() == 0 || matches!(input, Plan::Gather(_)) {
+        return vec![];
+    }
+    let splits = |a: &AggSpec| planner::splits(a) && a.def.calls.is_none() && a.args.iter().chain(&a.filter).all(crate::parallel::is_safe);
+    if !aggs.iter().all(splits) || !group_keys.iter().all(crate::parallel::is_safe) {
+        return vec![];
+    }
+    let states: Vec<AggSpec> = aggs.iter().map(|a| AggSpec { split: Split::Partial, result_type: crate::node_agg::state_type(&a.def), ..a.clone() }).collect();
+    let part = |order: Vec<SortKey>| {
+        let (p, there) = aggregate_all(input.clone(), group_keys.to_vec(), vec![], states.clone(), cat, s, &Want { partial: true, picks: w.picks.clone(), order, ..Want::default() });
+        (crate::parallel::planned(&p) > 0).then_some((marked_as(p, Split::Partial), there))
+    };
+    let Some((p, there)) = part(vec![]) else { return vec![] };
+    let keys: Vec<BExpr> = (0..n).map(BExpr::Column).collect();
+    let finish = |p: Plan, disabled: u32| {
+        let (p, sorted) = aggregate_all(p, keys.clone(), vec![], finals(aggs, n, true), cat, s, w);
+        (marked_as(p, Split::Final), Sorted { disabled: sorted.disabled + disabled, ..sorted })
+    };
+    let mut out = vec![finish(gather(p, None), there.disabled)];
+    if n > 0 {
+        let surplus = useless_keys(input, group_keys, cat);
+        let mut order = columns_in_order(n, w);
+        order.retain(|k| !surplus.contains(&column(k)));
+        if let Some((p, there)) = part(order.clone()) {
+            order = order.into_iter().enumerate().filter(|(k, _)| !there.same.contains(k)).map(|k| k.1).collect();
+            let presorted = (0..there.keys).filter(|k| !there.same.contains(k)).count();
+            let done = presorted == order.len();
+            let presorted = if done || s.enable.incsort { presorted } else { 0 };
+            let p = if done { p } else { Plan::Sort { input: Box::new(p), keys: order.clone(), presorted, keep: None } };
+            if !order.is_empty() {
+                out.push(finish(gather(p, Some(order)), there.disabled + u32::from(!done && presorted == 0 && !s.enable.sort) + u32::from(!s.enable.gathermerge)));
+            }
+        }
+    }
+    out
 }
 
 /// Rows with partial aggregates from below a join: what to ask for, if there
@@ -729,6 +923,7 @@ fn partial(input: &Plan, group_keys: &[BExpr], aggs: &[AggSpec], cat: &Catalog, 
         let (p, exprs) = over(p, group_keys.iter().cloned().chain(states).collect());
         best = better(best, (Plan::Project { input: Box::new(p), exprs }, sorted), w, cat, s);
     }
+    best.0 = marked_as(best.0, Split::Partial);
     for p in partial_parts(input, group_keys, aggs, cat, s, w) {
         best = better(best, p, w, cat, s);
     }
@@ -764,7 +959,7 @@ fn by_partition(input: &Plan, group_keys: &[BExpr], aggs: &[AggSpec], cat: &Cata
         // (in the order of the keys, too)
         let order = columns_in_order(n, w);
         let sorted = partial_parts(input, group_keys, aggs, cat, s, &Want { picks: w.picks.clone(), order, ..Want::default() });
-        return sorted.into_iter().map(|p| finish(p.0)).collect();
+        return sorted.into_iter().map(|p| finish(p.0)).map(|(p, there)| (marked_as(p, Split::Final), there)).collect();
     }
     let of = |picks: &planner::Picks, w: &Want| {
         let picks = w.picks.iter().cloned().chain([picks.clone()]).collect();
@@ -792,7 +987,7 @@ fn appended(g: &planner::Grouped, n: usize, aggs: usize, s: &Settings, w: &Want,
         let joined = Joined { set: false, tables: g.tables.clone(), columns: vec![], order: vec![], groups: true };
         let rel = Rel { cols: vec![(String::new(), DataType::Text); width], ..Default::default() };
         let merge = !order.is_empty();
-        Plan::Append(Box::new(Append { parts, rel: std::sync::Arc::new(rel), tag: Tag::Oid, steps: vec![], removed: 0, joined: Some(Box::new(joined)), order, merge, within: false, arms: false }))
+        Plan::Append(Box::new(Append { parts, rel: std::sync::Arc::new(rel), tag: Tag::Oid, steps: vec![], removed: 0, joined: Some(Box::new(joined)), order, merge, within: false, arms: false, parallel: 0, alone: 0, places: vec![] }))
     };
     let cheapest: Vec<(Plan, Sorted)> = g.parts.iter().map(|p| of(p, &Want { picks: w.picks.clone(), limit: if w.limit < 1.0 { w.limit } else { 0.0 }, ..Want::default() })).collect();
     let mut out = Vec::new();
@@ -830,7 +1025,7 @@ fn aggregate_all(input: Plan, group_keys: Vec<BExpr>, sets: Vec<Vec<usize>>, agg
         return (Plan::ValuesScan { rows: vec![vec![]] }, Sorted { keys: w.order.len(), ..Default::default() });
     }
     let surplus = if sets.is_empty() { useless_keys(&input, &group_keys, cat) } else { vec![] };
-    let first = if n == 0 && sets.is_empty() { min_max(&input, &aggs, cat, s) } else { None };
+    let first = if n == 0 && sets.is_empty() && !w.partial && aggs.iter().all(|a| a.split == Split::Simple) { min_max(&input, &aggs, cat, s) } else { None };
     let mut all: Vec<BExpr> = group_keys.clone();
     for a in &aggs {
         all.extend(a.args.iter().chain(&a.filter).chain(a.order.iter().map(|k| &k.expr)).cloned());
@@ -861,12 +1056,15 @@ fn aggregate_all(input: Plan, group_keys: Vec<BExpr>, sets: Vec<Vec<usize>>, agg
     };
     let ordered = sets.is_empty() && aggs.iter().any(|a| a.distinct || !a.order.is_empty());
     let cheapest = |input: Plan| {
-        let (input, there) = optimize_with(input, cat, s, &Want { columns: columns.clone(), rows: rows.clone(), picks: w.picks.clone(), eager: w.eager.clone(), ..Want::default() });
+        let (input, there) = optimize_with(input, cat, s, &Want { columns: columns.clone(), rows: rows.clone(), picks: w.picks.clone(), eager: w.eager.clone(), partial: w.partial, ..Want::default() });
         let (input, all) = over(input, all.clone());
         (input, all, there.disabled)
     };
     if !sets.is_empty() || (n == 0 && more.is_empty()) {
-        let (input, all, _) = cheapest(input);
+        let (input, all, disabled) = cheapest(input);
+        if w.partial {
+            return (make(input, all, sets, Grouping::default()), Sorted { disabled, ..Default::default() });
+        }
         let plan = make(input, all, sets, Grouping::default());
         return match first {
             Some((p, n, cost)) if cost < crate::explain::estimate(cat, s, &plan, n).0.total => (p, Sorted::default()),
@@ -893,12 +1091,12 @@ fn aggregate_all(input: Plan, group_keys: Vec<BExpr>, sets: Vec<Vec<usize>>, agg
     }
     let any = if s.enable.groupkeys { by.len() } else { 0 };
     let sort = |any: usize| {
-        let o = in_order(input.clone(), all.clone(), &order, Want { any, limit, columns: columns.clone(), rows: rows.clone(), picks: w.picks.clone(), eager: w.eager.clone(), ..Want::default() }, cat, s);
+        let o = in_order(input.clone(), all.clone(), &order, Want { any, limit, columns: columns.clone(), rows: rows.clone(), picks: w.picks.clone(), eager: w.eager.clone(), partial: w.partial, ..Want::default() }, cat, s);
         let keys = |list: &[usize]| list.iter().filter(|k| **k < by.len()).map(|k| column(&by[*k])).collect::<Vec<usize>>();
     let own = keys(&o.keys);
     let there: Vec<SortKey> = o.keys.iter().filter(|k| **k < by.len()).map(|k| by[*k].clone()).collect();
     let sorted = Sorted { disabled: o.disabled, ..order_there(&there, &|c| c < n && !own.contains(&c) && !surplus.contains(&c), w) };
-        let plan = make(o.plan, o.exprs, vec![], Grouping { sorted: true, by: Some(own.clone()) });
+        let plan = make(o.plan, o.exprs, vec![], Grouping { sorted: true, by: Some(own.clone()), split: Split::Simple });
         ((plan, sorted), own, o.keys.is_sorted())
     };
     let (mut a, own, plain) = sort(any);
@@ -908,7 +1106,7 @@ fn aggregate_all(input: Plan, group_keys: Vec<BExpr>, sets: Vec<Vec<usize>>, agg
     }
     let Some((input, all, disabled)) = hashed else { return a };
     let plain: Vec<usize> = by.iter().map(column).filter(|c| own.contains(c)).collect();
-    let b = make(input, all, vec![], Grouping { sorted: false, by: Some(plain) });
+    let b = make(input, all, vec![], Grouping { sorted: false, by: Some(plain), split: Split::Simple });
     // (a key that is equal to another one is no key to sort by)
     let same = (0..w.order.len()).filter(|k| matches!(w.order[*k].expr, BExpr::Column(c) if c < n && !own.contains(&c) && !surplus.contains(&c))).collect();
     better(a, (b, Sorted { disabled: disabled + u32::from(!s.enable.hashagg), same, ..Default::default() }), w, cat, s)
@@ -998,8 +1196,37 @@ fn is_append(p: &Plan, node: *const Plan) -> bool {
 
 /// create_distinct_paths()
 fn distinct(input: Plan, width: usize, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, Sorted) {
+    let mut best = distinct_of(input.clone(), width, cat, s, w);
+    // create_partial_distinct_paths()
+    if !s.parallel || w.partial || matches!(input, Plan::Gather(_)) || matches!(best.0, Plan::Limit { .. }) {
+        return best;
+    }
+    let part = |order: Vec<SortKey>| {
+        let (p, there) = distinct_of(input.clone(), width, cat, s, &Want { partial: true, order, ..Want::default() });
+        (crate::parallel::planned(&p) > 0 && !matches!(p, Plan::Limit { .. })).then_some((p, there))
+    };
+    let Some((p, there)) = part(vec![]) else { return best };
+    let finish = |p: Plan, disabled: u32| {
+        let (p, sorted) = distinct_of(p, width, cat, s, w);
+        (p, Sorted { disabled: sorted.disabled + disabled, ..sorted })
+    };
+    best = better(best, finish(gather(p, None), there.disabled), w, cat, s);
     let order = columns_in_order(width, w);
-    let hashed = optimize_with(input.clone(), cat, s, &Want::default());
+    if let Some((p, there)) = part(order.clone()) {
+        let order: Vec<SortKey> = order.into_iter().enumerate().filter(|(k, _)| !there.same.contains(k)).map(|k| k.1).collect();
+        let presorted = (0..there.keys).filter(|k| !there.same.contains(k)).count();
+        let done = presorted == order.len();
+        let presorted = if done || s.enable.incsort { presorted } else { 0 };
+        let p = if done { p } else { Plan::Sort { input: Box::new(p), keys: order.clone(), presorted, keep: None } };
+        let disabled = there.disabled + u32::from(!done && presorted == 0 && !s.enable.sort) + u32::from(!s.enable.gathermerge);
+        best = better(best, finish(gather(p, Some(order)), disabled), w, cat, s);
+    }
+    best
+}
+
+fn distinct_of(input: Plan, width: usize, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, Sorted) {
+    let order = columns_in_order(width, w);
+    let hashed = optimize_with(input.clone(), cat, s, &Want { partial: w.partial, ..Want::default() });
     let mut limit = 0.0;
     if w.limit > 0.0 && w.order.iter().all(|k| matches!(k.expr, BExpr::Column(c) if c < width)) {
         limit = w.limit;
@@ -1010,7 +1237,7 @@ fn distinct(input: Plan, width: usize, cat: &Catalog, s: &Settings, w: &Want) ->
     }
     let any = if s.enable.distinctkeys { width } else { 0 };
     let sort = |any: usize| {
-        let o = in_order(input.clone(), vec![], &order, Want { any, limit, ..Want::default() }, cat, s);
+        let o = in_order(input.clone(), vec![], &order, Want { any, limit, partial: w.partial, ..Want::default() }, cat, s);
     let own: Vec<usize> = o.keys.iter().map(|k| column(&order[*k])).collect();
     let there: Vec<SortKey> = o.keys.iter().map(|k| order[*k].clone()).collect();
         let sorted = Sorted { disabled: o.disabled, ..order_there(&there, &|c| c < width && !own.contains(&c), w) };
@@ -1107,6 +1334,7 @@ fn union(all: bool, left: Plan, right: Plan, by: SetBy, cat: &Catalog, s: &Setti
         _ => cheapest.into_iter().zip(parts).zip(&live).filter(|p| *p.1).map(|p| p.0).unzip(),
     };
     let disabled: u32 = cheapest.iter().map(|p| p.1.disabled).sum();
+    let shared = union_of_partial(&parts, by.width, cat, s, w);
     let mut chain = cheapest.into_iter().map(|p| p.0);
     let first = chain.next().expect("two at least");
     let n = parts.len();
@@ -1121,11 +1349,14 @@ fn union(all: bool, left: Plan, right: Plan, by: SetBy, cat: &Catalog, s: &Setti
         let parts = parts.into_iter().map(|p| AppendPart { plan: p.plan, oid: 0, map: None, key: vec![] }).collect();
         let joined = Joined { set: true, tables: vec![], columns: vec![], order: vec![], groups: false };
         let rel = Rel { cols: vec![(String::new(), DataType::Text); by.width], ..Default::default() };
-        let p = Append { parts, rel: std::sync::Arc::new(rel), tag: Tag::Oid, steps: vec![], removed: 0, joined: Some(Box::new(joined)), order: order.to_vec(), merge: true, within: false, arms: false };
+        let p = Append { parts, rel: std::sync::Arc::new(rel), tag: Tag::Oid, steps: vec![], removed: 0, joined: Some(Box::new(joined)), order: order.to_vec(), merge: true, within: false, arms: false, parallel: 0, alone: 0, places: vec![] };
         (Plan::Append(Box::new(p)), disabled, there, whole)
     };
     if all {
-        let plain = (chain(true), Sorted { disabled, ..Default::default() });
+        let mut plain = (chain(true), Sorted { disabled, ..Default::default() });
+        if let Some(p) = shared {
+            plain = cheaper(plain, p, &Want { limit: w.limit, ..Want::default() }, cat, s);
+        }
         if w.order.is_empty() || !w.order.iter().all(|k| matches!(k.expr, BExpr::Column(c) if c < by.width)) {
             return plain;
         }
@@ -1147,7 +1378,42 @@ fn union(all: bool, left: Plan, right: Plan, by: SetBy, cat: &Catalog, s: &Setti
     {
         sorted = cheaper(sorted, once(merge, there), w, cat, s);
     }
-    if by.hash { better(sorted, hashed, w, cat, s) } else { sorted }
+    let mut best = if by.hash { better(sorted, hashed, w, cat, s) } else { sorted };
+    if let Some((p, there)) = shared {
+        let keys: Vec<usize> = (0..by.width).collect();
+        let sort = Plan::Sort { input: Box::new(p.clone()), keys: order.clone(), presorted: 0, keep: None };
+        best = cheaper(best, once(sort, there.disabled + u32::from(!s.enable.sort)), w, cat, s);
+        if by.hash {
+            let disabled = there.disabled + u32::from(!s.enable.hashagg);
+            best = cheaper(best, (Plan::DistinctOn { input: Box::new(p), keys, sorted: false }, Sorted { disabled, ..Default::default() }), w, cat, s);
+        }
+    }
+    best
+}
+
+/// The partial paths of generate_union_paths(): each worker takes a part of
+/// the rows of all
+fn union_of_partial(parts: &[Plan], width: usize, cat: &Catalog, s: &Settings, w: &Want) -> Option<(Plan, Sorted)> {
+    if !s.parallel || w.partial {
+        return None;
+    }
+    // (SS_charge_for_initplans(): these belong to the plan that has them)
+    if parts.iter().any(crate::parallel::has_init_plans) {
+        return None;
+    }
+    let below = Want { partial: true, ..Want::default() };
+    let all: Vec<(Plan, Sorted)> = parts.iter().map(|p| partial_of(p.clone(), cat, s, &below)).collect::<Option<_>>()?;
+    let disabled = all.iter().map(|p| p.1.disabled).sum();
+    let mut workers = all.iter().map(|p| crate::parallel::planned(&p.0)).max()?;
+    if s.enable.parallel_append {
+        workers = workers.max(usize::BITS - all.len().leading_zeros()).min(s.config.workers);
+    }
+    let parts = all.into_iter().map(|p| AppendPart { plan: p.0, oid: 0, map: None, key: vec![] }).collect();
+    let joined = Joined { set: true, tables: vec![], columns: vec![], order: vec![], groups: false };
+    let rel = Rel { cols: vec![(String::new(), DataType::Text); width], ..Default::default() };
+    let parallel = if s.enable.parallel_append { workers } else { 0 };
+    let p = Append { parts, rel: std::sync::Arc::new(rel), tag: Tag::Oid, steps: vec![], removed: 0, joined: Some(Box::new(joined)), order: vec![], merge: false, within: false, arms: false, parallel, alone: 0, places: vec![] };
+    Some((gather(Plan::Append(Box::new(p)), None), Sorted { disabled, ..Default::default() }))
 }
 
 /// generate_nonunion_paths()
@@ -1521,6 +1787,7 @@ fn appends(p: &mut Plan, f: &mut dyn FnMut(&mut Plan)) {
         | Plan::Limit { input, .. }
         | Plan::LockRows { input, .. }
         | Plan::Trim { input, .. } => appends(input, f),
+        Plan::Gather(g) => appends(&mut g.input, f),
         _ => {}
     }
 }
@@ -1556,9 +1823,8 @@ pub fn prune_at_start(p: &mut Plan, generic: bool, value: &dyn Fn(&BExpr) -> Opt
 /// Does it have a part that is only known when the query runs?
 fn later(e: &BExpr) -> bool {
     let mut found = false;
-    e.transform(&mut |x| {
+    e.visit(&mut |x| {
         found |= !matches!(x, BExpr::Column(_) | BExpr::Const(_)) && is_steady(x);
-        None
     });
     found
 }
@@ -1699,6 +1965,7 @@ pub(crate) fn width_of(p: &Plan) -> Option<usize> {
         // (with the keys of the rows that it locks, too)
         Plan::SubqueryScan { query, .. } => width_of(&query.plan).unwrap_or(query.columns.len()),
         Plan::Trim { width, .. } => *width,
+        Plan::Gather(g) => return width_of(&g.input),
         Plan::Sort { input, .. } | Plan::Limit { input, .. } | Plan::LockRows { input, .. } | Plan::OneTimeFilter { input, .. } | Plan::With { input, .. } => width_of(input)?,
         Plan::FunctionScan { rel, .. } | Plan::Values { rel, .. } | Plan::CteScan { rel, .. } => rel.cols.len(),
         Plan::NestLoop { left_width, right_width, .. } | Plan::Lateral { left_width, right_width, .. } => left_width + right_width,
@@ -1789,9 +2056,8 @@ fn pull_up(p: Plan) -> Plan {
 /// Does it have a set-returning function?
 pub(crate) fn has_set(e: &BExpr) -> bool {
     let mut found = false;
-    e.transform(&mut |x| {
+    e.visit(&mut |x| {
         found |= x.returns_set();
-        None
     });
     found
 }
@@ -2297,18 +2563,16 @@ fn hashed_exists(q: &Query) -> Option<(Query, Vec<BExpr>)> {
 
 pub(crate) fn has_sublink(e: &BExpr) -> bool {
     let mut found = false;
-    e.transform(&mut |x| {
+    e.visit(&mut |x| {
         found |= matches!(x, BExpr::SubLink { .. });
-        None
     });
     found
 }
 
 pub(crate) fn has_volatile(e: &BExpr) -> bool {
     let mut found = false;
-    e.transform(&mut |x| {
+    e.visit(&mut |x| {
         found |= is_volatile(x);
-        None
     });
     found
 }
@@ -2717,6 +2981,7 @@ pub fn best_index(cat: &Catalog, t: &Table, qual: &BExpr, s: &Settings) -> Optio
         keep: None,
         tlist: None,
         rule: false,
+        parallel: 0,
         virt: None,
     };
     // (their subqueries are planned already: a parameter stands for the value

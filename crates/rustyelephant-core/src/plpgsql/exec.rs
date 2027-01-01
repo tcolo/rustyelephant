@@ -1317,7 +1317,7 @@ impl<'a> Exec<'a> {
                 let mut b = Binder::new(&self.cat, info, types);
                 let q = b.bind_select(s)?;
                 b.check_rights()?;
-                let q = crate::optimizer::optimize_query(q, &self.cat, &crate::engine::planner_settings(&info.settings));
+                let q = crate::optimizer::optimize_select(q, &self.cat, &crate::engine::planner_settings(&info.settings));
                 let r = crate::exec::exec_query(&q, &ExecCtx::new(&self.cat, &rows, params, info), None)?;
                 Ok(Output { command: "", columns: Some(q.columns), processed: Some(r.len() as u64), rows: r, select: true, changes: false })
             }

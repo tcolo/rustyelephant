@@ -183,6 +183,65 @@ fn of(storage: &Storage, txn: &Txn, rel: u32) -> PgResult<TableStats> {
     Ok(TableStats::load(&rows(storage, txn, rel)?).unwrap_or(TableStats { tuples: -1.0, ..Default::default() }))
 }
 
+/// The columns of pg_class with the size of a table
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Size {
+    Tuples,
+    Pages,
+    Visible,
+}
+
+/// What an UPDATE of pg_class sets, if it is only sizes
+pub fn sizes_assigned(cat: &Catalog, u: &crate::ast::UpdateStmt) -> Option<Vec<Size>> {
+    if crate::names::bare(&u.table) != "pg_class" || cat.relation_exists(&u.table) || crate::syscat::lookup(&u.table).is_none_or(|d| d.schema != "pg_catalog") {
+        return None;
+    }
+    let plain = u.with.is_none() && u.from.is_empty() && u.multi.is_empty() && u.returning.is_empty() && u.subscripts.iter().all(Vec::is_empty);
+    let size = |name: &String| match name.as_str() {
+        "reltuples" => Some(Size::Tuples),
+        "relpages" => Some(Size::Pages),
+        "relallvisible" => Some(Size::Visible),
+        _ => None,
+    };
+    if plain { u.assignments.iter().map(|a| size(&a.0)).collect() } else { None }
+}
+
+/// The tables that it changes, each with the new values
+pub fn sizes_query(u: &crate::ast::UpdateStmt) -> PgResult<crate::ast::Statement> {
+    use crate::ast::{Expr, FromItem, SelectItem, Statement};
+    let casts: String = u.assignments.iter().map(|a| if a.0 == "reltuples" { ", CAST(0 AS real)" } else { ", CAST(0 AS integer)" }).collect();
+    let mut parsed = crate::parser::parse(&format!("SELECT oid{casts} FROM pg_catalog.pg_class"))?;
+    let Some(Statement::Select(mut s)) = parsed.pop() else { unreachable!("it is one") };
+    for (t, (_, e)) in s.targets.iter_mut().skip(1).zip(&u.assignments) {
+        if let SelectItem::Expr { expr: Expr::Cast { expr, .. }, .. } = t {
+            **expr = e.clone();
+        }
+    }
+    if let Some(FromItem::Table { alias, .. }) = s.from.first_mut() {
+        *alias = u.alias.clone();
+    }
+    s.where_clause = u.where_clause.clone();
+    Ok(Statement::Select(s))
+}
+
+/// Set them for one table
+pub fn set_sizes(storage: &Storage, txn: &Txn, cat: &Catalog, sizes: &[Size], row: &Row) -> PgResult<()> {
+    let Some(Datum::Oid(oid)) = row.first() else { return Ok(()) };
+    if !cat.tables.values().any(|t| t.oid == *oid) {
+        return Ok(());
+    }
+    let mut s = of(storage, txn, *oid)?;
+    for (size, v) in sizes.iter().zip(&row[1..]) {
+        match (size, v) {
+            (Size::Tuples, Datum::Float4(v)) => s.tuples = *v,
+            (Size::Pages, v) if let Some(v) = v.as_i64() => s.pages = v as i32,
+            (Size::Visible, v) if let Some(v) = v.as_i64() => s.visible = v as i32,
+            _ => return crate::pg_err!("23502", "null value in column \"{}\" of relation \"pg_class\" violates not-null constraint", if *size == Size::Tuples { "reltuples" } else if *size == Size::Pages { "relpages" } else { "relallvisible" }),
+        }
+    }
+    store(storage, txn, *oid, s.tuples, s.pages, s.visible, s.bytes)
+}
+
 /// Some of the statistics are of something that is gone
 pub fn forget(storage: &Storage, txn: &Txn, rel: u32, gone: &dyn Fn(&str) -> bool) -> PgResult<()> {
     let s = of(storage, txn, rel)?;
@@ -434,6 +493,28 @@ pub fn estimate_size(cat: &Catalog, t: &Table, exact: bool) -> (f64, f64, f64, f
     };
     let seen = if pages == 0.0 { 0.0 } else { (stats.map_or(0.0, |s| s.visible as f64) / pages).min(1.0) };
     (rows, pages, if pages == 0.0 { 0.0 } else { (density * pages).round_ties_even() }, seen)
+}
+
+/// pg_relation_size() and its relatives: the bytes that the rows of a table
+/// would fill in PostgreSQL, those of its indexes here, or both
+pub fn relation_size(cat: &Catalog, oid: u32, table: bool, indexes: bool) -> Option<i64> {
+    let storage = cat.storage.0.as_ref()?;
+    let index = |i: u32| storage.leaves(i).1 as i64 * 8192;
+    let Some(t) = cat.tables.values().find(|t| t.oid == oid) else {
+        return crate::syscat::is_index(cat, oid).then(|| if table { index(oid) } else { 0 });
+    };
+    if t.partitioned() {
+        return Some(0);
+    }
+    let mut heap = Heap::default();
+    let pages = storage.size(t.oid, false, &mut |r| {
+        if let Some(r) = r {
+            heap.add(t, r);
+        }
+        (heap.rows as f64, heap.pages as f64)
+    });
+    let own = if table { pages.map_or(0.0, |p| p.1.ceil()) as i64 * 8192 } else { 0 };
+    Some(own + if indexes { t.indexes.iter().map(|i| index(i.oid)).sum() } else { 0 })
 }
 
 /// How many rows there are, and the pages that they fill

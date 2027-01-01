@@ -69,7 +69,7 @@ struct PushedLock {
 impl RangeEntry {
     /// What EXPLAIN needs to know of a scan
     fn rel(&self, name: &str) -> std::sync::Arc<Rel> {
-        Rel { alias: self.alias.clone(), name: name.into(), system: false, cte: false, cols: self.cols.iter().map(|c| (c.name.clone(), c.ty.clone())).collect(), barrier: false, pulled: 0, virt: None, keep: None, tlist: None, rule: false }.into()
+        Rel { alias: self.alias.clone(), name: name.into(), system: false, cte: false, cols: self.cols.iter().map(|c| (c.name.clone(), c.ty.clone())).collect(), barrier: false, pulled: 0, virt: None, keep: None, tlist: None, rule: false, parallel: 0 }.into()
     }
 }
 
@@ -4378,7 +4378,7 @@ pub fn has_children(cat: &Catalog, t: &Table) -> bool {
 /// expand_inherited_rtentry(): a table with those that inherit from it, or
 /// its partitions
 pub fn expand(cat: &Catalog, info: &SessionInfo, t: &Table, rel: &std::sync::Arc<Rel>, tag: Tag) -> PgResult<Plan> {
-    let mut out = Append { parts: vec![], rel: rel.clone(), tag, steps: vec![], removed: 0, joined: None, order: vec![], merge: false, within: false, arms: false };
+    let mut out = Append { parts: vec![], rel: rel.clone(), tag, steps: vec![], removed: 0, joined: None, order: vec![], merge: false, within: false, arms: false, parallel: 0, alone: 0, places: vec![] };
     if t.partitioned() {
         expand_partitions(cat, info, t, t, &mut out)?;
     } else {
@@ -4422,7 +4422,7 @@ fn append_part(root: &Table, c: &Table, alias: &str, tag: Tag) -> AppendPart {
             vec![c.columns.len()]
         });
     }
-    let rel = std::sync::Arc::new(Rel { alias: alias.to_string(), name: c.name.clone(), system: false, cte: false, cols, barrier: false, pulled: 0, virt: None, keep: None, tlist: None, rule: false });
+    let rel = std::sync::Arc::new(Rel { alias: alias.to_string(), name: c.name.clone(), system: false, cte: false, cols, barrier: false, pulled: 0, virt: None, keep: None, tlist: None, rule: false, parallel: 0 });
     AppendPart { plan: Plan::SeqScan { table, rel }, oid: c.oid, map: root.map_to(c), key }
 }
 
@@ -5397,6 +5397,7 @@ fn plan_refs(p: &Plan, depth: usize, hit: &dyn Fn(usize, usize) -> bool) -> bool
         }
         Plan::SetOp { left, right, .. } => plan_refs(left, depth, hit) || plan_refs(right, depth, hit),
         Plan::IndexScan { ranges, tree, .. } => ranges.iter().any(|r| r.exprs().any(e)) || tree.as_ref().is_some_and(|t| t.exprs().into_iter().any(e)),
+        Plan::Gather(g) => plan_refs(&g.input, depth, hit),
         Plan::PartNestLoop(j) => plan_refs(&j.left, depth, hit) || plan_refs(&j.right.plan, depth + 1, hit) || j.given.iter().chain(&j.qual).chain(j.memo.iter().flat_map(|m| &m.keys)).any(e),
         Plan::IndexNestLoop { left, keys, lower, upper, search, own, memo, qual, .. } => {
             plan_refs(left, depth, hit)

@@ -418,6 +418,9 @@ pub struct Rel {
     pub tlist: Option<std::sync::Arc<[usize]>>,
     /// of the statement that a rule changed
     pub rule: bool,
+    /// several processes share the scan (parallel_aware): how many workers
+    /// are planned
+    pub parallel: u32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -537,6 +540,76 @@ pub enum Plan {
     /// The same for a table with partitions: an Append for each row of the
     /// left side
     PartNestLoop(Box<PartNestLoop>),
+    Gather(Box<Gather>),
+}
+
+impl Plan {
+    /// The plans right below this one. (Not those of subqueries in
+    /// expressions)
+    pub fn inputs(&self) -> Vec<&Plan> {
+        match self {
+            Plan::Append(a) => a.parts.iter().map(|p| &p.plan).collect(),
+            Plan::SubqueryScan { query, .. } => vec![&query.plan],
+            Plan::Lateral { left, right, .. } | Plan::NestLoop { left, right, .. } | Plan::SetOp { left, right, .. } => vec![left, right],
+            Plan::RecursiveUnion { nonrec, rec, .. } => vec![nonrec, rec],
+            Plan::IndexNestLoop { left, .. } | Plan::LateralFunction { left, .. } => vec![left],
+            Plan::PartNestLoop(j) => vec![&j.left, &j.right.plan],
+            Plan::With { ctes, input } => ctes.iter().map(|c| &c.query.plan).chain([&**input]).collect(),
+            Plan::Gather(g) => vec![&g.input],
+            Plan::Filter { input, .. }
+            | Plan::OneTimeFilter { input, .. }
+            | Plan::Agg { input, .. }
+            | Plan::WindowAgg { input, .. }
+            | Plan::Project { input, .. }
+            | Plan::Unique { input, .. }
+            | Plan::DistinctOn { input, .. }
+            | Plan::Sort { input, .. }
+            | Plan::Limit { input, .. }
+            | Plan::LockRows { input, .. }
+            | Plan::Trim { input, .. } => vec![input],
+            Plan::Result | Plan::SeqScan { .. } | Plan::Values { .. } | Plan::ValuesScan { .. } | Plan::FunctionScan { .. } | Plan::WorkTableScan { .. } | Plan::CteScan { .. } | Plan::IndexScan { .. } => vec![],
+        }
+    }
+
+    /// The expressions of this node itself
+    pub fn exprs(&self) -> Vec<&BExpr> {
+        match self {
+            Plan::ValuesScan { rows } => rows.iter().flatten().collect(),
+            Plan::FunctionScan { args, .. } => args.iter().collect(),
+            Plan::LateralFunction { args, qual, .. } => args.iter().chain(qual).collect(),
+            Plan::Lateral { qual, .. } => qual.iter().collect(),
+            Plan::NestLoop { qual, method, .. } => match method {
+                Method::Merge(m) => qual.iter().chain(m.keys.iter().flat_map(|k| [&k.left, &k.right])).collect(),
+                _ => qual.iter().collect(),
+            },
+            Plan::Filter { qual, .. } | Plan::OneTimeFilter { qual, .. } => vec![qual],
+            Plan::Append(a) => a.steps.iter().flat_map(|s| &s.quals).collect(),
+            Plan::Agg { group_keys, aggs, .. } => group_keys.iter().chain(aggs.iter().flat_map(|a| a.direct.iter().chain(&a.args).chain(&a.filter).chain(a.order.iter().map(|k| &k.expr)))).collect(),
+            Plan::WindowAgg { windows, funcs, .. } => windows
+                .iter()
+                .flat_map(|w| {
+                    let bounds = [&w.frame.start, &w.frame.end].into_iter().filter_map(|b| if let FrameBoundSpec::Preceding(x) | FrameBoundSpec::Following(x) = b { Some(x) } else { None });
+                    w.partition.iter().chain(w.order.iter().map(|k| &k.expr)).chain(bounds)
+                })
+                .chain(funcs.iter().flat_map(|f| f.args.iter().chain(&f.filter)))
+                .collect(),
+            Plan::Project { exprs, .. } => exprs.iter().collect(),
+            Plan::Sort { keys, .. } => keys.iter().map(|k| &k.expr).collect(),
+            Plan::Limit { limit, offset, .. } => limit.iter().chain(offset).collect(),
+            Plan::IndexScan { ranges, tree, .. } => ranges.iter().flat_map(|r| r.exprs()).chain(tree.iter().flat_map(|t| t.exprs())).collect(),
+            Plan::PartNestLoop(j) => j.given.iter().chain(&j.qual).chain(j.memo.iter().flat_map(|m| &m.keys)).collect(),
+            Plan::IndexNestLoop { keys, lower, upper, search, own, memo, qual, .. } => keys
+                .iter()
+                .flatten()
+                .chain(lower.iter().chain(upper).map(|b| &b.0))
+                .chain(search.iter().map(|s| &s.value))
+                .chain(own)
+                .chain(qual)
+                .chain(memo.iter().flat_map(|m| &m.keys))
+                .collect(),
+            _ => vec![],
+        }
+    }
 }
 
 /// A query of WITH that is not made a part of the one that reads it
@@ -568,6 +641,8 @@ pub struct HashPlan {
     pub unique: bool,
     pub tlist: Tlist,
     pub keep: Kept,
+    /// Parallel Hash: so many workers and the leader make one table together
+    pub parallel: u32,
 }
 
 /// How the groups of an aggregation are found
@@ -578,6 +653,9 @@ pub struct Grouping {
     pub sorted: bool,
     /// the keys that matter, in that order (None: all, not planned)
     pub by: Option<Vec<usize>>,
+    /// of groups without aggregates: are they those of one worker or
+    /// partition, or what takes these together?
+    pub split: Split,
 }
 
 /// Memoize
@@ -727,6 +805,25 @@ pub struct Append {
     /// the tables of a UNION ALL (pull_up_simple_union_all()); `rel` has the
     /// names of the first one's columns
     pub arms: bool,
+    /// Parallel Append: its processes divide the parts among them. The first
+    /// `alone` are each run by one of them, the others by all
+    pub parallel: u32,
+    pub alone: usize,
+    /// the parts' oids in the order of the range table, if they are not in
+    /// it (for EXPLAIN)
+    pub places: Vec<u32>,
+}
+
+/// Gather and GatherMerge: workers run the plan, and the leader takes their
+/// rows, and runs it too
+#[derive(Debug, Clone, PartialEq)]
+pub struct Gather {
+    pub input: Plan,
+    pub workers: u32,
+    /// GatherMerge: the order of the rows of each, which the result has, too
+    pub merge: Option<Vec<SortKey>>,
+    /// only one worker runs it, and the leader does not
+    pub single: bool,
 }
 
 /// The tables of a partitionwise join
@@ -942,6 +1039,15 @@ impl BExpr {
     /// json_to_record() are run the same way, and give one.)
     pub fn returns_set(&self) -> bool {
         matches!(self, BExpr::SrfCall { func, .. } if !matches!(func, crate::syscat::Srf::Json(crate::adt::json::JsonSrf::Record { set: false, .. })))
+    }
+
+    /// Look at it and all in it. (Without a copy of its constants, which can
+    /// be large)
+    pub fn visit(&self, f: &mut dyn FnMut(&BExpr)) {
+        self.transform(&mut |x| {
+            f(x);
+            matches!(x, BExpr::Const(_)).then_some(BExpr::WindowRef(0))
+        });
     }
 
     pub fn transform(&self, f: &mut dyn FnMut(&BExpr) -> Option<BExpr>) -> BExpr {

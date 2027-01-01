@@ -490,6 +490,26 @@ impl<'a> Coster<'a> {
     }
 
     fn cost(&mut self, ex: &mut Ex, target: &[Node], need: &[Node], limit: f64, outer: Option<&Outer>) -> Rels {
+        let rels = self.cost_of(ex, target, need, limit, outer);
+        // path->parallel_workers
+        let (workers, full) = match ex.sname {
+            "Gather" | "Gather Merge" => (0, 0.0),
+            "Nested Loop" | "Hash Join" | "Merge Join" => (ex.children[0].workers, ex.full),
+            "Append" | "Merge Append" if ex.parallel > 0 => (ex.parallel, self.conf.gathered(ex.cost.rows, ex.parallel)),
+            "Append" | "Merge Append" => {
+                let n = ex.children.iter().map(|c| c.workers).max().unwrap_or(0);
+                (n, ex.children.iter().map(|c| if c.workers > 0 { c.full } else { c.cost.rows }).sum())
+            }
+            _ if ex.parallel > 0 && ex.is_scan => (ex.parallel, ex.full),
+            "Sort" | "Incremental Sort" | "Materialize" | "Hash" | "Memoize" => ex.children.first().map_or((0, 0.0), |c| (c.workers, c.full)),
+            _ => ex.children.first().filter(|_| ex.sname != "Bitmap Heap Scan").map_or((0, 0.0), |c| (c.workers, 0.0)),
+        };
+        ex.workers = workers;
+        ex.full = if workers == 0 { ex.cost.rows } else { full };
+        rels
+    }
+
+    fn cost_of(&mut self, ex: &mut Ex, target: &[Node], need: &[Node], limit: f64, outer: Option<&Outer>) -> Rels {
         let conf = self.conf.clone();
         match ex.sname {
             "Nested Loop" | "Hash Join" | "Merge Join" => return self.join(ex, target, need),
@@ -543,14 +563,23 @@ impl<'a> Coster<'a> {
         // preprocess_rowmarks()
         self.changes |= ex.sname == "LockRows";
         for c in &mut ex.children {
-            rels.append(&mut self.visit(c, if subquery || ex.sname == "SetOp" { None } else { Some(need) }, bounded, if ex.sname == "Memoize" { outer } else { None }));
+            rels.append(&mut self.visit(c, if subquery || ex.sname == "SetOp" { None } else { Some(need) }, if ex.sname == "Gather Merge" { limit } else { bounded }, if ex.sname == "Memoize" { outer } else { None }));
         }
         let input = ex.children.first().map(|c| c.cost).unwrap_or_default();
         ex.cost = match ex.sname {
             "Sort" => conf.sort(input, limit),
             "Incremental Sort" => {
                 let first = prop(ex, "Presorted Key");
-                let n = self.est.num_groups(&first.into_iter().map(strip_below).collect::<Vec<_>>(), input.rows.max(2.0), &|_| 1.0);
+                // (the columns of a set operation belong to no relation)
+                let mut below = &ex.children[0];
+                while matches!(below.sname, "Unique" | "Aggregate" | "Limit" | "Gather" | "Gather Merge") {
+                    below = &below.children[0];
+                }
+                let n = if below.sname == "SetOp" || (below.members && !below.of_joins) {
+                    input.rows.max(2.0).min(crate::selfuncs::DEFAULT_NUM_DISTINCT)
+                } else {
+                    self.est.num_groups(&first.into_iter().map(strip_below).collect::<Vec<_>>(), input.rows.max(2.0), &|_| 1.0)
+                };
                 conf.incremental_sort(input, n, limit)
             }
             // (its keys are not asked of the scan below)
@@ -564,6 +593,14 @@ impl<'a> Coster<'a> {
             }
             "Hash" => Cost { startup: input.total, ..input },
             "Materialize" => conf.material(input),
+            "Gather" | "Gather Merge" => {
+                let c = &ex.children[0];
+                // (rel->rows, or what the parts make together)
+                let rows = if c.workers == 0 { input.rows } else if c.full > 0.0 && !(limit > 0.0 && matches!(c.sname, "Sort" | "Incremental Sort")) { c.full } else { conf.gathered(input.rows, c.workers) };
+                let g = conf.gather(input, ex.workers.max(1), ex.sname == "Gather Merge", rows);
+                let passed = target.iter().all(|n| matches!(n, Node::Var { .. } | Node::Below(_) | Node::Const { .. }));
+                if passed { Cost { width: self.width(target), ..g } } else { self.project(g, target) }
+            }
             "LockRows" => Cost { total: input.total + conf.cpu_tuple * input.rows, ..input },
             "Limit" => {
                 let (o, n) = ex.limit.as_ref().map_or((0.0, 0.0), limits);
@@ -774,15 +811,18 @@ impl<'a> Coster<'a> {
         self.est.rels[rel].rows = clamp_row_est(r.tuples * self.est.clauselist(&mine, None));
         let theirs: Vec<&Node> = all.iter().copied().filter(|n| joins(n)).collect();
         let rows = clamp_row_est(r.tuples * self.est.with_params(&mine, &theirs)).min(self.est.rels[rel].rows);
+        let full = rows;
+        let rows = self.conf.part(rows, ex.parallel);
+        let conf = self.conf.shared(ex.parallel);
         let size = (r.tuples, r.pages);
         let filter = self.exprs(&ex.filter);
         let loops = outer.map_or(1.0, |o| o.loops);
         let mut bitmap = None;
         let tree = ex.tree;
         let c = if let Some((cost, share, pages)) = tree {
-            self.conf.bitmap_scan(size, cost, pages, share, self.exprs(&ex.whole), loops, rows)
+            conf.bitmap_scan(size, cost, pages, share, self.exprs(&ex.whole), loops, rows)
         } else if ex.sname == "Seq Scan" {
-            self.conf.seq_scan(size, self.conf.cpu_tuple, filter, rows)
+            conf.seq_scan(size, self.conf.cpu_tuple, filter, rows)
         } else {
             let index = ex.index.clone().or_else(|| ex.children.first().and_then(|c| c.index.clone())).unwrap_or_default();
             let (ix, keys, unique) = self.index_size(t, &index, base, r.tuples, &ex.keys);
@@ -868,15 +908,16 @@ impl<'a> Coster<'a> {
                 if keys.len() > 1 {
                     cor *= 0.75;
                 }
-                self.conf.index_scan(size, (startup, total), ix, share, cor, filter, loops, rows, if ex.sname == "Index Only Scan" { 1.0 - r.seen } else { 1.0 })
+                conf.index_scan(size, (startup, total), ix, share, cor, filter, loops, rows, if ex.sname == "Index Only Scan" { 1.0 - r.seen } else { 1.0 })
             } else {
                 let found = clamp_row_est(share * r.tuples);
                 bitmap = Some(Cost { startup: 0.0, total, rows: found, width: 0 });
                 // cost_bitmap_tree_node()
                 let index = total + 0.1 * self.conf.cpu_operator * rows;
-                self.conf.bitmap_scan(size, index, ix.pages, share, self.exprs(conds) + filter, loops, rows)
+                conf.bitmap_scan(size, index, ix.pages, share, self.exprs(conds) + filter, loops, rows)
             }
         };
+        ex.full = full;
         if let Some(b) = bitmap {
             ex.children[0].cost = b;
         }
@@ -931,7 +972,10 @@ impl<'a> Coster<'a> {
             out.rows += c.cost.rows;
             bytes += c.cost.rows * c.cost.width as f64;
         }
-        if ex.sname == "Merge Append" {
+        if ex.parallel > 0 {
+            let parts: Vec<(Cost, u32)> = ex.children.iter().map(|c| (c.cost, c.workers)).collect();
+            out = conf.parallel_append(&parts, ex.alone, ex.parallel);
+        } else if ex.sname == "Merge Append" {
             out = conf.merge_append(out, ex.children.len());
         } else if ex.children.len() > 1 {
             out.total += conf.cpu_tuple * 0.5 * out.rows;
@@ -1219,7 +1263,8 @@ impl<'a> Coster<'a> {
         let by_index = r.looked_up;
         let memo = r.sname == "Memoize";
         // get_loop_count(): of the relations whose values it takes
-        let mut loops = l.cost.rows;
+        let lfull = l.full;
+        let mut loops = lfull;
         if by_index {
             let scan = if memo { &r.children[0] } else { &*r };
             let conds = if scan.sname == "Bitmap Heap Scan" { prop(&scan.children[0], "Index Cond") } else { prop(scan, "Index Cond") };
@@ -1227,7 +1272,7 @@ impl<'a> Coster<'a> {
             let rows = |i: usize| self.unified.iter().filter(|u| u.0.contains(&i)).map(|u| u.1).fold(self.est.rels[i].rows, f64::min);
             loops = from.iter().map(|i| rows(*i)).fold(f64::INFINITY, f64::min);
             if !loops.is_finite() {
-                loops = l.cost.rows;
+                loops = lfull;
             }
             loops = scan.loops.unwrap_or(loops);
         }
@@ -1257,7 +1302,7 @@ impl<'a> Coster<'a> {
         let rrels = self.visit(r, Some(&need), 0.0, outer.as_ref());
         let (lc, rc) = (l.cost, r.cost);
         // the conditions of the join, wherever they are checked
-        let mut inner_rows = rc.rows;
+        let mut inner_rows = r.full;
         let mut clauses: Vec<Node> = Vec::new();
         let mut unindexed = false;
         if let Some(o) = outer.as_ref().filter(|_| !r.lateral) {
@@ -1314,12 +1359,15 @@ impl<'a> Coster<'a> {
         // (outer, inner) as PostgreSQL calls them, and what is inside
         let est = &self.est;
         let (rows, semi) = match (join, unified) {
-            ("Semi" | "Anti", _) => (est.join_rows(&self.tables, join, lc.rows, inner_rows, &lrels, &rrels, &all, &ex.filter), Some((&rrels, inner_rows))),
-            ("Right Semi" | "Right Anti", _) => (est.join_rows(&self.tables, &join[6..], inner_rows, lc.rows, &rrels, &lrels, &all, &ex.filter), Some((&lrels, lc.rows))),
-            ("Inner", (_, Some(n))) => (est.join_rows(&self.tables, "Semi", lc.rows, n, &lrels, &rrels, &all, &[]), Some((&rrels, n))),
+            ("Semi" | "Anti", _) => (est.join_rows(&self.tables, join, lfull, inner_rows, &lrels, &rrels, &all, &ex.filter), Some((&rrels, inner_rows))),
+            ("Right Semi" | "Right Anti", _) => (est.join_rows(&self.tables, &join[6..], inner_rows, lfull, &rrels, &lrels, &all, &ex.filter), Some((&lrels, lfull))),
+            ("Inner", (_, Some(n))) => (est.join_rows(&self.tables, "Semi", lfull, n, &lrels, &rrels, &all, &[]), Some((&rrels, n))),
             ("Inner", (Some(n), _)) => (est.join_rows(&self.tables, "Semi", inner_rows, n, &rrels, &lrels, &all, &[]), Some((&lrels, n))),
-            _ => (est.join_rows(&self.tables, join, lc.rows, inner_rows, &lrels, &rrels, &all, &ex.filter), None),
+            _ => (est.join_rows(&self.tables, join, lfull, inner_rows, &lrels, &rrels, &all, &ex.filter), None),
         };
+        let full = rows;
+        let workers = ex.children[0].workers;
+        let rows = self.conf.part(rows, workers);
         let once = match join {
             "Full" => false,
             "Semi" | "Anti" => true,
@@ -1329,7 +1377,8 @@ impl<'a> Coster<'a> {
         let filter = self.exprs(rest.iter().copied()) + self.exprs(&ex.filter);
         let mut kept = None;
         let c = if ex.sname == "Hash Join" {
-            let (buckets, batches) = self.conf.hash_table(rc.rows, rc.width);
+            let conf = if ex.parallel > 0 { self.conf.hashed(ex.parallel) } else { self.conf.clone() };
+            let (buckets, batches) = conf.hash_table(rc.rows, rc.width);
             let (mut bucket, mut common, mut pass) = (1.0f64, 1.0f64, 1.0);
             // (RELATION_WAS_MADE_UNIQUE())
             let made = unified.1.map(|_| (1.0 / (buckets * batches), 1.0 / rc.rows.max(1.0)));
@@ -1351,7 +1400,7 @@ impl<'a> Coster<'a> {
             let pairs = clamp_row_est(pass * lc.rows * rc.rows);
             // (the Hash node has its input's costs, all of them at its start)
             let inner = Cost { startup: ex.children[1].children.first().map_or(rc.startup, |c| c.cost.startup), ..rc };
-            let (c, batches) = self.conf.hash_join(lc, inner, hash.len(), self.exprs(hash), filter, bucket, common, pairs, matched, join == "Anti", rows);
+            let (c, batches) = conf.hash_join(lc, inner, hash.len(), self.exprs(hash), filter, bucket, common, pairs, matched, join == "Anti", rows);
             ex.batches = batches;
             c
         } else if ex.sname == "Merge Join" {
@@ -1388,6 +1437,7 @@ impl<'a> Coster<'a> {
         if let Some(c) = kept {
             ex.children[1].cost = c;
         }
+        ex.full = full;
         ex.cost = self.project(c, target);
         lrels.union(&rrels).copied().collect()
     }

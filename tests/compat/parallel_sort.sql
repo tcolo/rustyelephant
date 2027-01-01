@@ -1,0 +1,36 @@
+-- workers sort by a column that is equal to one which no join gives
+set client_min_messages=error;
+
+create table p0(id int primary key, a int, b int, c text, d numeric) with (parallel_workers = 3);
+create table p1(id int, a int, b int, c text, d numeric) with (parallel_workers = 2);
+create table p2(id bigint, a int, b int, c text, d numeric) with (parallel_workers = 4);
+create table p3(id int, a int, b int, c text, d numeric);
+create table pp(id int, a int, b int, c text, d numeric) partition by range (id);
+create table pp1 partition of pp for values from (minvalue) to (1000) with (parallel_workers = 2);
+create table pp2 partition of pp for values from (1000) to (1100);
+create table pp3 partition of pp for values from (1100) to (5000) with (parallel_workers = 3);
+create table pp4 partition of pp default;
+create table hp(id int, a int, b int, c text, d numeric) partition by hash (a);
+create table hp0 partition of hp for values with (modulus 3, remainder 0) with (parallel_workers = 2);
+create table hp1 partition of hp for values with (modulus 3, remainder 1) with (parallel_workers = 2);
+create table hp2 partition of hp for values with (modulus 3, remainder 2) with (parallel_workers = 1);
+insert into p0 select i, nullif(i % 97, 5), i % 13, 'x' || i % 31, (i % 500) / 4.0 from generate_series(1, 6000) i;
+insert into p1 select i, nullif(i % 211, 7), nullif(i % 17, 3), case when i % 9 <> 0 then 'x' || i % 53 end, i % 70 from generate_series(1, 4000) i;
+insert into p2 select i * 2, i % 50, i, repeat('w', i % 90) || i % 7, null from generate_series(1, 3000) i;
+insert into p3 select i, i, i % 5, 'x' || i, i from generate_series(1, 300) i;
+insert into pp select i, i % 97, i % 11, 'x' || i % 40, i / 8.0 from generate_series(1, 5600) i;
+insert into hp select i, nullif(i % 101, 1), i % 7, 'x' || i % 40, i from generate_series(1, 4500) i;
+create index on p0(a); create index on p0(b, id); create index on p1(a, b); create index on p1(id);
+create index on p2(b); create index on pp(id); create index on pp(a, id); create index on hp(a);
+delete from p0 where id % 41 = 0; update p1 set b = b + 1 where id % 29 = 0; delete from p2 where id between 1000 and 1500;
+create or replace function f_safe(int) returns int language plpgsql parallel safe immutable as 'begin return $1 * 2 + 1; end';
+create or replace function f_sql(int, int) returns int language sql parallel safe stable as 'select coalesce($1, 0) + count(*)::int from p3 where b = $2 % 5';
+create or replace function f_unsafe(int) returns int language plpgsql as 'begin return $1 - 1; end';
+create or replace function f_restricted(int) returns int language plpgsql parallel restricted as 'begin return $1 + 7; end';
+create or replace function f_fails(int) returns int language plpgsql parallel safe as 'begin if $1 = 2999 then raise exception ''no %'', $1 using errcode = ''22023''; end if; return $1; end';
+analyze p0; analyze p1; analyze p2; analyze p3; analyze pp; analyze hp;
+set parallel_setup_cost=0;set parallel_tuple_cost=0;set min_parallel_table_scan_size=0;set min_parallel_index_scan_size=0;set max_parallel_workers_per_gather=4;set enable_memoize=off;set enable_seqscan=off;set parallel_tuple_cost=0.1;
+select round(stddev(t2.a), 5), count(t1.a), count(t2.a), md5(array_agg(t0.b order by t0.b, t0.id)::text) from p1 t0 join hp t1 on t1.id = t0.id join hp t2 on t2.id = t0.b where not exists (select 1 from p1 z where z.id = t2.b and z.b > 9);
+select array_agg(t0.b order by t0.b, t0.id) = (select array_agg(b order by b, id) from p1 where b in (select id from hp)) from p1 t0 join hp t1 on t1.id = t0.id join hp t2 on t2.id = t0.b;
+drop table p0, p1, p2, p3, pp, hp;
+drop function f_safe, f_sql, f_unsafe, f_restricted, f_fails;

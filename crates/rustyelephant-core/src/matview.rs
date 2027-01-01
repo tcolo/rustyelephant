@@ -187,7 +187,7 @@ fn refill(db: &Database, txn: &Txn, info: &SessionInfo, name: &str, owner: u32, 
         }
         let mut query = m.view.query.clone();
         let with = query.with.take();
-        let ins = InsertStmt { table: t.name.clone(), with, table_loc: Loc::NONE, alias: None, on_conflict: None, columns: vec![], column_locs: vec![], indirection: vec![], source: InsertSource::Select(Box::new(query)), returning: Default::default(), overriding: None };
+        let ins = InsertStmt { table: t.name.clone(), with, table_loc: Loc::NONE, alias: None, on_conflict: None, columns: vec![], column_locs: vec![], indirection: vec![], source: InsertSource::Select(Box::new(query)), returning: Default::default(), overriding: None, fills: true };
         let filling = Filling::new(t.oid);
         let r = crate::engine::run_checked(storage, txn, &cat, &own, &Statement::Insert(ins), ri)?;
         drop(filling);

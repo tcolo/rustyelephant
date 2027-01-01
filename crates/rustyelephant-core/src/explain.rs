@@ -179,15 +179,42 @@ pub struct Instr {
 pub struct Instrumentation {
     pub timing: bool,
     pub nodes: RefCell<HashMap<usize, Instr>>,
+    /// what each worker has counted, by its number
+    pub workers: RefCell<HashMap<usize, Vec<(u32, Instr)>>>,
 }
 
 impl Instrumentation {
+    pub fn new(timing: bool) -> Instrumentation {
+        Instrumentation { timing, nodes: Default::default(), workers: Default::default() }
+    }
+
+    /// ExecParallelRetrieveInstrumentation(): what a worker has counted. How
+    /// it has sorted and hashed stays apart, but for a hash table that they
+    /// share or have alike
+    pub fn worker(&self, n: u32, nodes: HashMap<usize, Instr>) {
+        for (key, i) in nodes {
+            let hash = if key % 8 == 3 { i.hash } else { [0; 3] };
+            self.add(key, Instr { sort: Default::default(), cache: [0; 5], hash, ..i });
+            let mut all = self.workers.borrow_mut();
+            let all = all.entry(key).or_default();
+            match all.iter_mut().find(|w| w.0 == n) {
+                Some((_, w)) => w.add(i),
+                None => all.push((n, i)),
+            }
+        }
+    }
+
     pub fn now(&self) -> Option<Instant> {
         self.timing.then(Instant::now)
     }
     pub fn add(&self, key: usize, i: Instr) {
-        let mut m = self.nodes.borrow_mut();
-        let e = m.entry(key).or_default();
+        self.nodes.borrow_mut().entry(key).or_default().add(i);
+    }
+}
+
+impl Instr {
+    fn add(&mut self, i: Instr) {
+        let e = self;
         e.loops += i.loops;
         e.rows += i.rows;
         e.fetched += i.fetched;
@@ -476,6 +503,14 @@ struct Ex {
     partitions: Option<u32>,
     /// the width of the columns that only find the rows to change
     junk: i32,
+    /// so many workers are planned: for this node, if it divides the work
+    /// among them, and for the rows that it gives (0: one process gives all)
+    parallel: u32,
+    workers: u32,
+    /// and how many rows all of them give
+    full: f64,
+    /// Parallel Append: how many parts are each run by one process
+    alone: usize,
 }
 
 impl Ex {
@@ -485,7 +520,9 @@ impl Ex {
     /// `exact`: which columns the node above wants
     /// `part`: below an Append of joins, whose tables are partitions
     fn show_columns(&mut self, exact: Option<&[usize]>, small: bool, part: bool) {
-        let kept = matches!(self.sname, "Hash" | "Sort" | "Incremental Sort" | "Materialize" | "Memoize");
+        // (create_gather_plan(): CP_EXACT_TLIST)
+        let gather = matches!(self.sname, "Gather" | "Gather Merge");
+        let kept = gather || matches!(self.sname, "Hash" | "Sort" | "Incremental Sort" | "Materialize" | "Memoize");
         let passes = kept || matches!(self.sname, "Limit" | "LockRows");
         if passes && self.children.len() == 1 && self.children[0].output.len() == self.output.len() {
             self.children[0].show_columns(exact, small || kept, part);
@@ -503,7 +540,7 @@ impl Ex {
             for c in &mut self.children {
                 let joins = matches!(self.sname, "Hash Join" | "Merge Join" | "Nested Loop");
                 // (create_append_plan(): CP_EXACT_TLIST)
-                let exact = matches!(self.sname, "Append" | "Merge Append") && c.tlist.is_some();
+                let exact = gather || (matches!(self.sname, "Append" | "Merge Append") && c.tlist.is_some());
                 c.show_columns(if joins || exact { None } else { wants.as_deref() }, exact, part);
             }
         }
@@ -539,6 +576,8 @@ type Env = Vec<Rc<Vec<Node>>>;
 
 struct Explainer<'a> {
     cat: &'a Catalog,
+    /// only the costs are wanted
+    estimating: bool,
     reg: &'a Registry,
     params: &'a [Datum],
     param_types: &'a [Option<DataType>],
@@ -720,7 +759,7 @@ fn part_rel(p: &Plan) -> Option<&Arc<Rel>> {
 impl<'a> Explainer<'a> {
     fn new(cat: &'a Catalog, reg: &'a Registry, params: &'a [Datum], param_types: &'a [Option<DataType>], verbose: bool) -> Explainer<'a> {
         Explainer {
-            cat,
+            estimating: false, cat,
             reg,
             params,
             param_types,
@@ -767,7 +806,7 @@ impl Explainer<'_> {
             (None, Datum::Array(a)) => DataType::Array(Box::new(DataType::from_oid(a.elem_oid).unwrap_or(DataType::Text))),
             _ => DataType::Text,
         };
-        Node::Const { ty: ty.oid(), typmod: -1, value: d.clone() }
+        Node::Const { ty: ty.oid(), typmod: -1, value: if self.estimating { crate::planner::looked_at(d) } else { d.clone() } }
     }
 
     /// The node an expression came from, over the columns `cols`
@@ -906,6 +945,13 @@ impl Explainer<'_> {
                 }
                 _ => None,
             });
+        }
+        // (for the estimates, what it is made of is enough)
+        if self.estimating
+            && matches!(e, BExpr::Func { .. } | BExpr::Cat { .. } | BExpr::JsonConv { .. } | BExpr::SqlJson { .. } | BExpr::UserFn { .. } | BExpr::Arith { .. } | BExpr::Neg { .. } | BExpr::Concat(..) | BExpr::ArrayCons { .. } | BExpr::Case { .. } | BExpr::Domain { .. } | BExpr::Field { .. } | BExpr::RowIsNull { .. })
+        {
+            let n = crate::planner::to_node(e, &|i| cols.get(i).and_then(|c| DataType::from_oid(expr_type(c))).unwrap_or(DataType::Text));
+            return n.map(&mut |x| if let Node::Var { index, levels_up: 0, .. } = x { cols.get(*index).cloned() } else { None });
         }
         // built by the binder or the optimizer itself
         let mut sub = |x: &BExpr| self.expr(x, cols, env);
@@ -1232,6 +1278,9 @@ impl Explainer<'_> {
                 if !a.order.is_empty() {
                     parts.sort_by_key(|p| place(p.oid));
                 }
+                if !a.places.is_empty() {
+                    parts.sort_by_key(|p| a.places.iter().position(|o| *o == p.oid));
+                }
                 for p in parts {
                     if let Some(r) = part_rel(&p.plan) {
                         self.parts.push(r.clone());
@@ -1267,6 +1316,7 @@ impl Explainer<'_> {
                 self.name_level(left, kept);
                 name(self, rel);
             }
+            Plan::Gather(g) => self.name_level(&g.input, kept),
             Plan::Filter { input, .. }
             | Plan::OneTimeFilter { input, .. }
             | Plan::Agg { input, .. }
@@ -1312,6 +1362,7 @@ impl Explainer<'_> {
                 exprs.extend(&j.qual);
                 below.extend([&j.left, &j.right.plan]);
             }
+            Plan::Gather(g) => below.push(&g.input),
             Plan::ValuesScan { rows } => exprs.extend(rows.iter().flatten()),
             Plan::SubqueryScan { query, .. } => below.push(&query.plan),
             Plan::WindowAgg { input, .. } | Plan::Unique { input, .. } | Plan::DistinctOn { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } | Plan::LockRows { input, .. } | Plan::Trim { input, .. } => below.push(input),
@@ -1533,6 +1584,7 @@ impl Explainer<'_> {
         let mut ex = Ex { target: Some(target), is_scan: true, ..Ex::new(name, p) };
         ex.columns(&out);
         ex.tlist = rel.tlist.as_ref().map(|t| t.to_vec());
+        ex.parallel = rel.parallel;
         ex.has_oid = rel.system && rel.cols.first().is_some_and(|c| c.0 == "oid");
         if tag == "Relation Name" && !rel.system && self.cat.scanned(&rel.name).is_some() {
             ex.table = Some(rel.name.clone());
@@ -1897,7 +1949,7 @@ impl Explainer<'_> {
                         out = o;
                     }
                 }
-                let mut ex = Ex { children, members: true, no_output: true, projects: false, ..Ex::new(append_name(a), p) };
+                let mut ex = Ex { children, members: true, no_output: true, projects: false, parallel: a.parallel, alone: a.alone, ..Ex::new(append_name(a), p) };
                 self.append_order(a, &mut ex, &out, env);
                 shown(ex, out)
             }
@@ -1910,7 +1962,7 @@ impl Explainer<'_> {
                         out = o;
                     }
                 }
-                let mut ex = Ex { children, members: true, projects: false, no_output: true, of_joins: true, ..Ex::new(append_name(a), p) };
+                let mut ex = Ex { children, members: true, projects: false, no_output: true, of_joins: true, parallel: a.parallel, alone: a.alone, ..Ex::new(append_name(a), p) };
                 self.append_order(a, &mut ex, &out, env);
                 shown(ex, out)
             }
@@ -1936,7 +1988,7 @@ impl Explainer<'_> {
                 };
                 let maps = Some(a.parts.iter().map(map).collect());
                 let vars = Some((first, self.vars.len() - first));
-                let mut ex = Ex { children, projects: false, maps, vars, tables, of_joins: true, ..Ex::new(append_name(a), p) };
+                let mut ex = Ex { children, projects: false, maps, vars, tables, of_joins: true, parallel: a.parallel, alone: a.alone, ..Ex::new(append_name(a), p) };
                 self.append_order(a, &mut ex, &out, env);
                 shown(ex, out)
             }
@@ -1960,7 +2012,7 @@ impl Explainer<'_> {
                 let base = self.vars.len();
                 self.vars.push((String::new(), "tableoid".into()));
                 out.push(Node::Var { index: base, levels_up: 0, ty: DataType::Oid });
-                let mut ex = Ex { children: parts, projects: false, ..Ex::new(append_name(a), p) };
+                let mut ex = Ex { children: parts, projects: false, parallel: a.parallel, alone: a.alone, ..Ex::new(append_name(a), p) };
                 ex.columns(&columns);
                 ex.table = Some(a.rel.name.clone());
                 ex.partitioned = !a.steps.is_empty();
@@ -1972,6 +2024,15 @@ impl Explainer<'_> {
                 shown(ex, out)
             }
             Plan::SeqScan { rel, .. } => self.scan(p, "Seq Scan", "Relation Name", rel),
+            Plan::Gather(g) => {
+                let (c, out) = self.child(&g.input, env);
+                let mut ex = Ex { children: vec![c], workers: g.workers, ..Ex::new(if g.merge.is_some() { "Gather Merge" } else { "Gather" }, p) };
+                ex.props.push(("Workers Planned", Prop::Text(g.workers.to_string())));
+                if g.single {
+                    ex.props.push(("Single Copy", Prop::Text("true".into())));
+                }
+                shown(ex, out)
+            }
             Plan::IndexScan { rel, index, order, only, .. } => {
                 let s = self.scan(p, "Index Scan", "Relation Name", rel);
                 let mut s = self.index_scan(p, index, s, vec![], vec![], vec![], vec![], (*order != ScanOrder::Table).then_some(*only), env);
@@ -2004,7 +2065,7 @@ impl Explainer<'_> {
                     r.iter().for_each(|e| drop(self.expr(e, &[], env)));
                 }
                 self.rtable += 1;
-                let (alias, out) = self.relation(&Rel { alias: "*VALUES*".into(), name: String::new(), system: false, cte: false, cols, barrier: false, pulled: 0, virt: None, keep: None, tlist: None, rule: false });
+                let (alias, out) = self.relation(&Rel { alias: "*VALUES*".into(), name: String::new(), system: false, cte: false, cols, barrier: false, pulled: 0, virt: None, keep: None, tlist: None, rule: false, parallel: 0 });
                 let mut ex = Ex { target: Some(Target { tag: None, name: None, schema: None, alias }), is_scan: true, count: Some(rows.len() as f64), ..Ex::new("Values Scan", p) };
                 ex.columns(&out);
                 self.take_subs(&mut ex);
@@ -2235,6 +2296,8 @@ impl Explainer<'_> {
                     }
                 } else {
                     ex.sname = "Hash Join";
+                    ex.parallel = if let Method::Hash(h) = method { h.parallel } else { 0 };
+                    let parallel = ex.parallel;
                     Self::join_name(&mut ex, "Hash", *join);
                     let conds = hash
                         .into_iter()
@@ -2247,7 +2310,7 @@ impl Explainer<'_> {
                     ex.props.push(("Hash Cond", Prop::Upper(conds)));
                     let output = r.output.iter().cloned().map(below).collect();
                     let table_size = if let Method::Hash(h) = method { (h.buckets, h.batches) } else { (1024, 1) };
-                    Ex { children: vec![r], output, derived: Some((node_key(p) + 3, node_key(p) + 3)), table_key: node_key(p) + 3, table_size, ..Ex::new("Hash", p) }
+                    Ex { children: vec![r], output, derived: Some((node_key(p) + 3, node_key(p) + 3)), table_key: node_key(p) + 3, table_size, parallel, ..Ex::new("Hash", p) }
                 };
                 if !rest.is_empty() {
                     let quals = rest.into_iter().map(|c| self.expr(c, &out, env)).collect();
@@ -2489,8 +2552,9 @@ impl Explainer<'_> {
                         v
                     })
                 });
-                ex.split = aggs.iter().map(|a| a.split).find(|s| *s != Split::Column).unwrap_or_default();
+                ex.split = aggs.iter().map(|a| a.split).find(|s| *s != Split::Column).unwrap_or(how.split);
                 let first = match ex.split {
+                    _ if ex.pname == "Group" => "",
                     Split::Partial => "Partial ",
                     Split::Final => "Finalize ",
                     _ => "",
@@ -3111,6 +3175,13 @@ impl Printer<'_> {
         ks.iter().map(|(n, o)| format!("{}{o}", self.expr(n, self.several || self.o.verbose))).collect()
     }
 
+    /// What each worker has counted of a node
+    fn worker_counts(&self, key: usize) -> Vec<(u32, Instr)> {
+        let mut all = self.instr.and_then(|i| i.workers.borrow().get(&key).cloned()).unwrap_or_default();
+        all.sort_by_key(|w| w.0);
+        all
+    }
+
     /// What the node did: loops, rows a loop, times, rows filtered out
     fn counts(&self, ex: &Ex) -> Option<(f64, f64, Duration, Duration, f64)> {
         let m = self.instr?.nodes.borrow();
@@ -3155,6 +3226,9 @@ impl Printer<'_> {
                 self.w.buf.push_str("->  ");
                 self.w.indent += 2;
             }
+            if ex.parallel > 0 {
+                self.w.buf.push_str("Parallel ");
+            }
             self.w.buf.push_str(&ex.pname);
             self.w.indent += 1;
         } else {
@@ -3178,7 +3252,7 @@ impl Printer<'_> {
             if let Some(n) = name {
                 self.w.text("Subplan Name", n);
             }
-            self.w.raw("Parallel Aware", "false");
+            self.w.raw("Parallel Aware", if ex.parallel > 0 { "true" } else { "false" });
             self.w.raw("Async Capable", "false");
         }
         if let Some(i) = &ex.index {
@@ -3242,6 +3316,7 @@ impl Printer<'_> {
             "Hash Join" => !on.hashjoin,
             "Merge Join" => !on.mergejoin,
             "Sort" => !on.sort,
+            "Gather Merge" => !on.gathermerge,
             _ => false,
         };
         if !text || disabled {
@@ -3302,6 +3377,17 @@ impl Printer<'_> {
                     }
                     self.w.close("Grouping Sets", false);
                 }
+                Prop::Text(s) if *label == "Workers Planned" => {
+                    self.w.raw(label, s);
+                    if self.o.analyze {
+                        let n = self.instr.and_then(|i| i.nodes.borrow().get(&ex.key).map(|i| i.hash[0])).unwrap_or(0);
+                        self.w.raw("Workers Launched", &n.to_string());
+                    }
+                    if !text && !ex.props.iter().any(|p| p.0 == "Single Copy") {
+                        self.w.raw("Single Copy", "false");
+                    }
+                }
+                Prop::Text(s) if *label == "Single Copy" => self.w.raw(label, s),
                 Prop::Text(s) => self.w.text(label, s),
                 Prop::List(l) => self.w.list(label, l),
                 Prop::Targets(what, l) => {
@@ -3357,6 +3443,14 @@ impl Printer<'_> {
                     self.w.text("Sort Method", &method);
                     self.w.raw("Sort Space Used", &used.to_string());
                     self.w.text("Sort Space Type", space);
+                }
+            }
+            if ex.sname == "Sort" {
+                for (n, i) in self.worker_counts(ex.key).into_iter().filter(|w| text && w.1.sort[0].groups > 0) {
+                    let i = i.sort[0];
+                    let (used, space) = if i.disk_peak > 0 { (i.disk_peak, "Disk") } else { (i.peak, "Memory") };
+                    self.w.spaces();
+                    self.w.buf.push_str(&format!("Worker {n}:  Sort Method: {}  {space}: {used}kB\n", i.names().join(", ")));
                 }
             } else if ex.sname == "Incremental Sort" {
                 for (i, label) in sort.iter().zip(["Full-sort", "Pre-sorted"]).filter(|i| i.0.groups > 0) {
@@ -3450,7 +3544,16 @@ impl Printer<'_> {
             self.w.spaces();
             let all: Vec<String> = hashed.iter().map(|(n, v, unit)| format!("{n}: {v}{unit}")).collect();
             self.w.buf.push_str(&format!("{}\n", all.join("  ")));
-        } else {
+        }
+        if text && self.o.analyze && matches!(ex.strategy, Some("Hashed" | "Mixed")) {
+            for (n, i) in self.worker_counts(ex.key).into_iter().filter(|w| w.1.hash[0] > 0) {
+                let [batches, bytes, disk] = i.hash;
+                self.w.spaces();
+                let more = if batches > 1 { format!("  Disk Usage: {disk}kB") } else { String::new() };
+                self.w.buf.push_str(&format!("Worker {n}:  Batches: {batches}  Memory Usage: {}kB{more}\n", bytes.div_ceil(1024)));
+            }
+        }
+        if !text {
             hashed.iter().for_each(|(n, v, _)| self.w.raw(n, v));
         }
         if !ex.filter.is_empty() {
@@ -3554,6 +3657,7 @@ pub fn set_op_swaps(cat: &Catalog, s: &crate::optimizer::Settings, p: &Plan) -> 
 fn estimated(cat: &Catalog, s: &crate::optimizer::Settings, p: &Plan, width: usize) -> (Ex, Vec<(crate::selfuncs::ColInfo, DataType)>) {
     let reg = Registry::default();
     let mut e = Explainer::new(cat, &reg, &[], &[], false);
+    e.estimating = true;
     e.incsort = s.enable.incsort;
     e.number(p);
     e.name_relations(p);

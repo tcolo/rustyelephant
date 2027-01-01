@@ -354,6 +354,10 @@ pub fn set_user_opers(o: std::sync::Arc<Vec<UserOper>>) {
     USER_OPERS.with(|u| *u.borrow_mut() = o);
 }
 
+pub fn user_procs() -> std::sync::Arc<Vec<UserProc>> {
+    USER_PROCS.with(|u| u.borrow().clone())
+}
+
 pub fn user_opers() -> std::sync::Arc<Vec<UserOper>> {
     USER_OPERS.with(|u| u.borrow().clone())
 }
