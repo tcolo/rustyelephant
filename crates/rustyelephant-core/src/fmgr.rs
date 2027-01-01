@@ -823,6 +823,8 @@ static CAT_TABLE: &[(&str, CatFunc, ArgMode)] = &[
     ("record_image_gt", C::RecordImage('>'), Declared),
     ("record_image_le", C::RecordImage('l'), Declared),
     ("record_image_ge", C::RecordImage('g'), Declared),
+    ("float8_combine", C::FloatCombine(3), Declared),
+    ("float8_regr_combine", C::FloatCombine(8), Declared),
     ("pg_table_size", C::RelationSize('r'), Declared),
     ("pg_relation_size", C::RelationSize('r'), Declared),
     ("pg_total_relation_size", C::RelationSize('a'), Declared),

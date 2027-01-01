@@ -602,6 +602,7 @@ fn one(e: &BExpr) -> Hazard {
             | CatFunc::GetIndexDef
             | CatFunc::GetConstraintDef
             | CatFunc::RecordImage(_)
+            | CatFunc::FloatCombine(_)
             | CatFunc::HasPrivilege(_) => Safe,
             _ => Unsafe,
         },

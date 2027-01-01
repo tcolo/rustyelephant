@@ -1358,25 +1358,11 @@ impl<'a> Binder<'a> {
                 check_sortable(&ty, true, o.expr.location())?;
             }
             order_idx.push(idx);
-            let desc = match &o.using {
-                None => o.desc,
-                Some((op, loc)) => {
-                    // addTargetToSortList(): the operator must be the "<" or
-                    // ">" of a btree operator family for the sort type
-                    let ty = if idx < cols.len() { cols[idx].ty.clone() } else { self.bind_expr(&o.expr)?.1 };
-                    let found = pgcat::parse_oper::oper(op, ty.oid(), ty.oid()).map_err(|e| errpos(e, loc.get()))?;
-                    match crate::opclasscmds::ordering(found.oid) {
-                        Some((desc, true)) => desc,
-                        Some(_) => return Err(errpos(PgError::new(code::FEATURE_NOT_SUPPORTED, "sorting by the comparison function of a user is not implemented yet"), loc.get())),
-                        None => {
-                            return Err(errpos(
-                                PgError::new(code::WRONG_OBJECT_TYPE, format!("operator {} is not a valid ordering operator", names::bare(op)))
-                                    .with_hint("Ordering operators must be \"<\" or \">\" members of btree operator families."),
-                                loc.get(),
-                            ));
-                        }
-                    }
-                }
+            let desc = if o.using.is_none() {
+                o.desc
+            } else {
+                let ty = if idx < cols.len() { cols[idx].ty.clone() } else { self.bind_expr(&o.expr)?.1 };
+                sort_desc(o, &ty)?
             };
             sort_keys.push(SortKey { expr: BExpr::Column(idx), desc, nulls_first: o.nulls_first.unwrap_or(desc) });
         }
@@ -1888,23 +1874,30 @@ impl<'a> Binder<'a> {
             self.scopes.push(scope);
             let mut keys = Vec::new();
             for o in &s.order_by {
-                let e = if let Expr::Literal(Literal::Integer(n), _) = &o.expr {
+                let (e, ty) = if let Expr::Literal(Literal::Integer(n), _) = &o.expr {
                     let n: usize = n.parse().unwrap_or(0);
                     if n == 0 || n > columns.len() {
                         self.scopes.pop();
                         return pg_err!(code::INVALID_COLUMN_REFERENCE, "ORDER BY position {n} is not in select list");
                     }
-                    BExpr::Column(n - 1)
+                    (BExpr::Column(n - 1), columns[n - 1].ty.clone())
                 } else {
                     match self.bind_expr(&o.expr) {
-                        Ok((e, _)) => e,
+                        Ok(e) => e,
                         Err(err) => {
                             self.scopes.pop();
                             return Err(err);
                         }
                     }
                 };
-                keys.push(SortKey { expr: e, desc: o.desc, nulls_first: o.nulls_first.unwrap_or(o.desc) });
+                let desc = match sort_desc(o, &ty) {
+                    Ok(d) => d,
+                    Err(err) => {
+                        self.scopes.pop();
+                        return Err(err);
+                    }
+                };
+                keys.push(SortKey { expr: e, desc, nulls_first: o.nulls_first.unwrap_or(desc) });
             }
             self.scopes.pop();
             plan = Plan::Sort { input: Box::new(plan), keys, presorted: 0, keep: None };
@@ -5177,6 +5170,19 @@ pub(crate) fn has_order(ty: &DataType) -> bool {
 }
 
 /// get_sort_group_operators(): json has no equality or ordering operator
+/// addTargetToSortList(): does it sort downwards? The operator of USING must
+/// be the "<" or ">" of a btree operator family for the sort type
+pub(crate) fn sort_desc(o: &ast::OrderItem, ty: &DataType) -> PgResult<bool> {
+    let Some((op, loc)) = &o.using else { return Ok(o.desc) };
+    let at = |e: PgError| errpos(e, loc.get());
+    match crate::opclasscmds::ordering(pgcat::parse_oper::oper(op, ty.oid(), ty.oid()).map_err(at)?.oid) {
+        Some((desc, true)) => Ok(desc),
+        Some(_) => Err(at(PgError::new(code::FEATURE_NOT_SUPPORTED, "sorting by the comparison function of another operator class is not implemented yet"))),
+        None => Err(at(PgError::new(code::WRONG_OBJECT_TYPE, format!("operator {} is not a valid ordering operator", names::bare(op)))
+            .with_hint("Ordering operators must be \"<\" or \">\" members of btree operator families."))),
+    }
+}
+
 pub(crate) fn check_sortable(ty: &DataType, ordering: bool, loc: Option<usize>) -> PgResult<()> {
     if has_order(ty) || !ordering && matches!(crate::pgtype::base_type(ty), t @ DataType::Basic(_) if type_is_hashable(&t)) {
         return Ok(());
@@ -6610,11 +6616,8 @@ impl Binder<'_> {
                 self.scope().win_forbid = Some("window definitions");
                 let mut order: Vec<SortKey> = Vec::new();
                 for o in &w.order_by {
-                    let (e, _) = self.bind_expr(&o.expr)?;
-                    let desc = match &o.using {
-                        Some((op, _)) => op == ">",
-                        None => o.desc,
-                    };
+                    let (e, ty) = self.bind_expr(&o.expr)?;
+                    let desc = sort_desc(o, &ty)?;
                     if !order.iter().any(|k| k.expr == e) {
                         order.push(SortKey { expr: e, desc, nulls_first: o.nulls_first.unwrap_or(desc) });
                     }

@@ -1929,7 +1929,15 @@ pub fn expr(e: BExpr, cat: &Catalog, s: &Settings) -> BExpr {
                 let info = RowInfo { desc: Default::default(), nullable: false, typ: 0 };
                 return BExpr::SubLink { kind: SubLinkKind::HashExists, plan: q.into(), test: Some(Box::new(BExpr::Row(keys, info))), negated };
             }
-            BExpr::SubLink { kind, plan: q, test: test.map(r), negated }
+            let test = test.map(r);
+            // subplan_is_hashable(), testexpr_is_hashable()
+            if kind == SubLinkKind::AnyTest
+                && !crate::analyze::is_correlated(&q)
+                && let Some(t) = test.as_deref().and_then(|t| looked_up(t, q.columns.len()))
+            {
+                return BExpr::SubLink { kind: SubLinkKind::Any, plan: q, test: Some(Box::new(t)), negated };
+            }
+            BExpr::SubLink { kind, plan: q, test, negated }
         }
         BExpr::Arith { op, ty, left, right } => BExpr::Arith { op, ty, left: r(left), right: r(right) },
         BExpr::Neg { ty, expr: x } => BExpr::Neg { ty, expr: r(x) },
@@ -1983,6 +1991,31 @@ pub fn expr(e: BExpr, cat: &Catalog, s: &Settings) -> BExpr {
         BExpr::Regex { expr: x, pattern, case_insensitive, negated } => BExpr::Regex { expr: r(x), pattern: r(pattern), case_insensitive, negated },
         other => other,
     }
+}
+
+/// The left sides, if the test on a subquery's row compares each of its
+/// columns with something
+fn looked_up(test: &BExpr, width: usize) -> Option<BExpr> {
+    let list = conjuncts(test);
+    if list.len() != width {
+        return None;
+    }
+    let mut keys = Vec::new();
+    for (k, c) in list.into_iter().enumerate() {
+        let BExpr::Cmp { op: CmpOp::Eq, left, right } = c else { return None };
+        // (from the body of a function: any other operator is one that cannot
+        // be hashed, or this would not be a test)
+        let mut inner = has_volatile(left) || !matches!(**left, BExpr::Cast { explicit: true, .. });
+        left.visit(&mut |x| inner |= matches!(x, BExpr::SubValue(_)));
+        if inner || **right != BExpr::SubValue(k) {
+            return None;
+        }
+        keys.push((**left).clone());
+    }
+    if width == 1 {
+        return keys.pop();
+    }
+    Some(BExpr::Row(keys, RowInfo { desc: Default::default(), nullable: false, typ: 0 }))
 }
 
 pub(crate) fn and_all(v: Vec<BExpr>) -> Option<BExpr> {
@@ -2177,10 +2210,33 @@ fn move_quals(p: Plan) -> Plan {
     }
 }
 
-/// Does it compare rows byte by byte?
+/// Does it compare rows byte by byte, or a column by the equality of another
+/// type that has the same form (grouping_check_operand())?
 pub(crate) fn by_image(e: &BExpr) -> bool {
+    fn other(e: &BExpr) -> bool {
+        let (mut e, mut found) = (e, false);
+        while let BExpr::Cast { expr, from, to, .. } = e {
+            let number = |t: &DataType| t.oid() == DataType::Int4.oid();
+            let string = |t: &DataType| matches!(t, DataType::Text | DataType::Varchar(_));
+            let object = |t: &DataType| t.oid() == 26 || t.typname().starts_with("reg");
+            let blank = |t: &DataType| t.oid() == 1042;
+            if number(from) && object(to) || object(from) && number(to) || string(from) && blank(to) {
+                found = true;
+            } else if !(object(from) && object(to) || string(from) && string(to)) {
+                return false;
+            }
+            e = expr;
+        }
+        found && matches!(e, BExpr::Column(_))
+    }
     let mut found = false;
-    e.visit(&mut |x| found |= matches!(x, BExpr::Cat { func: crate::syscat::CatFunc::RecordImage(_), .. }));
+    e.visit(&mut |x| {
+        found |= match x {
+            BExpr::Cat { func: crate::syscat::CatFunc::RecordImage(_), .. } => true,
+            BExpr::Cmp { left, right, .. } => other(left) || other(right),
+            _ => false,
+        }
+    });
     found
 }
 
@@ -2195,6 +2251,7 @@ fn push_into(p: Plan, quals: Vec<BExpr>) -> (Plan, Vec<BExpr>) {
     let groups = match &p {
         Plan::Unique { .. } | Plan::DistinctOn { .. } | Plan::WindowAgg { .. } | Plan::Agg { .. } => true,
         Plan::SetOp { op, all, .. } => *op != crate::ast::SetOp::Union || !all,
+        Plan::Project { input, .. } => matches!(**input, Plan::WindowAgg { .. }),
         _ => false,
     };
     let (finer, quals): (Vec<BExpr>, Vec<BExpr>) = quals.into_iter().partition(|q| groups && by_image(q));
@@ -2223,6 +2280,12 @@ fn push_into(p: Plan, quals: Vec<BExpr>) -> (Plan, Vec<BExpr>) {
         Plan::Unique { input, width } => {
             let (input, left) = push_into(*input, quals);
             (Plan::Unique { input: Box::new(input), width }, left)
+        }
+        Plan::DistinctOn { input, keys, sorted } => {
+            let (down, mut left): (Vec<BExpr>, Vec<BExpr>) = quals.into_iter().partition(|c| !has_volatile(c) && c.columns_used().is_some_and(|v| !v.is_empty() && v.iter().all(|i| keys.contains(i))));
+            let (input, more) = push_into(*input, down);
+            left.extend(more);
+            (Plan::DistinctOn { input: Box::new(input), keys, sorted }, left)
         }
         Plan::SetOp { op, all, left, right, by } => {
             let arm = |p: Plan| {

@@ -116,7 +116,7 @@ place of memory contexts. Behavior, SQLSTATEs and messages follow PostgreSQL.
 ## What works
 
 - **SQL:** SELECT with WHERE, GROUP BY, HAVING, ORDER BY (ordinals, aliases, NULLS FIRST/LAST, `USING <`/`>`), LIMIT/OFFSET/FETCH, DISTINCT and DISTINCT ON, `TABLE name`, and `WITH` / `WITH RECURSIVE` queries (with SEARCH and CYCLE).
-- **Joins:** INNER, LEFT, RIGHT, FULL and CROSS, with ON or USING (with PostgreSQL's merged USING columns), and NATURAL joins.
+- **Joins:** INNER, LEFT, RIGHT, FULL and CROSS, with ON or USING (with PostgreSQL's merged USING columns), and NATURAL joins, also nested without parentheses (`a LEFT JOIN b JOIN c ON ... ON ...`). A FULL JOIN works with any condition; PostgreSQL has an error for those that it can neither hash nor merge.
 - **Combining queries:** UNION, INTERSECT and EXCEPT (with ALL), and VALUES.
 - **Subqueries:** in FROM (including column aliases and the alias-less form allowed since PostgreSQL 16), scalar subqueries, IN, EXISTS and `op ANY/ALL (subquery)` with any comparison operator, including correlated ones.
 - **Expressions:** row constructors (`ROW(1, 'a')`, `(a, b)`) and row comparisons, CASE, CAST and `::`, BETWEEN [SYMMETRIC], IN, LIKE/ILIKE with ESCAPE, SIMILAR TO, the SQL forms of SUBSTRING, POSITION, OVERLAY and TRIM, `VARIADIC` arguments, IS [NOT] DISTINCT FROM, IS TRUE/UNKNOWN, three-valued logic, `E''` and `$$` strings, and `--` and nested `/* */` comments.
@@ -170,7 +170,7 @@ Different from PostgreSQL: when several generated columns depend on one that is 
 ## LATERAL, sets in the select list, and rows compared with subqueries
 
 - **LATERAL:** a subquery or function in FROM can use the items before it, with `CROSS JOIN`, `JOIN ... ON`, `LEFT JOIN` and a comma, in any nesting, in views and in the FROM and USING of UPDATE, DELETE and MERGE. References that are not allowed (from a RIGHT or FULL JOIN, or without the word LATERAL) fail with PostgreSQL's errors and hints. A simple LATERAL subquery becomes an ordinary join, so it can use a hash join or an index; the others run once for each row of the left side.
-- **Set-returning functions** can be anywhere in a select list, ORDER BY, GROUP BY and DISTINCT ON: `generate_series(1, 3) * 10`, `(jsonb_each(j)).key`, `f(unnest(a))`, also in `INSERT ... VALUES` with one row. Calls at the same depth run in lockstep, and those in the arguments of another one run first, as in PostgreSQL's ProjectSet. Where a set makes no sense (WHERE, CASE, COALESCE, aggregates, ...) the errors are PostgreSQL's.
+- **Set-returning functions** can be anywhere in a select list, ORDER BY, GROUP BY and DISTINCT ON: `generate_series(1, 3) * 10`, `(jsonb_each(j)).key`, `f(unnest(a))`, also in `INSERT ... VALUES` with one row. Calls at the same depth run in lockstep, and those in the arguments of another one run first, as in PostgreSQL's ProjectSet. In FROM, `ROWS FROM (f(...), g(...))` and `unnest(a, b)` put the rows of several functions side by side, with column definition lists and `WITH ORDINALITY`. Where a set makes no sense (WHERE, CASE, COALESCE, aggregates, ...) the errors are PostgreSQL's.
 - **Rows and subqueries:** `(a, b) IN (SELECT ...)`, `NOT IN`, `op ANY` and `op ALL` with any operator (`<`, `LIKE`, `~`, ...), and `(a, b) = (SELECT ...)`, with SQL's rules for NULLs. `IN` and `= ANY` look the rows up in a hash table when the subquery does not use the outer row.
 - **Plans:** LATERAL items take part in the choice of the join order. Conditions go into them, what they return is kept for rows with the same values (Memoize), and those that only select become part of the query. An `IN` over a subquery that reads the row is a semi-join, too.
 
@@ -352,7 +352,7 @@ A whole row (`RETURNING old`) in which every column is NULL is shown as NULL, no
 
 Different from PostgreSQL, or not yet:
 
-- **Not there:** base types with functions in C, `ALTER TYPE ... SET (...)`, the operators `*=`, `*<` and so on, and the rows of system tables as a type (`pg_class` as a column's type).
+- **Not there:** base types with functions in C, `ALTER TYPE ... SET (...)`, sorting and unique indexes with `record_image_ops`, and the rows of system tables as a type (`pg_class` as a column's type).
 - **One place in an enum** takes about 50 insertions with `BEFORE` or `AFTER` next to each other; then `ADD VALUE` there fails with an error. PostgreSQL renumbers the labels.
 - **Renaming an attribute** that a view or a table's CHECK constraint uses is refused. Domains' constraints follow it.
 - **Changing a type** that a table uses rewrites the values at once, so `ALTER TYPE ... ADD ATTRIBUTE` takes time on large tables. PostgreSQL leaves old values as they are.
@@ -739,6 +739,8 @@ The planner compares what the possible plans would cost, with PostgreSQL's formu
 - **Constants:** a subquery without FROM, or a VALUES list with one row, becomes part of the query. `USING (x)` or `COALESCE(a.x, b.x)` of a full join with a constant is looked up on both sides.
 - **An OR over several tables** also limits each of them, if every arm says something of it.
 - **Joins that change nothing** are left out: a left join of which nothing is read and that has a match at most, and a join of a table with itself by a unique key.
+- **Conditions above groups** go below `DISTINCT`, `PARTITION BY`, `UNION` and `GROUP BY` only if they cannot tell equal rows apart (PostgreSQL 19's rule): `*=` on a row, or a comparison as another type, stays above.
+- **Functions in FROM** that are immutable and have constant arguments are computed while the query is planned.
 - **Nested loops** look rows up in an index by `=`, by `<`, `>` and BETWEEN, or both. With **Memoize** they keep what they found, up to `hash_mem`, for later rows with the same values.
 - **Incremental sorts:** if the rows come in the order of the first keys, from an index, a sorted subquery or a join, only the groups with the same first keys are sorted. ORDER BY with LIMIT then stops early.
 - **GROUP BY, DISTINCT, DISTINCT ON and window functions** use rows in order, too, from an index or an (incremental) sort, if that costs less than a hash table. Their keys are taken in the order that helps most. Then one group is worked on at a time, and LIMIT stops early.

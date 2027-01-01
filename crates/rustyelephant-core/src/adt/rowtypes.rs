@@ -94,6 +94,16 @@ pub fn image_compare(a: &RecordVal, b: &RecordVal, equal: bool) -> PgResult<std:
             _ => return None,
         })
     }
+    // (NumericShort if it can be, or NumericLong)
+    fn number(n: &crate::numeric::Numeric) -> Vec<u8> {
+        let (weight, sign, scale, digits) = n.to_nbase();
+        let head: Vec<u16> = match sign {
+            0xC000.. => vec![sign],
+            _ if scale <= 0x3F && (-64..=63).contains(&weight) => vec![0x8000 | (if sign == 0 { 0 } else { 0x2000 }) | scale << 7 | (if weight < 0 { 0x40 } else { 0 }) | (weight as u16 & 0x3F)],
+            _ => vec![sign | scale, weight as u16],
+        };
+        head.into_iter().chain(digits.into_iter().map(|d| d as u16)).flat_map(u16::to_le_bytes).collect()
+    }
     if a.vals.len() != b.vals.len() && equal {
         return Err(PgError::new(code::DATATYPE_MISMATCH, "cannot compare record types with different numbers of columns"));
     }
@@ -110,6 +120,7 @@ pub fn image_compare(a: &RecordVal, b: &RecordVal, equal: bool) -> PgResult<std:
         let c = match (x, y) {
             _ if x.is_null() || y.is_null() => x.is_null().cmp(&y.is_null()),
             (Datum::Text(x), Datum::Text(y)) => x.as_bytes().cmp(y.as_bytes()),
+            (Datum::Numeric(x), Datum::Numeric(y)) => number(x).cmp(&number(y)),
             (x, y) => match (word(x), word(y)) {
                 (Some(x), Some(y)) => x.cmp(&y),
                 _ => bytes(x).cmp(&bytes(y)),

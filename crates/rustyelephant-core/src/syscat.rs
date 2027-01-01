@@ -3808,6 +3808,8 @@ pub enum CatFunc {
     /// pg_table_size and friends: page counts are not visible here
     /// record_image_eq() and the others: '=', 'n', '<', '>', 'l' and 'g'
     RecordImage(char),
+    /// float8_combine(), float8_regr_combine(), by the length of their state
+    FloatCombine(usize),
     /// of the relation ('r'), its indexes ('i') or all ('a')
     RelationSize(char),
     GinCleanPendingList,
@@ -4346,6 +4348,7 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
             }
             b(true)
         }
+        F::FloatCombine(n) => crate::node_agg::float_combine(&args[0], &args[1], n)?,
         F::RecordImage(op) => match (&args[0], &args[1]) {
             (Datum::Record(a), Datum::Record(c)) => {
                 let o = crate::adt::rowtypes::image_compare(a, c, matches!(op, '=' | 'n'))?;

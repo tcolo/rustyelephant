@@ -3797,9 +3797,27 @@ impl<'a> Parser<'a> {
         let mut names = None;
         if self.at_name()
             && let Ok(n) = self.function_name()
-            && end(self.peek())
         {
-            names = Some(n);
+            if end(self.peek()) {
+                names = Some(n);
+            } else if self.peek() == &Token::LParen && matches!(self.peek_at(1), Token::Word(_) | Token::QuotedIdent(_)) {
+                // (as GenericType takes them, which means nothing here)
+                let mut depth = 0;
+                loop {
+                    match self.next() {
+                        Token::LParen => depth += 1,
+                        Token::RParen => depth -= 1,
+                        Token::Eof => return Err(self.syntax_error()),
+                        _ => {}
+                    }
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                if end(self.peek()) {
+                    return Ok(DefArg::Type { names: Some(n.clone()), ty: TypeName { name: n, typmod: None, scale: None, loc: Loc::NONE }, setof: false });
+                }
+            }
         }
         self.i = start;
         let setof = self.eat_kw("setof");
