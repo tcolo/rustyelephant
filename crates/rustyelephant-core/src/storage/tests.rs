@@ -933,3 +933,251 @@ fn recovery_of_changes_after_a_drop() {
     drop(s);
     fs::remove_dir_all(&dir).unwrap();
 }
+
+/// What is wrong with a tree: keys out of order or outside the bounds of their
+/// page, pages that are too full, leaves at different depths, blocks that are
+/// used twice or that the map has wrong
+fn check_tree(s: &Storage, tree: TreeId) -> usize {
+    fn go(g: &mut Inner, tree: TreeId, pid: btree::PageId, lo: Option<Key>, hi: Option<Key>, blocks: &mut Vec<BlockNo>) -> (u16, usize) {
+        blocks.extend(g.bt.page(pid).block);
+        match g.bt.body(pid) {
+            Body::Leaf(items) => {
+                assert!(items.is_sorted_by(|a, b| codec::cmp_keys(&a.key, &b.key).is_lt()));
+                assert!(items.iter().all(|t| lo.as_ref().is_none_or(|k| codec::cmp_keys(k, &t.key).is_le()) && hi.as_ref().is_none_or(|k| codec::cmp_keys(&t.key, k).is_lt())));
+                assert!(!g.bt.overfull(pid));
+                (0, 1)
+            }
+            Body::Inner { level, keys, children } => {
+                let (level, keys, n) = (*level, keys.clone(), children.len());
+                assert_eq!(n, keys.len() + 1);
+                let mut leaves = 0;
+                for i in 0..n {
+                    let c = g.bt.child(tree, pid, i).unwrap();
+                    let (l, m) = go(g, tree, c, if i == 0 { lo.clone() } else { Some(keys[i - 1].clone()) }, keys.get(i).cloned().or(hi.clone()), blocks);
+                    assert_eq!(l + 1, level);
+                    leaves += m;
+                }
+                (level, leaves)
+            }
+        }
+    }
+    let mut g = s.lock();
+    let root = g.bt.root_page(tree).unwrap();
+    let mut blocks = vec![];
+    let (_, leaves) = go(&mut g, tree, root, None, None, &mut blocks);
+    let n = blocks.len();
+    let blocks: BTreeSet<BlockNo> = blocks.into_iter().collect();
+    assert_eq!(blocks.len(), n, "two pages have the same block");
+    let f = &g.bt.trees[&tree].file;
+    let used: BTreeSet<BlockNo> = f.used.iter().chain(&f.allocated).copied().filter(|b| !f.released.contains(b)).collect();
+    assert_eq!(blocks, used, "the blocks of the pages, and those that are used");
+    leaves
+}
+
+fn fill(s: &Storage, tree: TreeId, keys: impl Iterator<Item = i64>) {
+    let w = s.begin();
+    for i in keys {
+        assert_eq!(s.write(&w, tree, k(i), WriteMode::Insert, Some(row(i, &"f".repeat(80)))).unwrap(), Write::Done);
+    }
+    s.commit(w).unwrap();
+}
+
+fn delete(s: &Storage, tree: TreeId, keys: impl Iterator<Item = i64>) {
+    let w = s.begin();
+    for i in keys {
+        assert_eq!(s.write(&w, tree, k(i), WriteMode::Delete, None).unwrap(), Write::Done);
+    }
+    s.commit(w).unwrap();
+}
+
+fn tuples(s: &Storage, tree: TreeId) -> usize {
+    let mut n = 0;
+    s.lock().bt.for_each(tree, &mut |_| n += 1).unwrap();
+    n
+}
+
+#[test]
+fn deleted_rows_leave_without_vacuum() {
+    let s = mem();
+    setup(&s, 700);
+    fill(&s, 700, 0..20000);
+    let full = check_tree(&s, 700);
+    // an old snapshot keeps them
+    let old = s.begin();
+    delete(&s, 700, (0..20000).filter(|i| i % 50 != 0));
+    assert_eq!(tuples(&s, 700), 20000);
+    assert_eq!(s.scan(&old, 700).unwrap().len(), 20000);
+    s.commit(old).unwrap();
+    // they go with it
+    assert_eq!(tuples(&s, 700), 400);
+    assert!(check_tree(&s, 700) * 20 < full);
+    delete(&s, 700, (0..20000).filter(|i| i % 50 == 0));
+    assert_eq!((tuples(&s, 700), check_tree(&s, 700), s.stats().undo_records), (0, 1, 0));
+    assert_eq!(s.lock().bt.page_count(), 2, "one page for each tree");
+}
+
+#[test]
+fn rolled_back_over_a_deleted_row() {
+    let s = mem();
+    setup(&s, 701);
+    fill(&s, 701, 0..3);
+    let old = s.begin();
+    delete(&s, 701, 0..3);
+    // the rows have their turn while others hide them
+    let (a, b) = (s.begin(), s.begin());
+    s.write(&a, 701, k(0), WriteMode::Insert, Some(row(0, "a"))).unwrap();
+    s.write(&b, 701, k(1), WriteMode::Insert, Some(row(1, "b"))).unwrap();
+    s.commit(old).unwrap();
+    s.abort(a).unwrap();
+    s.commit(b).unwrap();
+    assert_eq!(tuples(&s, 701), 1);
+    let r = s.begin();
+    assert_eq!(values(&s, &r, 701), vec![(1, "b".into())]);
+    s.commit(r).unwrap();
+}
+
+#[test]
+fn rolled_back_inserts_leave_no_pages() {
+    let s = mem();
+    setup(&s, 702);
+    fill(&s, 702, 0..10);
+    let w = s.begin();
+    for i in 10..10000 {
+        s.write(&w, 702, k(i), WriteMode::Insert, Some(row(i, "x"))).unwrap();
+    }
+    s.abort(w).unwrap();
+    assert_eq!((tuples(&s, 702), check_tree(&s, 702)), (10, 1));
+}
+
+#[test]
+fn files_shrink_and_survive() {
+    let dir = tmpdir("shrink");
+    let open = || Storage::open(Some(&dir), Options { max_pages: 50, ..Options::default() }).unwrap();
+    let length = || fs::metadata(dir.join("trees/703.data")).unwrap().len() / btree::BLCKSZ as u64;
+    let s = open();
+    setup(&s, 703);
+    fill(&s, 703, 0..60000);
+    s.checkpoint().unwrap();
+    let full = length();
+    delete(&s, 703, (0..60000).filter(|i| i % 100 != 99));
+    for _ in 0..3 {
+        s.checkpoint().unwrap();
+    }
+    assert!(length() * 10 < full, "{} of {full} blocks are left", length());
+    check_tree(&s, 703);
+    drop(s);
+    let s = open();
+    let r = s.begin();
+    assert_eq!(s.scan(&r, 703).unwrap().len(), 600);
+    s.commit(r).unwrap();
+    // from the WAL, too
+    fill(&s, 703, 100000..110000);
+    delete(&s, 703, 100000..110000);
+    drop(s);
+    let s = open();
+    assert!(check_tree(&s, 703) < 30);
+    assert_eq!(tuples(&s, 703), 600);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn vacuum_full_fills_the_pages() {
+    let dir = tmpdir("full");
+    let s = Storage::open(Some(&dir), Options { max_pages: 50, ..Options::default() }).unwrap();
+    setup(&s, 704);
+    fill(&s, 704, 0..40000);
+    // half of every page: too much left to be merged
+    delete(&s, 704, (0..40000).filter(|i| i % 2 == 0));
+    s.checkpoint().unwrap();
+    let before = check_tree(&s, 704);
+    s.compact(&[704]).unwrap();
+    let after = check_tree(&s, 704);
+    assert!(after * 3 < before * 2, "{after} of {before} leaves");
+    let blocks = fs::metadata(dir.join("trees/704.data")).unwrap().len() / btree::BLCKSZ as u64;
+    assert!(blocks as usize <= after + after / 20 + 10, "{blocks} blocks for {after} leaves");
+    drop(s);
+    let s = Storage::open(Some(&dir), Options::default()).unwrap();
+    let r = s.begin();
+    assert_eq!(s.scan(&r, 704).unwrap().len(), 20000);
+    s.commit(r).unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Waves of inserts and deletes, rollbacks, old snapshots, checkpoints (some
+/// fail half-way), VACUUM FULL and crashes, with few pages in memory
+#[test]
+fn churn_against_a_model() {
+    for seed in 1..=6u64 {
+        let dir = tmpdir(&format!("churn{seed}"));
+        let mut x = seed * 7919;
+        let mut rnd = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        let open = || Storage::open(Some(&dir), Options { max_pages: 25, sync_commit: false, ..Options::default() }).unwrap();
+        let mut s = open();
+        setup(&s, 705);
+        let mut model: BTreeMap<i64, String> = BTreeMap::new();
+        let mut old: Option<(Txn, Vec<(i64, String)>)> = None;
+        for step in 0..250 {
+            match rnd(12) {
+                0 => s.checkpoint().unwrap(),
+                1 => {
+                    // no more blocks can be written from some point on
+                    FAIL_AFTER.set(Some(rnd(12) as u32));
+                    let r = s.checkpoint();
+                    let hit = FAIL_AFTER.take() == Some(u32::MAX);
+                    assert_eq!(r.is_err(), hit);
+                }
+                2 => s.compact(&[705]).unwrap(),
+                3 if old.is_none() => old = Some((s.begin(), model.clone().into_iter().collect())),
+                4 | 5 if old.is_some() => {
+                    let (t, seen) = old.take().unwrap();
+                    assert_eq!(values(&s, &t, 705), seen);
+                    s.commit(t).unwrap();
+                }
+                6 if step % 3 == 0 => {
+                    // (a crash)
+                    if let Some((t, _)) = old.take() {
+                        s.abort(t).unwrap();
+                    }
+                    drop(s);
+                    s = open();
+                }
+                _ => {
+                    let t = s.begin();
+                    let mut local = model.clone();
+                    let (from, n, kind) = (rnd(20000) as i64, rnd(1500) as i64, rnd(4));
+                    for i in from..from + n {
+                        let (mode, v) = match kind {
+                            0 | 1 => (WriteMode::Delete, None),
+                            2 => (WriteMode::Insert, Some(format!("{step}{}", "i".repeat(rnd(200) as usize)))),
+                            _ => (WriteMode::Update, Some("u".repeat(rnd(300) as usize))),
+                        };
+                        if s.write(&t, 705, k(i), mode, v.as_ref().map(|v| row(i, v))).unwrap() == Write::Done {
+                            if let Some(v) = v { local.insert(i, v) } else { local.remove(&i) };
+                        }
+                    }
+                    if rnd(4) == 0 {
+                        s.abort(t).unwrap();
+                    } else {
+                        s.commit(t).unwrap();
+                        model = local;
+                    }
+                }
+            }
+            check_tree(&s, 705);
+            let r = s.begin();
+            assert!(values(&s, &r, 705).into_iter().eq(model.clone()), "seed {seed}, step {step}");
+            s.commit(r).unwrap();
+            if old.is_none() {
+                assert_eq!(tuples(&s, 705), model.len(), "seed {seed}, step {step}");
+            }
+        }
+        drop(old.take().map(|(t, _)| s.abort(t)));
+        drop(s);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
