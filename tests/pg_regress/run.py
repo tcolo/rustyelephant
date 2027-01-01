@@ -396,6 +396,7 @@ def main():
                 if r:
                     why_counts[r] += 1
                     why_files[r].add(name)
+                    s["why"] = {r[:150]: 1}
             else:
                 groups = split_statements(read(src))
                 acts = align(groups, actual)
@@ -413,7 +414,7 @@ def main():
                 s["total"] = sum(c[k] for k in ("pass", "order", "fail", "lost"))
                 if c["skip"]:
                     s["unaligned"] = c["skip"]
-                exp = align(groups, read(p))
+                exp, why = align(groups, read(p)), collections.Counter()
                 with open(os.path.join(out, "results", name + ".fail"), "w", errors="surrogateescape") as f:
                     for g, k, x, y in zip(groups, v, exp, acts):
                         if k in ("fail", "order", "lost"):
@@ -424,6 +425,9 @@ def main():
                                 r = "(no error, but different output)"
                             why_counts[r] += 1
                             why_files[r].add(name)
+                            why[r[:150]] += 1
+                if why:
+                    s["why"] = dict(why.most_common())
             scores[name] = s
             t = s["total"] or 1
             print(f"{'ok  ' if exact else 'FAIL'} {name:32} {s['pass']:5}/{s['total']:<5} {100*s['pass']/t:5.1f}%"

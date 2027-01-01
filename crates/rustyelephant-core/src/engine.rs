@@ -8351,6 +8351,27 @@ fn constraint_cols(t: &Table, names: &[String]) -> PgResult<Vec<usize>> {
         .collect()
 }
 
+/// Who can go on with the table while it is altered
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum AlterLock {
+    /// ShareUpdateExclusiveLock: all but other changes of the definition
+    Writers,
+    /// ShareRowExclusiveLock: those who read or lock rows
+    Readers,
+    /// AccessExclusiveLock
+    Nobody,
+}
+
+/// AlterTableGetLockLevel(). Who writes while a constraint is validated
+/// checks the new rows: it was there, NOT VALID, before
+fn alter_lock_level(a: &AlterAction) -> AlterLock {
+    match a {
+        AlterAction::ValidateConstraint { .. } | AlterAction::SetStatistics { .. } | AlterAction::SetColumnOptions { .. } => AlterLock::Writers,
+        AlterAction::EnableTrigger { .. } | AlterAction::AddConstraint(TableConstraint { fk: Some(_), .. }) => AlterLock::Readers,
+        _ => AlterLock::Nobody,
+    }
+}
+
 pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, a: &AlterTableStmt) -> PgResult<ExecResult> {
     let Some(old) = cat.tables.get(&a.table) else {
         if let Some(s) = cat.sequences.get(&a.table) {
@@ -8390,13 +8411,10 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
         }
         return Err(cat.missing(&a.table));
     };
-    // ALTER TABLE takes an exclusive lock: wait for running writers, block new ones
-    // (AlterTableGetLockLevel(): foreign keys and triggers leave rows alone)
-    let shared = |a: &AlterAction| matches!(a, AlterAction::EnableTrigger { .. } | AlterAction::ValidateConstraint { .. } | AlterAction::AddConstraint(TableConstraint { fk: Some(_), .. }));
-    if a.actions.iter().all(shared) {
-        storage.mark_ddl_shared(txn, old.oid)?;
-    } else {
-        storage.mark_ddl(txn, old.oid)?;
+    match a.actions.iter().map(alter_lock_level).max() {
+        Some(AlterLock::Writers) => storage.mark_ddl_beside_writers(txn, old.oid)?,
+        Some(AlterLock::Readers) => storage.mark_ddl_shared(txn, old.oid)?,
+        _ => storage.mark_ddl(txn, old.oid)?,
     }
     match a.actions.as_slice() {
         [AlterAction::RenameTable { to }] => {

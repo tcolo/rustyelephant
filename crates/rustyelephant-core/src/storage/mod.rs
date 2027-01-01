@@ -2071,6 +2071,12 @@ impl Storage {
         self.ddl_lock(txn, table, LockMode::ShareRowExclusive)
     }
 
+    /// The same for changes that leave the rows and what is done with them
+    /// alone: others may write, too
+    pub fn mark_ddl_beside_writers(&self, txn: &Txn, table: TreeId) -> PgResult<()> {
+        self.ddl_lock(txn, table, LockMode::ShareUpdateExclusive)
+    }
+
     /// CREATE INDEX: a ShareLock, but only one at a time
     pub fn mark_ddl_index(&self, txn: &Txn, table: TreeId) -> PgResult<()> {
         self.ddl_lock(txn, table, LockMode::Share)
@@ -2089,7 +2095,9 @@ impl Storage {
         if mode == LockMode::Share {
             g.take_lock(txn, LockTarget::NewIndex(table), LockMode::Exclusive, false)?;
         }
-        if !txn.done.borrow().ddl.contains(&table) {
+        // (what others write meanwhile is right under both definitions, so
+        // neither side has to give up when it commits)
+        if mode != LockMode::ShareUpdateExclusive && !txn.done.borrow().ddl.contains(&table) {
             txn.done.borrow_mut().ddl.push(table);
         }
         // Lock held, no writers running: a fresh snapshot sees every row the

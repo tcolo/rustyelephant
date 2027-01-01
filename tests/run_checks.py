@@ -13,7 +13,7 @@ programs of PostgreSQL 19 (--pg, or pg_config's on the PATH) and
 `pip install "psycopg[binary]" sqlalchemy psutil`. What a check prints is in
 OUT/<check>.log, and so are the logs of the servers.
 """
-import argparse, os, shutil, signal, socket, subprocess, sys, tempfile, time
+import argparse, difflib, os, re, shutil, signal, socket, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -42,7 +42,7 @@ DRIVER = {
 # without a PostgreSQL to compare with
 ALONE = {
     "cancel_check": [O], "connection_check": [O], "ddl_race_check": [O], "concurrent_dml_check": [O], "deep_query_check": [O],
-    "temporal_race": [O, "1"], "gin_race": ["race", O, "1"], "toast_race": ["race", O, "1"], "tsearch_race": ["race", O, "1"],
+    "temporal_race": [O, "1"], "validate_race": [O, "1"], "gin_race": ["race", O, "1"], "toast_race": ["race", O, "1"], "tsearch_race": ["race", O, "1"],
     "autoanalyze_check": [BIN], "restart_check": [BIN], "role_check": [BIN], "memory_check": [BIN], "stream_check": [BIN],
     "crash_and_concurrency": [BIN],
 }
@@ -231,6 +231,11 @@ def main():
                 failed.append(name)
                 with open(os.path.join(r.out, f"{name}.log"), encoding="utf-8", errors="replace") as f:
                     print("".join("    " + l for l in f.readlines()[-40:]), flush=True)
+                # ("seed 1: DIFFERENT, see diff A B")
+                with open(os.path.join(r.out, f"{name}.log"), encoding="utf-8", errors="replace") as f:
+                    for m in re.findall(r"see diff (\S+) (\S+)", f.read())[:2]:
+                        a, b = (open(x, encoding="utf-8", errors="replace").read().split("\n") for x in m)
+                        print("".join(f"    {l}\n" for l in list(difflib.unified_diff(a, b, *m, n=1, lineterm=""))[:60]), flush=True)
                 for d in (name,) if name in ("compat", "dump") else ():
                     for diff in sorted(f for f in os.listdir(os.path.join(r.out, d)) if f.endswith(".diff")):
                         with open(os.path.join(r.out, d, diff), encoding="utf-8", errors="replace") as f:

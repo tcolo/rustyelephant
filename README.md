@@ -142,7 +142,7 @@ place of memory contexts. Behavior, SQLSTATEs and messages follow PostgreSQL.
 - **How checks run:** as in ri_triggers.c, they fire at the end of each statement. Cascades recurse through other foreign keys, NO ACTION re-checks that the old key has really gone, and the integer and float families compare across their types. Errors come from inside the cascaded statement, with PostgreSQL's `SQL statement "UPDATE ONLY ..."` context.
 - **Concurrency:** as RI_FKey_check does, a new reference takes a KEY SHARE lock on the referenced key, so a concurrent delete or key change waits (other updates of the row go on). Checks and actions on the referenced side look at the latest committed rows, not the transaction's snapshot. Adding a foreign key locks the referenced table.
 - **Deferral:** DEFERRABLE / INITIALLY DEFERRED foreign keys and `SET CONSTRAINTS ALL | names DEFERRED | IMMEDIATE`. Deferred checks run at COMMIT (or at statement end in autocommit), and savepoints roll back the checks queued after them.
-- **ALTER TABLE:** `ADD CHECK` / `ADD FOREIGN KEY` check the existing rows unless NOT VALID, and `VALIDATE CONSTRAINT` checks them later (others can read the table meanwhile, but writers wait, which PostgreSQL does not make them do). `DROP` / `RENAME CONSTRAINT` work on these constraints. Renaming a table or column updates the CHECK expressions and the foreign keys of other tables. Dropping a column drops the constraints on it. DROP TABLE, DROP COLUMN and DROP CONSTRAINT refuse to break other tables' foreign keys without CASCADE, and with it drop them with PostgreSQL's notices. TRUNCATE requires the referencing tables too, or CASCADE.
+- **ALTER TABLE:** `ADD CHECK` / `ADD FOREIGN KEY` check the existing rows unless NOT VALID, and `VALIDATE CONSTRAINT` checks them later (others can read and write the table meanwhile). `DROP` / `RENAME CONSTRAINT` work on these constraints. Renaming a table or column updates the CHECK expressions and the foreign keys of other tables. Dropping a column drops the constraints on it. DROP TABLE, DROP COLUMN and DROP CONSTRAINT refuse to break other tables' foreign keys without CASCADE, and with it drop them with PostgreSQL's notices. TRUNCATE requires the referencing tables too, or CASCADE.
 - **Catalogs:** `pg_constraint` (`contype` c and f with conkey, confkey, confrelid, the action and match codes, deferrability, validation and enforcement), `pg_get_constraintdef()`, psql's "Check constraints", "Foreign-key constraints" and "Referenced by" sections, and `information_schema.table_constraints`, `check_constraints`, `referential_constraints`, `key_column_usage` and `constraint_column_usage`. SQLAlchemy reflects them as it does from PostgreSQL.
 
 ## Sequences and identity columns
@@ -1048,7 +1048,7 @@ tests/dump/run.sh                           # pg_dump / pg_restore round trip in
 ```
 
 `tests/pg_regress` holds PostgreSQL 19.0's regression and isolation suites, scored per
-statement against a baseline; see [its README](tests/pg_regress/README.md).
+statement against a baseline; see [the current results](tests/pg_regress/RESULTS.md) and [its README](tests/pg_regress/README.md).
 
 The storage script kills the server with `kill -9` in the middle of work. It
 checks recovery, row locks, serialization failures, deadlocks, isolation,
