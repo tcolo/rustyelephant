@@ -260,6 +260,8 @@ alter type cplx drop attribute zz;
 alter type cplx drop attribute zz cascade;
 \dD dcx
 select (-1)::dcx;
+-- (with two users of the type, PostgreSQL names whichever it finds first)
+drop table ad;
 create table tck (c cplx check ((c).i > 1));
 alter type cplx add attribute n int;
 alter type cplx drop attribute i;
