@@ -9,7 +9,7 @@ to find what a scan of the table finds.
 """
 import random, sys, threading, time
 import psycopg
-from settled import settled
+from settled import settled, stuck
 
 T = """create table x(id int primary key, k text, n int, live boolean);
 insert into x values (1, 'One', 1, true), (2, 'Two', 2, false), (3, 'Three', 1, false);
@@ -70,7 +70,7 @@ class Sess:
         if self.t:
             self.t.join(10)
             if self.t.is_alive():
-                raise RuntimeError("stuck")
+                raise stuck(self.k)
 
 
 def scenario(port, steps):

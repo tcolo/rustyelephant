@@ -19,3 +19,14 @@ def settled(session, thread, least):
             break
         thread.join(0.02)
     return not thread.is_alive()
+
+
+def stuck(session):
+    """The error for a statement that does not end, after a look at what the
+    sessions of the server do"""
+    port = session.info.port
+    with psycopg.connect(host="127.0.0.1", port=port, user="postgres", dbname="postgres", autocommit=True) as k:
+        print(f"stuck on port {port}: session {session.info.backend_pid}")
+        for r in k.execute("select pid, state, wait_event_type, wait_event, pg_blocking_pids(pid), left(query, 100) from pg_stat_activity where state is not null and pid <> pg_backend_pid()"):
+            print("  ", *r, sep=" | ")
+    return RuntimeError("stuck")

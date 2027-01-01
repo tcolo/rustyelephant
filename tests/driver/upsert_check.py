@@ -11,7 +11,7 @@ implements; single statements run at the default level.
 """
 import random, sys, threading, time
 import psycopg
-from settled import settled
+from settled import settled, stuck
 
 T = "create table u(id int primary key, k text unique, n int); insert into u values (1, 'one', 0)"
 UP = "insert into u values (%d, %s, 1) on conflict (id) do update set n = u.n + 1 returning id, n"
@@ -65,7 +65,7 @@ class Sess:
         if self.t:
             self.t.join(10)
             if self.t.is_alive():
-                raise RuntimeError("stuck")
+                raise stuck(self.k)
 
 
 def reset(port, setup):

@@ -8,7 +8,7 @@ amounts between accounts and count; nothing may be lost.
 """
 import random, sys, threading, time
 import psycopg
-from settled import settled
+from settled import settled, stuck
 
 T = ("create table t(id int primary key, k text unique, n int); insert into t values (1, 'one', 10), (2, 'two', 20), (3, 'three', 30);"
      "create table p(id int primary key); insert into p values (1); create table c(id int primary key, pid int references p deferrable)")
@@ -67,10 +67,12 @@ class Sess:
             self.k.execute("begin isolation level repeatable read")
         elif who != "z":
             self.k.execute("begin")
-        self.t, self.out = None, None
+        self.t, self.out, self.victim = None, None, False
 
     def run(self, sql):
         self.join()
+        # (nobody may have looked at that one yet)
+        self.victim |= self.out == "40P01"
         self.out = None
 
         def go():
@@ -87,7 +89,7 @@ class Sess:
         if self.t:
             self.t.join(10)
             if self.t.is_alive():
-                raise RuntimeError("stuck")
+                raise stuck(self.k)
 
 
 def reset(port, setup):
@@ -118,15 +120,17 @@ def scenario(port, steps):
                     waiting.remove(w)
     except RuntimeError as e:
         log.append(("", str(e)))
+    if victims := sum(s.victim or s.out == "40P01" for s in ss.values()):
+        log.append(("victims", victims))
     for s in ss.values():
         s.k.close()
     with connect(port) as k:
         return log, [k.execute(f"select * from {t} order by 1").fetchall() for t in "tpc"]
 
 
-def deadlock_free(log):
-    """which side is the victim is not defined"""
-    return sorted(str(x[-1]) for x in log if x[-1] != "waits")
+def deadlock_found(log):
+    """which side is the victim is not defined, nor when"""
+    return ("victims", 1) in log and ("", "stuck") not in log
 
 
 def stress(port, secs=5, threads=8):
@@ -231,7 +235,7 @@ REF, NEW = int(sys.argv[1]), int(sys.argv[2])
 bad = 0
 for name, steps in S:
     ref, new = scenario(REF, steps), scenario(NEW, steps)
-    ok = ref == new or (name == "deadlock" and deadlock_free(ref[0]) == deadlock_free(new[0]))
+    ok = ref == new or (name == "deadlock" and deadlock_found(ref[0]) and deadlock_found(new[0]) and ref[1] == new[1])
     bad += not ok
     print("ok   " if ok else "DIFF ", name, "" if ok else f"\n   ref: {ref}\n   new: {new}")
 did, n, total, off, errs = stress(NEW)

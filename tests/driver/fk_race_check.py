@@ -9,7 +9,7 @@ Sessions run at repeatable read, the level rustyelephant implements.
 """
 import random, sys, threading, time
 import psycopg
-from settled import settled
+from settled import settled, stuck
 
 T = "create table p(id int primary key, u int unique, note text); insert into p values (1,10,'x'),(2,20,'y'); "
 C = T + "create table c(id int primary key, pid int references p {act}); "
@@ -89,7 +89,7 @@ class Sess:
         if self.t:
             self.t.join(10)
             if self.t.is_alive():
-                raise RuntimeError("stuck")
+                raise stuck(self.k)
 
 
 def scenario(port, setup, steps):
@@ -152,9 +152,9 @@ def stress(port, act, secs=4, threads=8):
     ts = [threading.Thread(target=work, args=(i,), daemon=True) for i in range(threads)] + [threading.Thread(target=watch, daemon=True)]
     [t.start() for t in ts]
     [t.join(secs + 20) for t in ts]
-    stuck = sum(t.is_alive() for t in ts)
-    if stuck:
-        return f"{stuck} sessions stuck", 1
+    alive = sum(t.is_alive() for t in ts)
+    if alive:
+        return f"{alive} sessions stuck", 1
     with connect(port, autocommit=True) as k:
         orphans = max(seen[0], k.execute(find).fetchone()[0])
     odd = errs - {"23503", "23505", "40001", "40P01", "23001", "25P02"}

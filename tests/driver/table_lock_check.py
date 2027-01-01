@@ -8,6 +8,7 @@ the locks to protect a counter, and nothing may be lost.
 """
 import itertools, random, sys, threading, time
 import psycopg
+from settled import stuck
 
 T = "create table t(id int primary key, n int); insert into t values (1, 0), (2, 0); create table o(id int primary key, t int references t); create view v as select * from t"
 MODES = ["access share", "row share", "row exclusive", "share update exclusive", "share", "share row exclusive", "exclusive", "access exclusive"]
@@ -99,7 +100,7 @@ class Sess:
         if self.t:
             self.t.join(10)
             if self.t.is_alive():
-                raise RuntimeError("stuck")
+                raise stuck(self.k)
 
 
 def waits(k, s):
