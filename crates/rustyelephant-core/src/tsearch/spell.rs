@@ -5,6 +5,7 @@
 //! Portions Copyright (c) 1994, Regents of the University of California
 
 use super::files::{is_space, open, CONFIG_FILE_ERROR};
+use crate::adt::ctype::is_alpha;
 use crate::adt::regexp::{re_match, REG_ADVANCED};
 use crate::error::{PgError, PgResult};
 use std::cmp::Ordering;
@@ -48,14 +49,14 @@ impl Regis {
         let mut nodes: Vec<(bool, String)> = vec![];
         let mut it = s.chars();
         while let Some(c) = it.next() {
-            if c.is_alphabetic() {
+            if is_alpha(c) {
                 nodes.push((false, c.to_string()));
             } else if c == '[' {
                 let mut node = (false, String::new());
                 loop {
                     match it.next()? {
                         '^' if !node.0 && node.1.is_empty() => node.0 = true,
-                        c if c.is_alphabetic() => node.1.push(c),
+                        c if is_alpha(c) => node.1.push(c),
                         ']' if node.0 || !node.1.is_empty() => break,
                         _ => return None,
                     }
@@ -189,7 +190,7 @@ fn old_rule(s: &str) -> PgResult<Option<(String, String, String)>> {
     let (mut mask, mut find, mut repl) = (String::new(), String::new(), String::new());
     let mut at = At::WaitMask;
     for c in s.chars() {
-        let alpha = c.is_alphabetic();
+        let alpha = is_alpha(c);
         match at {
             At::WaitMask if c == '#' => return Ok(None),
             At::WaitMask if !is_space(c) => {

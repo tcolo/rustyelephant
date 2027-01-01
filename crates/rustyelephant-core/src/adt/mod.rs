@@ -2,6 +2,7 @@
 
 pub mod basic;
 pub mod bytea;
+pub mod ctype;
 pub mod datetime;
 pub mod float;
 pub mod tznames;

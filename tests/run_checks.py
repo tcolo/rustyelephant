@@ -13,7 +13,7 @@ programs of PostgreSQL 19 (--pg, or pg_config's on the PATH) and
 `pip install "psycopg[binary]" sqlalchemy psutil`. What a check prints is in
 OUT/<check>.log, and so are the logs of the servers.
 """
-import argparse, os, shutil, signal, socket, subprocess, sys, tempfile, time
+import argparse, difflib, os, re, shutil, signal, socket, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -42,7 +42,7 @@ DRIVER = {
 # without a PostgreSQL to compare with
 ALONE = {
     "cancel_check": [O], "connection_check": [O], "ddl_race_check": [O], "concurrent_dml_check": [O], "deep_query_check": [O],
-    "temporal_race": [O, "1"], "gin_race": ["race", O, "1"], "toast_race": ["race", O, "1"], "tsearch_race": ["race", O, "1"],
+    "temporal_race": [O, "1"], "validate_race": [O, "1"], "gin_race": ["race", O, "1"], "toast_race": ["race", O, "1"], "tsearch_race": ["race", O, "1"],
     "autoanalyze_check": [BIN], "restart_check": [BIN], "role_check": [BIN], "memory_check": [BIN], "stream_check": [BIN],
     "crash_and_concurrency": [BIN],
 }
@@ -130,6 +130,17 @@ class Runner:
         shutil.copy(os.path.join(os.path.dirname(data), "log"), os.path.join(self.out, f"{name}.postgresql.log"))
         shutil.rmtree(os.path.dirname(data), ignore_errors=True)
 
+    def activity(self, port, log):
+        """what the sessions of a server do while a check hangs, into its log"""
+        q = "select pid, state, wait_event_type, wait_event, pg_blocking_pids(pid), now() - state_change as since, left(query, 200) as query from pg_stat_activity where pid <> pg_backend_pid() and state is not null"
+        log.write(f"\nno end: the sessions of port {port}\n")
+        log.flush()
+        try:
+            subprocess.run([self.pg("psql"), "-X", "-h", "127.0.0.1", "-p", str(port), "-U", "postgres", "-c", q], stdout=log, stderr=log, env={**self.env, "PGCONNECT_TIMEOUT": "10"}, timeout=30)
+        except subprocess.TimeoutExpired:
+            log.write("no answer\n")
+            log.flush()
+
     def check(self, name):
         """the exit status of the check, or what kept it from having one"""
         a, env, limit = self.a, dict(self.env), a_limit(name, self.a.timeout)
@@ -165,6 +176,9 @@ class Runner:
                 try:
                     status = p.wait(limit)
                 except subprocess.TimeoutExpired:
+                    for port, there in ((REF, ref), (OURS, server)):
+                        if there:
+                            self.activity(port, log)
                     if WINDOWS:
                         subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], stdout=subprocess.DEVNULL)
                     else:
@@ -231,6 +245,11 @@ def main():
                 failed.append(name)
                 with open(os.path.join(r.out, f"{name}.log"), encoding="utf-8", errors="replace") as f:
                     print("".join("    " + l for l in f.readlines()[-40:]), flush=True)
+                # ("seed 1: DIFFERENT, see diff A B")
+                with open(os.path.join(r.out, f"{name}.log"), encoding="utf-8", errors="replace") as f:
+                    for m in re.findall(r"see diff (\S+) (\S+)", f.read())[:2]:
+                        a, b = (open(x, encoding="utf-8", errors="replace").read().split("\n") for x in m)
+                        print("".join(f"    {l}\n" for l in list(difflib.unified_diff(a, b, *m, n=1, lineterm=""))[:60]), flush=True)
                 for d in (name,) if name in ("compat", "dump") else ():
                     for diff in sorted(f for f in os.listdir(os.path.join(r.out, d)) if f.endswith(".diff")):
                         with open(os.path.join(r.out, d, diff), encoding="utf-8", errors="replace") as f:

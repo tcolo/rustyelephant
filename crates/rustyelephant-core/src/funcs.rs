@@ -32,7 +32,7 @@ pub fn initcap(s: &str) -> String {
     let mut prev_alnum = false;
     for c in s.chars() {
         if prev_alnum { out.extend(c.to_lowercase()) } else { out.extend(c.to_uppercase()) }
-        prev_alnum = c.is_alphanumeric();
+        prev_alnum = crate::adt::ctype::is_alnum(c);
     }
     out
 }

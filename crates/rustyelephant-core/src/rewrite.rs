@@ -964,7 +964,9 @@ pub fn map_lateral(p: &Plan, limit: usize, f: &dyn Fn(usize) -> BExpr) -> Plan {
 /// Where the columns that LATERAL items read are numbered from, in a plan
 /// that the join planner has not found a place for yet. Such a reference is
 /// one to the query above, as it will be when the item runs below a join
-const MARK: usize = 1 << 40;
+/// (in WebAssembly usize has 32 bits: room for 16 million columns, and for 255
+/// planners within each other)
+const MARK: usize = 1 << if usize::BITS == 64 { 40 } else { 24 };
 
 /// The column that a reference is marked with. (Those of a planner further
 /// out have a higher number, see hide_marks())

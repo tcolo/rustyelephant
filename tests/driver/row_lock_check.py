@@ -9,7 +9,7 @@ done twice, and nothing lost.
 """
 import itertools, random, sys, threading, time
 import psycopg
-from settled import settled
+from settled import settled, stuck
 
 T = "create table u(id int primary key, k text unique, n int); insert into u values (1, 'one', 0), (2, 'two', 0), (3, 'three', 0); create table nk(x int, y text); insert into nk values (1, 'a'), (2, 'b'); create table r(id int primary key, uid int references u); create view v as select id, n from u where n < 100"
 LOCKS = ["update", "no key update", "share", "key share"]
@@ -98,7 +98,7 @@ class Sess:
         if self.t:
             self.t.join(10)
             if self.t.is_alive():
-                raise RuntimeError("stuck")
+                raise stuck(self.k)
 
 
 def scenario(k, steps, schema):

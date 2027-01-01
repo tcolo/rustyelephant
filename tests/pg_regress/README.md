@@ -1,5 +1,7 @@
 # PostgreSQL's own tests
 
+**[RESULTS.md](RESULTS.md) has the current results.**
+
 Unmodified copies of PostgreSQL 19.0's `src/test/regress` (243 scheduled SQL
 files) and `src/test/isolation` (139 scheduled specs, 1,751 interleavings), and
 `run.py`, which runs them against rustyelephant. See `COPYRIGHT` for the
@@ -36,7 +38,7 @@ tests/pg_regress/run.py --isolation --isolationtester ... --check tests/pg_regre
 `--check` exits 1 if a file loses more than 1% of its statements against the
 baseline, stops being identical, or newly crashes or hangs. The 1% is there because
 `psql_pipeline` varies by a few statements between runs. After an improvement, write the new
-baseline with `--json`.
+baseline with `--json`, and RESULTS.md from it with `tests/pg_regress/results.py`.
 
 ## Checking the runner itself
 
