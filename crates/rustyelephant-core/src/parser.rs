@@ -5415,6 +5415,19 @@ impl<'a> Parser<'a> {
         Ok(r)
     }
 
+    /// where_or_current_clause
+    fn where_or_current(&mut self) -> PgResult<Option<Expr>> {
+        if !self.eat_kw("where") {
+            return Ok(None);
+        }
+        if self.is_kw("current") && self.is_kw_at(1, "of") {
+            self.expect_kw("current")?;
+            self.expect_kw("of")?;
+            return Ok(Some(Expr::CurrentOf(self.ident()?)));
+        }
+        Ok(Some(self.expr()?))
+    }
+
     fn update(&mut self) -> PgResult<Statement> {
         self.expect_kw("update")?;
         let (table, only, table_loc) = self.relation_expr()?;
@@ -5422,7 +5435,7 @@ impl<'a> Parser<'a> {
         self.expect_kw("set")?;
         let (assignments, target_locs, subscripts, multi) = self.set_clause_list()?;
         let from = if self.eat_kw("from") { self.from_list()? } else { vec![] };
-        let where_clause = if self.eat_kw("where") { Some(self.expr()?) } else { None };
+        let where_clause = self.where_or_current()?;
         let returning = self.returning()?;
         Ok(Statement::Update(UpdateStmt { with: None, only, table, table_loc, alias, assignments, target_locs, subscripts, multi, from, where_clause, returning }))
     }
@@ -5499,7 +5512,7 @@ impl<'a> Parser<'a> {
         let (table, only, table_loc) = self.relation_expr()?;
         let alias = self.opt_alias()?;
         let using = if self.eat_kw("using") { self.from_list()? } else { vec![] };
-        let where_clause = if self.eat_kw("where") { Some(self.expr()?) } else { None };
+        let where_clause = self.where_or_current()?;
         let returning = self.returning()?;
         Ok(Statement::Delete(DeleteStmt { with: None, only, table, table_loc, alias, using, where_clause, returning }))
     }

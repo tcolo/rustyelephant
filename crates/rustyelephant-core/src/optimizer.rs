@@ -3106,6 +3106,7 @@ pub fn best_index(cat: &Catalog, t: &Table, qual: &BExpr, s: &Settings) -> Optio
         rule: false,
         parallel: 0,
         virt: None,
+        current: None,
     };
     // (their subqueries are planned already: a parameter stands for the value
     // of each, if it is the same for all rows)

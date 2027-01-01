@@ -88,6 +88,8 @@ pub mod spill;
 pub mod sqljson;
 pub mod stack;
 pub mod statistics;
+mod stats_import;
+mod cursors;
 pub mod storage;
 pub mod syscat;
 pub mod trigger;

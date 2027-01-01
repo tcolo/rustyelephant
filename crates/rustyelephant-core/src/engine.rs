@@ -716,6 +716,8 @@ struct Guc {
 }
 
 struct Savepoint {
+    /// the cursors that were open, and when they were opened
+    cursors: Vec<(String, i64)>,
     counted: crate::stats::Kept,
     settings: BTreeMap<String, String>,
     guc: Option<Guc>,
@@ -1711,8 +1713,10 @@ pub(crate) fn remove_table(storage: &Storage, txn: &Txn, cat: &Catalog, t: &Tabl
         crate::statext::relation_dropped(storage, txn, cat, t.oid)?;
         crate::publication::relation_dropped(storage, txn, cat, t.oid)?;
         crate::statistics::remove(storage, txn, t.oid)?;
+        crate::statistics::remove(storage, txn, crate::syscat::pk_index_oid(t))?;
         for i in &t.indexes {
             storage.write(txn, CATALOG_TREE, vec![Datum::Text(names::beside(&t.name, &i.name))], WriteMode::Delete, None)?;
+            crate::statistics::remove(storage, txn, i.oid)?;
             storage.drop_tree(txn, i.oid);
         }
         storage.mark_ddl(txn, t.oid)?;
@@ -2223,6 +2227,8 @@ pub(crate) struct Cursor {
     pub created: i64,
     /// a loop goes over it: it stays when the transaction ends
     pub pinned: bool,
+    /// None: it is not of a SELECT
+    pub places: Option<crate::cursors::Places>,
 }
 
 impl Cursor {
@@ -3886,7 +3892,8 @@ impl Session {
                     return pg_err!(code::IN_FAILED_SQL_TRANSACTION, "current transaction is aborted, commands ignored until end of transaction block");
                 }
                 let m = storage.mark(&t.txn);
-                t.savepoints.push(Savepoint { name: name.clone(), mark: m, read_only: t.modes.read_only, settings: self.settings.clone(), guc: self.guc.clone(), counted: self.info.counted.lock().unwrap_or_else(|e| e.into_inner()).keep() });
+                let cursors = self.cursors.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(n, c)| (n.clone(), c.created)).collect();
+                t.savepoints.push(Savepoint { cursors, name: name.clone(), mark: m, read_only: t.modes.read_only, settings: self.settings.clone(), guc: self.guc.clone(), counted: self.info.counted.lock().unwrap_or_else(|e| e.into_inner()).keep() });
                 self.ri.marks.push(self.ri.deferred.len());
                 return Ok(ExecResult::command("SAVEPOINT"));
             }
@@ -3926,6 +3933,9 @@ impl Session {
                 storage.rollback_to(&t.txn, m)?;
                 self.info.counted.lock().unwrap_or_else(|e| e.into_inner()).undo_to(&t.savepoints[i].counted);
                 t.failed = false;
+                // AtSubAbort_Portals()
+                let open = &t.savepoints[i].cursors;
+                self.cursors.lock().unwrap_or_else(|e| e.into_inner()).retain(|n, c| c.pinned || open.iter().any(|o| (&o.0, o.1) == (n, c.created)));
                 let (settings, guc) = (t.savepoints[i].settings.clone(), t.savepoints[i].guc.clone());
                 if self.guc.is_some() {
                     self.restore_settings(settings);
@@ -4612,8 +4622,9 @@ impl Session {
                 let src = TxnRows { storage, txn, catalog: &cat };
                 let ctx = ExecCtx::new(&cat, &src, params, &info);
                 let scrolls = scroll.unwrap_or_else(|| query.locking.is_empty() && runs_backward(&q.plan));
-                let rows = crate::exec::stored(&q.plan, &ctx, None)?;
-                self.open_cursors().insert(name.clone(), Cursor { columns: q.columns, rows, pos: 0, hold: *hold, in_txn: !self.autocommit_stmt, binary: *binary, scroll: scrolls, forward: *scroll == Some(false), text: info.query.clone(), created: crate::datetime::ctx().stmt_start, pinned: false });
+                let mut rows = crate::spill::Store::new(ctx.memory().0);
+                let places = crate::cursors::open(&q, &ctx, &mut |r| rows.push(r))?;
+                self.open_cursors().insert(name.clone(), Cursor { columns: q.columns, rows, pos: 0, hold: *hold, in_txn: !self.autocommit_stmt, binary: *binary, scroll: scrolls, forward: *scroll == Some(false), text: info.query.clone(), created: crate::datetime::ctx().stmt_start, pinned: false, places: Some(places) });
                 Ok(ExecResult::command("DECLARE CURSOR"))
             }
             Statement::Fetch { name, dir, move_only } => {
@@ -5839,8 +5850,10 @@ fn plan_statement(b: &mut Binder, cat: &Catalog, info: &SessionInfo, stmt: &Stat
     use crate::explain::Modify;
     use crate::plan::{Plan, Query};
     // UPDATE and DELETE: the scan that finds the rows (matching_rows)
-    let target_scan = |b: &mut Binder, rel: &TargetRel, target: &Target, alias: Option<&str>, w: &Option<Expr>| -> PgResult<Query> {
+    let target_scan = |b: &mut Binder, rel: &TargetRel, target: &mut Target, alias: Option<&str>, w: &Option<Expr>| -> PgResult<Query> {
         let t = target.table;
+        let current: Option<Arc<str>> = crate::cursors::named(w).map(|c| c.into());
+        let w = if current.is_some() { &None } else { w };
         let name = match rel {
             TargetRel::Table(_) => alias.unwrap_or(names::bare(&t.name)).to_string(),
             TargetRel::View(_) => target.alias.clone(),
@@ -5851,15 +5864,20 @@ fn plan_statement(b: &mut Binder, cat: &Catalog, info: &SessionInfo, stmt: &Stat
             system: false,
             cte: false,
             cols: t.columns.iter().map(|c| (c.name.clone(), c.ty.clone())).collect(),
-            barrier: false, pulled: 0, virt: None, keep: None, tlist: None, rule: false, parallel: 0,
+            barrier: false, pulled: 0, virt: None, keep: None, tlist: None, rule: false, parallel: 0, current: current.clone(),
         });
         let scan = Plan::SeqScan { table: t.name.clone(), rel: r.clone() };
-        if target.family.is_some() {
+        if let Some(a) = &mut target.family {
+            for p in a.parts.iter_mut().filter(|_| current.is_some()) {
+                if let Plan::SeqScan { rel, .. } = &mut p.plan {
+                    *rel = Arc::new(crate::plan::Rel { current: current.clone(), ..(**rel).clone() });
+                }
+            }
             return family_plan(b, cat, rel, target, alias, name.clone(), &[], w, ps).map(|p| p.0);
         }
         let Some(qual) = target_qual(b, rel, target, alias, w)? else { return Ok(Query { plan: scan, columns: vec![] }) };
         let qual = optimizer::scan_qual(qual, cat, ps);
-        let choice = optimizer::best_index(cat, t, &qual, ps);
+        let choice = optimizer::best_index(cat, t, &qual, ps).filter(|_| current.is_none());
         let input = match choice {
             Some(ch) => Plan::IndexScan { table: t.name.clone(), index: ch.index, ranges: ch.ranges, rel: r, order: ch.order, only: false, tree: ch.tree },
             None => scan,
@@ -5954,7 +5972,7 @@ fn plan_statement(b: &mut Binder, cat: &Catalog, info: &SessionInfo, stmt: &Stat
             b.record_virtual(target.table)?;
             modify = Some(Modify { into: extra.clone(), returning: !u.returning.is_empty(), extra, sets, operation: "Update", table: target.table.name.clone(), alias: shown(&rel, &target, u.alias.as_deref()), family: target.family.is_some(), computed: u.computes(), conflict: None });
             if u.from.is_empty() {
-                target_scan(b, &rel, &target, u.alias.as_deref(), &u.where_clause)?
+                target_scan(b, &rel, &mut target, u.alias.as_deref(), &u.where_clause)?
             } else {
                 rel.push_scope(b, u.alias.as_deref());
                 let (q, _) = join_plan(b, cat, &target, shown(&rel, &target, u.alias.as_deref()), &u.from, &u.where_clause, ps)?;
@@ -5973,7 +5991,7 @@ fn plan_statement(b: &mut Binder, cat: &Catalog, info: &SessionInfo, stmt: &Stat
             b.record_virtual(target.table)?;
             modify = Some(Modify { extra: vec![], sets: vec![], into: vec![], returning: !d.returning.is_empty(), operation: "Delete", table: target.table.name.clone(), alias: shown(&rel, &target, d.alias.as_deref()), family: target.family.is_some(), computed: false, conflict: None });
             if d.using.is_empty() {
-                target_scan(b, &rel, &target, d.alias.as_deref(), &d.where_clause)?
+                target_scan(b, &rel, &mut target, d.alias.as_deref(), &d.where_clause)?
             } else {
                 rel.push_scope(b, d.alias.as_deref());
                 let (q, _) = join_plan(b, cat, &target, shown(&rel, &target, d.alias.as_deref()), &d.using, &d.where_clause, ps)?;
@@ -6646,6 +6664,7 @@ pub(crate) fn write_index_def(storage: &Storage, txn: &Txn, t: &Table, i: &Index
 pub(crate) fn remove_index(storage: &Storage, txn: &Txn, t: &Table, i: &Index) -> PgResult<()> {
     storage.write(txn, CATALOG_TREE, vec![Datum::Text(names::beside(&t.name, &i.name))], WriteMode::Delete, None)?;
     storage.transfer_predicate_locks(i.oid, t.oid);
+    crate::statistics::remove(storage, txn, i.oid)?;
     storage.drop_tree(txn, i.oid);
     storage.mark_ddl(txn, t.oid)
 }
@@ -7296,7 +7315,7 @@ pub(crate) fn keyed_scan(target: &Target, name: String) -> (crate::plan::Plan, u
         // the oid and key of each row
         let mut a = scan.clone();
         let mut cols = crate::conflict::columns(t);
-        a.rel = std::sync::Arc::new(crate::plan::Rel { alias: name, name: t.name.clone(), system: false, cte: false, cols: std::mem::take(&mut cols), barrier: false, pulled: 0, virt: None, keep: None, tlist: None, rule: false, parallel: 0 });
+        a.rel = std::sync::Arc::new(crate::plan::Rel { alias: name, name: t.name.clone(), system: false, cte: false, cols: std::mem::take(&mut cols), barrier: false, pulled: 0, virt: None, keep: None, tlist: None, rule: false, parallel: 0, current: None });
         for p in &mut a.parts {
             if let crate::plan::Plan::SeqScan { rel, .. } = &mut p.plan {
                 *rel = std::sync::Arc::new(crate::plan::Rel { alias: a.rel.alias.clone(), ..(**rel).clone() });
@@ -7309,7 +7328,7 @@ pub(crate) fn keyed_scan(target: &Target, name: String) -> (crate::plan::Plan, u
     let mut table = t.name.clone();
     if let Some(rows) = &target.rows {
         cols.push(("ctid".into(), DataType::Int8));
-        let rel = crate::plan::Rel { alias: name, name: t.name.clone(), system: false, cte: false, cols, barrier: false, pulled: 0, virt: None, keep: None, tlist: None, rule: false, parallel: 0 };
+        let rel = crate::plan::Rel { alias: name, name: t.name.clone(), system: false, cte: false, cols, barrier: false, pulled: 0, virt: None, keep: None, tlist: None, rule: false, parallel: 0, current: None };
         let rows = rows.iter().map(|(k, r)| r.iter().chain(k).cloned().collect()).collect();
         return (crate::plan::Plan::Values { rows, rel: rel.into() }, 1);
     }
@@ -7317,7 +7336,7 @@ pub(crate) fn keyed_scan(target: &Target, name: String) -> (crate::plan::Plan, u
         table.insert(0, crate::catalog::KEYED);
         cols.push(("ctid".into(), DataType::Int8));
     }
-    let rel = std::sync::Arc::new(crate::plan::Rel { alias: name, name: t.name.clone(), system: false, cte: false, cols, barrier: false, pulled: 0, virt: None, keep: None, tlist: None, rule: false, parallel: 0 });
+    let rel = std::sync::Arc::new(crate::plan::Rel { alias: name, name: t.name.clone(), system: false, cte: false, cols, barrier: false, pulled: 0, virt: None, keep: None, tlist: None, rule: false, parallel: 0, current: None });
     (crate::plan::Plan::SeqScan { table, rel }, key)
 }
 
@@ -7369,6 +7388,7 @@ fn find_rows(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, re
             Some(cols) => cols.iter().map(|&i| row[i].clone()).collect(),
             None => vec![row.pop().expect("the key")],
         };
+        row.truncate(t.columns.len());
         if !changed(&key)? && seen.insert(KeyVec(key.clone())) {
             found.rows.push((key, row));
             found.list.push(list);
@@ -7508,13 +7528,18 @@ fn update(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, u: &U
     let hidden = before_statement(storage, txn, cat, info, &fire, &[Op::Update], param_types, &u.with, || Statement::Update(u.clone()))?;
     view_rows(storage, txn, cat, info, &mut target)?;
     target.with_family(cat, info, u.only)?;
+    let cursor = match crate::cursors::named(&u.where_clause) {
+        Some(c) => Some(crate::cursors::find(storage, txn, cat, info, &mut target, matches!(rel, TargetRel::View(_)), c, params)?),
+        None => None,
+    };
     let by_row = fire.as_ref().filter(|f| target.instead || f.by_row(Op::Update));
     let family = target.family.is_some();
     if !family && !target.instead {
         crate::publication::check_identity(cat, t, true)?;
     }
-    let (places, family_width) = if family { family_rows(true, storage, txn, cat, info, &rel, &target, u.alias.as_deref(), &u.with, &u.from, &u.where_clause, params, param_types, ps)? } else { (vec![], 0) };
-    let found = if family { Found { rows: vec![], list: vec![], list_width: family_width } } else { find_rows(storage, txn, cat, info, &rel, &target, u.alias.as_deref(), &u.with, &u.from, &u.where_clause, params, param_types, ps)? };
+    let where_clause = if cursor.is_some() { &None } else { &u.where_clause };
+    let (places, family_width) = if family { family_rows(true, storage, txn, cat, info, &rel, &target, u.alias.as_deref(), &u.with, &u.from, where_clause, params, param_types, ps)? } else { (vec![], 0) };
+    let found = if family { Found { rows: vec![], list: vec![], list_width: family_width } } else { find_rows(storage, txn, cat, info, &rel, &target, u.alias.as_deref(), &u.with, &u.from, where_clause, params, param_types, ps)? };
     let targets = &found.rows;
     let mut b = dml_binder(cat, info, param_types, &u.with)?;
     rel.push_scope(&mut b, u.alias.as_deref());
@@ -7643,6 +7668,9 @@ fn update(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, u: &U
     let mut written = Vec::new();
     let pairs = write_update(storage, txn, (cat, info), t, &triples, &mut written)?;
     let n = pairs.len();
+    if let Some(c) = &cursor {
+        triples.iter().try_for_each(|(k, _, new)| crate::cursors::moved(info, c, t, k, new))?;
+    }
     after_statement(&mut RiCtx::new(storage, txn, cat, info, ri), t, Batch { table: t.name.clone(), events: pairs.into_iter().map(|(o, n)| Event::Update(o, n)).collect(), ops: vec![Op::Update], updated, statement: false })?;
     storage.hide_as_before(txn, hidden);
     returned_rows(returned?, &written, format!("UPDATE {n}"))
@@ -8005,10 +8033,15 @@ fn delete(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, d: &D
     let hidden = before_statement(storage, txn, cat, info, &fire, &[Op::Delete], param_types, &d.with, || Statement::Delete(d.clone()))?;
     view_rows(storage, txn, cat, info, &mut target)?;
     target.with_family(cat, info, d.only)?;
+    let mut where_clause = &d.where_clause;
+    if let Some(c) = crate::cursors::named(where_clause) {
+        crate::cursors::find(storage, txn, cat, info, &mut target, matches!(rel, TargetRel::View(_)), c, params)?;
+        where_clause = &None;
+    }
     if target.family.is_some() {
         use crate::family::{Done, Family};
         let fam = Family::new(storage, txn, cat, info, t, vec![]);
-        let (places, _) = family_rows(false, storage, txn, cat, info, &rel, &target, d.alias.as_deref(), &d.with, &d.using, &d.where_clause, params, param_types, ps)?;
+        let (places, _) = family_rows(false, storage, txn, cat, info, &rel, &target, d.alias.as_deref(), &d.with, &d.using, where_clause, params, param_types, ps)?;
         let old_rows: Vec<Row> = if d.returning.is_empty() { vec![] } else { places.iter().map(|(_, r, l)| r.iter().chain(l).cloned().collect()).collect() };
         let returned = returning_result(storage, txn, cat, info, &rel, &target, d.alias.as_deref(), &d.returning, &old_rows, &|k| (Some(&places[k].1), None), &|k| places[k].0.oid, params, param_types, false, &d.with, &d.using);
         let (mut done, mut written) = (Done::default(), Vec::new());
@@ -8027,7 +8060,7 @@ fn delete(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, d: &D
     if !target.instead {
         crate::publication::check_identity(cat, t, false)?;
     }
-    let found = find_rows(storage, txn, cat, info, &rel, &target, d.alias.as_deref(), &d.with, &d.using, &d.where_clause, params, param_types, ps)?;
+    let found = find_rows(storage, txn, cat, info, &rel, &target, d.alias.as_deref(), &d.with, &d.using, where_clause, params, param_types, ps)?;
     let old_rows: Vec<Row> = if d.returning.is_empty() { vec![] } else { found.rows.iter().enumerate().map(|(i, (_, r))| found.joined(i, r.clone())).collect() };
     let returned = returning_result(storage, txn, cat, info, &rel, &target, d.alias.as_deref(), &d.returning, &old_rows, &|k| (Some(&found.rows[k].1), None), &|_| t.oid, params, param_types, false, &d.with, &d.using);
     let mut written = Vec::new();

@@ -423,6 +423,9 @@ pub struct Rel {
     /// several processes share the scan (parallel_aware): how many workers
     /// are planned
     pub parallel: u32,
+    /// WHERE CURRENT OF this cursor (for EXPLAIN). In the plan of a cursor:
+    /// the key of its rows is only for the cursor
+    pub current: Option<std::sync::Arc<str>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

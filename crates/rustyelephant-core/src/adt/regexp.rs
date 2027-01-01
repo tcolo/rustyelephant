@@ -3,17 +3,13 @@
 //! the replacement-string handling of varlena.c's replace_text_regexp(),
 //! and the ~ / ~* operators.
 //!
-//! The matching engine is not yet a port of src/backend/regex (Henry
-//! Spencer's ARE engine). Patterns are lexed and checked by a port of
-//! regc_lex.c and the parse routines of regcomp.c, so syntax errors are
-//! reported with PostgreSQL's regerror() messages, and are then translated
-//! into the syntax of the regex crate, which runs them. Known differences
-//! until the engine is ported:
-//! - the regex crate finds the leftmost-first match where Spencer's engine
-//!   prefers the longest one at the leftmost position (`a|ab` on "ab");
-//! - back references and lookahead/lookbehind constraints are reported as
-//!   not implemented;
-//! - basic regular expressions (the 'b' flag) are not implemented.
+//! Patterns are lexed and checked by a port of regc_lex.c and the parse
+//! routines of regcomp.c, so syntax errors are reported with PostgreSQL's
+//! regerror() messages. The result is twofold: the tree that spencer.rs (a
+//! port of regexec.c) finds matches with, and a pattern of the regex crate,
+//! which says faster whether there is a match, and where the first one
+//! begins. That is the same in both; back references and lookaround are for
+//! spencer.rs alone.
 //!
 //! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
 //! Portions Copyright (c) 1994, Regents of the University of California
@@ -57,7 +53,8 @@ use crate::pg_err;
 use crate::types::{ArrayVal, DataType, Datum};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::rc::Rc;
+use super::spencer::{Assert, BACKR, CAP, Exec, LONGER, Look, MIXED, Node, Re, Regex, SHORTER, Set, Subject, combine, messy, pref, up};
 
 // regex.h cflags
 pub const REG_EXTENDED: u32 = 0o1;
@@ -86,7 +83,7 @@ enum RegErr {
     ERange,
     BadRpt,
     BadOpt,
-    /// back references, lookaround: valid, but the engine lacks them
+    /// REG_ETOOBIG, and what should not happen
     Unsupported(&'static str),
 }
 
@@ -117,6 +114,9 @@ impl RegErr {
 enum Con {
     Ere,
     Ebnd,
+    /// basic regular expressions
+    Bre,
+    Bbnd,
     Brack,
     Cel,
     Ecl,
@@ -162,6 +162,8 @@ struct Lex {
     now: usize,
     cflags: u32,
     con: Con,
+    /// what a bracket or a bound is in: Ere or Bre
+    main: Con,
     nexttype: Tok,
     nextvalue: u32,
     lasttype: Tok,
@@ -290,13 +292,13 @@ impl Lex {
         }
         loop {
             self.lasttype = self.nexttype;
-            if self.cflags & REG_EXPANDED != 0 && matches!(self.con, Con::Ere | Con::Ebnd) {
+            if self.cflags & REG_EXPANDED != 0 && matches!(self.con, Con::Ere | Con::Ebnd | Con::Bre | Con::Bbnd) {
                 self.skip();
             }
             if self.ateos() {
                 return match self.con {
-                    Con::Ere => self.ret(Tok::Eos, 0),
-                    Con::Ebnd => self.fail(RegErr::EBrace),
+                    Con::Ere | Con::Bre => self.ret(Tok::Eos, 0),
+                    Con::Ebnd | Con::Bbnd => self.fail(RegErr::EBrace),
                     Con::Brack | Con::Cel | Con::Ecl | Con::Ccl => self.fail(RegErr::EBrack),
                 };
             }
@@ -318,13 +320,25 @@ impl Lex {
                         _ => self.fail(RegErr::BadBr),
                     };
                 }
+                Con::Bbnd => {
+                    return match c {
+                        '0'..='9' => self.ret(Tok::Digit, c as u32 - '0' as u32),
+                        ',' => self.ret(Tok::Ch(','), 0),
+                        '\\' if self.next1('}') => {
+                            self.now += 1;
+                            self.con = Con::Bre;
+                            self.ret(Tok::Ch('}'), 1)
+                        }
+                        _ => self.fail(RegErr::BadBr),
+                    };
+                }
                 Con::Brack => {
                     return match c {
                         ']' => {
                             if self.lasttype == Tok::Ch('[') {
                                 self.ret(Tok::Plain, c as u32)
                             } else {
-                                self.con = Con::Ere;
+                                self.con = self.main;
                                 self.ret(Tok::Ch(']'), 0)
                             }
                         }
@@ -391,6 +405,7 @@ impl Lex {
                     }
                     return self.ret(Tok::Plain, c as u32);
                 }
+                Con::Bre => return self.brenext(c),
                 Con::Ere => {}
             }
             let adv = self.cflags & REG_ADVF != 0;
@@ -435,7 +450,7 @@ impl Lex {
                                 self.nexttype = self.lasttype;
                                 continue;
                             }
-                            '=' | '!' => self.ret(Tok::Lacon, 0),
+                            '=' | '!' => self.ret(Tok::Lacon, if d == '!' { 2 } else { 0 }),
                             '<' => {
                                 if self.ateos() {
                                     return self.fail(RegErr::BadRpt);
@@ -443,7 +458,7 @@ impl Lex {
                                 let e = self.s[self.now];
                                 self.now += 1;
                                 match e {
-                                    '=' | '!' => self.ret(Tok::Lacon, 1),
+                                    '=' | '!' => self.ret(Tok::Lacon, if e == '!' { 3 } else { 1 }),
                                     _ => self.fail(RegErr::BadRpt),
                                 }
                             }
@@ -455,16 +470,7 @@ impl Lex {
                 }
                 ')' => self.ret(Tok::Ch(')'), 0),
                 '[' => {
-                    if self.have(6)
-                        && self.s[self.now] == '['
-                        && self.s[self.now + 1] == ':'
-                        && (self.s[self.now + 2] == '<' || self.s[self.now + 2] == '>')
-                        && self.s[self.now + 3] == ':'
-                        && self.s[self.now + 4] == ']'
-                        && self.s[self.now + 5] == ']'
-                    {
-                        let d = self.s[self.now + 2];
-                        self.now += 6;
+                    if let Some(d) = self.word_end() {
                         return self.ret(Tok::Ch(d), 0);
                     }
                     self.con = Con::Brack;
@@ -491,6 +497,69 @@ impl Lex {
                 _ => self.ret(Tok::Plain, c as u32),
             };
         }
+    }
+
+    /// brenext(): a token of a basic regular expression
+    fn brenext(&mut self, c: char) -> bool {
+        match c {
+            '*' => {
+                if matches!(self.lasttype, Tok::Empty | Tok::Ch('(' | '^')) {
+                    return self.ret(Tok::Plain, c as u32);
+                }
+                self.ret(Tok::Ch('*'), 1)
+            }
+            '[' => {
+                if let Some(d) = self.word_end() {
+                    return self.ret(Tok::Ch(d), 0);
+                }
+                self.con = Con::Brack;
+                if self.next1('^') {
+                    self.now += 1;
+                    return self.ret(Tok::Ch('['), 0);
+                }
+                self.ret(Tok::Ch('['), 1)
+            }
+            '.' => self.ret(Tok::Ch('.'), 0),
+            '^' if matches!(self.lasttype, Tok::Empty | Tok::Ch('(')) => self.ret(Tok::Ch('^'), 0),
+            '$' => {
+                if self.cflags & REG_EXPANDED != 0 {
+                    self.skip();
+                }
+                if self.ateos() || (self.have(2) && self.s[self.now] == '\\' && self.s[self.now + 1] == ')') {
+                    return self.ret(Tok::Ch('$'), 0);
+                }
+                self.ret(Tok::Plain, c as u32)
+            }
+            '\\' => {
+                if self.ateos() {
+                    return self.fail(RegErr::EEscape);
+                }
+                let c = self.s[self.now];
+                self.now += 1;
+                match c {
+                    '{' => {
+                        self.con = Con::Bbnd;
+                        self.ret(Tok::Ch('{'), 0)
+                    }
+                    '(' => self.ret(Tok::Ch('('), 1),
+                    ')' | '<' | '>' => self.ret(Tok::Ch(c), 0),
+                    '1'..='9' => self.ret(Tok::Backref, c as u32 - '0' as u32),
+                    _ => self.ret(Tok::Plain, c as u32),
+                }
+            }
+            _ => self.ret(Tok::Plain, c as u32),
+        }
+    }
+
+    /// [[:<:]] and [[:>:]], after the first bracket
+    fn word_end(&mut self) -> Option<char> {
+        let rest = &self.s[self.now..];
+        let d = *rest.get(2)?;
+        let is = matches!(d, '<' | '>') && rest.starts_with(&['[', ':', d, ':', ']', ']']);
+        is.then(|| {
+            self.now += 6;
+            d
+        })
     }
 
     /// lexdigits(): base-n digits, at least minlen, at most maxlen
@@ -613,6 +682,34 @@ impl Lex {
 struct Comp {
     lex: Lex,
     out: String,
+    looks: Vec<Look>,
+    /// what the parentheses have in them, when they are closed
+    subs: Vec<Option<Re>>,
+    /// the regex crate cannot do it
+    own: bool,
+    /// how many atoms can match strings of different lengths, or in different
+    /// ways
+    choices: usize,
+}
+
+/// The characters of an atom that is written in the regex crate's syntax
+fn set_of(text: &str, icase: bool) -> Result<Rc<Set>, RegErr> {
+    use regex_syntax::hir::{Class, HirKind};
+    let bad = RegErr::Unsupported("this pattern is not supported yet by rustyelephant's regular expression engine");
+    let hir = regex_syntax::ParserBuilder::new().case_insensitive(icase).build().parse(text).map_err(|_| bad)?;
+    let ranges = match hir.kind() {
+        HirKind::Class(Class::Unicode(c)) => c.ranges().iter().map(|r| (r.start(), r.end())).collect(),
+        HirKind::Literal(l) => {
+            let mut it = std::str::from_utf8(&l.0).map_err(|_| bad)?.chars();
+            match (it.next(), it.next()) {
+                (Some(c), None) => vec![(c, c)],
+                _ => return Err(bad),
+            }
+        }
+        // (nothing is in it)
+        _ => vec![],
+    };
+    Ok(Rc::new(Set::new(ranges)))
 }
 
 fn esc_char(out: &mut String, c: char, in_class: bool) {
@@ -675,13 +772,22 @@ impl Comp {
     }
 
     /// parse(): a sequence of branches separated by |, ending at `stopper`
-    fn parse(&mut self, stopper: Tok) {
+    fn parse(&mut self, stopper: Tok, lacon: bool) -> Node {
+        if crate::stack::check_stack_depth().is_err() {
+            self.err(RegErr::Unsupported("regular expression is too complex"));
+            return Node::new('=', 0, Re::empty(), vec![]);
+        }
+        let mut flags = LONGER;
+        let mut branches = Vec::new();
         loop {
-            self.parsebranch(stopper);
+            let b = self.parsebranch(stopper, lacon);
             if self.iserr() {
-                return;
+                return b;
             }
+            flags |= up(flags | b.flags);
+            branches.push(b);
             if self.lex.see(Tok::Ch('|')) {
+                self.choices += 2;
                 self.out.push('|');
                 self.next();
                 continue;
@@ -692,53 +798,91 @@ impl Comp {
             debug_assert!(stopper == Tok::Ch(')') && self.lex.see(Tok::Eos));
             self.err(RegErr::EParen);
         }
+        if branches.len() == 1 {
+            return branches.pop().expect("one branch");
+        }
+        let re = Re::Alt(branches.iter().map(|b| b.re.clone()).collect());
+        if messy(flags) { Node::new('|', flags, re, branches) } else { Node::new('=', flags, re, vec![]) }
     }
 
-    fn parsebranch(&mut self, stopper: Tok) {
-        while !self.lex.see(Tok::Ch('|')) && !self.lex.see(stopper) && !self.lex.see(Tok::Eos) {
-            self.parseqatom();
+    fn parsebranch(&mut self, stopper: Tok, lacon: bool) -> Node {
+        let mut t = Node::new('=', 0, Re::empty(), vec![]);
+        while !self.branch_ends(stopper) {
+            // (it may swallow the rest of the branch)
+            t = self.parseqatom(stopper, lacon, t);
             if self.iserr() {
-                return;
+                break;
+            }
+        }
+        t
+    }
+
+    fn branch_ends(&self, stopper: Tok) -> bool {
+        self.lex.see(Tok::Ch('|')) || self.lex.see(stopper) || self.lex.see(Tok::Eos)
+    }
+
+    /// A set of characters, as the crate writes it
+    fn set(&mut self, text: &str) -> Re {
+        let icase = self.lex.cflags & REG_ICASE != 0;
+        match set_of(text, icase) {
+            Ok(s) => Re::Set(s),
+            Err(e) => {
+                self.err(e);
+                Re::empty()
             }
         }
     }
 
-    /// parseqatom(): an atom or constraint, possibly quantified
-    fn parseqatom(&mut self) {
+    /// parseqatom(): an atom or constraint, possibly quantified, and after
+    /// one that is "messy" the rest of the branch
+    fn parseqatom(&mut self, stopper: Tok, lacon: bool, mut top: Node) -> Node {
         let nlstop = self.lex.cflags & REG_NLSTOP != 0;
         let nlanch = self.lex.cflags & REG_NLANCH != 0;
         let t = self.lex.nexttype;
         // constraints: no quantifier may follow
-        let constraint: Option<&str> = match t {
-            Tok::Ch('^') => Some(if nlanch { "(?m:^)" } else { "^" }),
-            Tok::Ch('$') => Some(if nlanch { "(?m:$)" } else { "$" }),
-            Tok::Sbegin => Some("\\A"),
-            Tok::Send => Some("\\z"),
-            Tok::Ch('<') => Some("\\b{start}"),
-            Tok::Ch('>') => Some("\\b{end}"),
-            Tok::Wbdry => Some("\\b"),
-            Tok::Nwbdry => Some("\\B"),
+        let constraint = match t {
+            Tok::Ch('^') => Some((if nlanch { "(?m:^)" } else { "^" }, Assert::Start(nlanch))),
+            Tok::Ch('$') => Some((if nlanch { "(?m:$)" } else { "$" }, Assert::End(nlanch))),
+            Tok::Sbegin => Some(("\\A", Assert::Start(false))),
+            Tok::Send => Some(("\\z", Assert::End(false))),
+            Tok::Ch('<') => Some(("\\b{start}", Assert::WordStart)),
+            Tok::Ch('>') => Some(("\\b{end}", Assert::WordEnd)),
+            Tok::Wbdry => Some(("\\b", Assert::Boundary)),
+            Tok::Nwbdry => Some(("\\B", Assert::NoBoundary)),
             _ => None,
         };
-        if let Some(c) = constraint {
-            self.out.push_str(c);
+        if let Some((text, a)) = constraint {
+            self.out.push_str(text);
+            top.re.push(Re::Assert(a));
             self.next();
-            return;
+            return top;
         }
         let start = self.out.len();
+        // the atom: what it matches, its tree if it has one, and is it more
+        // than an automaton?
+        let (mut atom_re, mut atom, mut special): (Re, Option<Node>, bool) = (Re::empty(), None, false);
         match t {
             Tok::Lacon => {
-                self.err(RegErr::Unsupported("lookahead and lookbehind constraints are not implemented yet"));
-                return;
+                let kind = self.lex.nextvalue;
+                self.own = true;
+                self.next();
+                let inner = self.parse(Tok::Ch(')'), true);
+                if self.iserr() {
+                    return top;
+                }
+                self.next();
+                self.looks.push(Look::new(kind & 1 != 0, kind & 2 != 0, inner.re));
+                top.re.push(Re::Assert(Assert::Look(self.looks.len() - 1)));
+                return top;
             }
             Tok::Ch('*') | Tok::Ch('+') | Tok::Ch('?') | Tok::Ch('{') => {
                 self.err(RegErr::BadRpt);
-                return;
+                return top;
             }
             Tok::Ch(')') => {
                 if self.lex.cflags & REG_ADVANCED != REG_EXTENDED {
                     self.err(RegErr::EParen);
-                    return;
+                    return top;
                 }
                 esc_char(&mut self.out, ')', false);
                 self.next();
@@ -753,7 +897,7 @@ impl Comp {
                 self.next();
                 self.bracket(negate);
                 if self.iserr() {
-                    return;
+                    return top;
                 }
                 // the lexer already consumed the closing ] and returned to ERE
                 self.next();
@@ -761,9 +905,6 @@ impl Comp {
             Tok::CclassS | Tok::CclassC => {
                 let neg = t == Tok::CclassC;
                 self.out.push_str(if neg { "[^" } else { "[" });
-                if neg && nlstop {
-                    self.out.push_str("\\n");
-                }
                 self.out.push_str(class_text(self.lex.class));
                 self.out.push(']');
                 self.next();
@@ -773,83 +914,183 @@ impl Comp {
                 self.next();
             }
             Tok::Ch('(') => {
-                let cap = self.lex.nextvalue == 1;
+                let cap = self.lex.nextvalue == 1 && !lacon;
                 if cap {
                     self.lex.nsubexp += 1;
+                    self.subs.push(None);
                 }
+                let subno = self.lex.nsubexp as usize;
                 self.out.push_str(if cap { "(" } else { "(?:" });
                 self.next();
-                self.parse(Tok::Ch(')'));
+                let mut inner = self.parse(Tok::Ch(')'), lacon);
                 if self.iserr() {
-                    return;
+                    return top;
                 }
                 self.out.push(')');
                 self.next();
+                if cap {
+                    if inner.capno != 0 {
+                        // a node that does nothing, for "((x))"
+                        inner = Node::new('(', inner.flags, inner.re.clone(), vec![inner]);
+                    }
+                    inner.flags |= CAP;
+                    inner.capno = subno;
+                    self.subs[subno - 1] = Some(inner.re.clone());
+                    special = true;
+                }
+                atom_re = inner.re.clone();
+                atom = Some(inner);
             }
             Tok::Backref => {
-                if self.lex.nextvalue > self.lex.nsubexp {
+                let n = self.lex.nextvalue as usize;
+                let Some(Some(re)) = self.subs.get(n.wrapping_sub(1)).filter(|_| !lacon) else {
                     self.err(RegErr::ESubreg);
-                } else {
-                    self.err(RegErr::Unsupported("back references are not implemented yet"));
-                }
-                return;
+                    return top;
+                };
+                atom_re = re.without_constraints();
+                let mut b = Node::new('b', BACKR, atom_re.clone(), vec![]);
+                b.backno = n;
+                atom = Some(b);
+                special = true;
+                self.own = true;
+                self.next();
             }
             _ => {
                 self.err(RegErr::BadPat);
-                return;
+                return top;
             }
         }
         if self.iserr() {
-            return;
+            return top;
+        }
+        if atom.is_none() {
+            let text = self.out[start..].to_string();
+            atom_re = self.set(&text);
         }
         // the quantifier, if any
-        let (q, greedy) = match self.lex.nexttype {
+        let (mut m, mut n, mut prefer) = (1, Some(1), 0);
+        let quantifier = self.lex.nexttype;
+        let text = match quantifier {
             Tok::Ch(c @ ('*' | '+' | '?')) => {
-                let g = self.lex.nextvalue == 1;
+                prefer = if self.lex.nextvalue == 1 { LONGER } else { SHORTER };
+                (m, n) = match c {
+                    '*' => (0, None),
+                    '+' => (1, None),
+                    _ => (0, Some(1)),
+                };
                 self.next();
-                (c.to_string(), g)
+                c.to_string()
             }
             Tok::Ch('{') => {
                 self.next();
-                let m = self.scannum();
+                m = self.scannum();
+                n = Some(m);
                 let mut q = format!("{{{m}");
-                let mut g = true;
-                if self.lex.see(Tok::Ch(',')) {
+                let bounds = self.lex.see(Tok::Ch(','));
+                if bounds {
                     self.next();
                     if self.lex.see(Tok::Digit) {
-                        let n = self.scannum();
-                        if m > n {
+                        let to = self.scannum();
+                        if m > to {
                             self.err(RegErr::BadBr);
-                            return;
+                            return top;
                         }
-                        q.push_str(&format!(",{n}"));
+                        n = Some(to);
+                        q.push_str(&format!(",{to}"));
                     } else {
+                        n = None;
                         q.push(',');
                     }
                 }
                 if self.iserr() {
-                    return;
+                    return top;
                 }
                 if !self.lex.see(Tok::Ch('}')) {
                     self.err(RegErr::BadBr);
-                    return;
+                    return top;
                 }
-                g = g && self.lex.nextvalue == 1;
+                // {m,n} exercises preference, even if it is {m,m}; {m} passes
+                // that of its operand through
+                if bounds {
+                    prefer = if self.lex.nextvalue == 1 { LONGER } else { SHORTER };
+                }
                 q.push('}');
                 self.next();
-                (q, g)
+                q
             }
-            _ => return,
+            _ => String::new(),
         };
-        // wrap the atom so the quantifier applies to all of it
-        let atom = self.out.split_off(start);
-        self.out.push_str("(?:");
-        self.out.push_str(&atom);
-        self.out.push(')');
-        self.out.push_str(&q);
-        if !greedy {
-            self.out.push('?');
+        if !text.is_empty() {
+            self.choices += if (m, n) == (1, Some(1)) { 0 } else if atom.is_some() { 2 } else { 1 };
+            // wrap the atom so the quantifier applies to all of it
+            let inner = self.out.split_off(start);
+            self.out.push_str(&format!("(?:{inner}){text}{}", if prefer == SHORTER { "?" } else { "" }));
         }
+        // {0} or {0,0} cancels everything
+        if (m, n) == (0, Some(0)) {
+            return top;
+        }
+        // if not a messy case, avoid the hard part
+        let f = top.flags | prefer | atom.as_ref().map_or(0, |a| a.flags);
+        if !special && !messy(up(f)) {
+            top.re.push(atom_re.repeated(m, n));
+            top.flags = f;
+            return top;
+        }
+        // something messy: capturing parentheses, a back reference, a clash
+        // of short and long, or an atom with one of those in it
+        let mut atom = atom.unwrap_or_else(|| Node::new('=', 0, atom_re, vec![]));
+        // (what follows is the node `t` of regcomp.c: the atom and the rest
+        // of the branch)
+        let mut t_flags = combine(prefer, atom.flags);
+        let prefs = atom.flags & (LONGER | SHORTER | MIXED);
+        let f = combine(prefer, atom.flags);
+        let whole = atom.re.clone().repeated(m, n);
+        let first = if t == Tok::Backref {
+            // back references have internal quantifiers
+            (atom.min, atom.max) = (m, n);
+            atom.flags |= f;
+            atom.re = whole.clone();
+            atom
+        } else if (m, n) == (1, Some(1)) && (prefer == 0 || prefs == 0 || prefer == prefs) {
+            atom
+        } else if atom.flags & (CAP | BACKR) == 0 {
+            Node::new('=', f, whole.clone(), vec![])
+        } else if m > 0 && atom.flags & BACKR == 0 {
+            // x{m,n} is x{m-1,n-1}x: only what the last one matches counts
+            let before = Node::new('=', pref(f), atom.re.clone().repeated(m - 1, n.map(|n| n - 1)), vec![]);
+            Node::new('.', f, whole.clone(), vec![before, atom])
+        } else {
+            let mut i = Node::new('*', f, whole.clone(), vec![atom]);
+            (i.min, i.max) = (m, n);
+            i
+        };
+        let prefix = top;
+        let vacuous = prefix.re.is_empty();
+        let mut flags = prefix.flags;
+        let mut all = prefix.re.clone();
+        all.push(whole.clone());
+        if self.branch_ends(stopper) {
+            flags |= combine(flags, first.flags);
+            return if vacuous { first } else { Node::new('.', flags, all, vec![prefix, first]) };
+        }
+        let rest = self.parsebranch(stopper, lacon);
+        if self.iserr() {
+            return rest;
+        }
+        t_flags |= combine(t_flags, rest.flags);
+        flags |= combine(flags, t_flags);
+        all.push(rest.re.clone());
+        if vacuous {
+            return Node::new('.', flags, all, vec![first, rest]);
+        }
+        let both = Re::Seq(vec![whole, rest.re.clone()]);
+        let t = if first.op == '=' && rest.op == '=' && !messy(up(first.flags | rest.flags)) {
+            Node::new('=', combine(first.flags, rest.flags), both, vec![])
+        } else {
+            Node::new('.', t_flags, both, vec![first, rest])
+        };
+        Node::new('.', flags, all, vec![prefix, t])
     }
 
     /// scannum(): a repetition count, at most DUPMAX (255)
@@ -1024,10 +1265,13 @@ impl Comp {
     }
 }
 
-/// A compiled pattern: the regex crate's program plus the number of
-/// capturing parentheses (re_nsub).
+/// A compiled pattern, and the number of its capturing parentheses (re_nsub)
 pub struct Compiled {
-    re: regex::Regex,
+    /// None: the regex crate cannot do it
+    re: Option<regex::Regex>,
+    tree: Regex,
+    /// the crate finds the same match in it: there is nothing to choose
+    plain: bool,
     pub nsub: usize,
 }
 
@@ -1038,6 +1282,7 @@ fn compile(pattern: &str, cflags: u32) -> Result<Compiled, RegErr> {
         now: 0,
         cflags,
         con: Con::Ere,
+        main: Con::Ere,
         nexttype: Tok::Empty,
         nextvalue: 0,
         lasttype: Tok::Empty,
@@ -1050,39 +1295,45 @@ fn compile(pattern: &str, cflags: u32) -> Result<Compiled, RegErr> {
         return Err(e);
     }
     let cflags = lex.cflags;
+    let icase = cflags & REG_ICASE != 0;
+    let word = set_of("[\\w]", false)?;
     let mut out = String::new();
+    let (mut tree, mut looks, mut own, mut plain, mut nsub) = (Node::new('=', 0, Re::empty(), vec![]), vec![], false, true, 0);
     if cflags & REG_QUOTE != 0 {
-        let rest: String = lex.s[lex.now..].iter().collect();
-        for c in rest.chars() {
-            esc_char(&mut out, c, false);
+        for c in &lex.s[lex.now..] {
+            esc_char(&mut out, *c, false);
         }
-    } else if cflags & REG_EXTENDED == 0 {
-        return Err(RegErr::Unsupported("basic regular expressions are not implemented yet"));
     } else {
-        let mut comp = Comp { lex, out };
+        if cflags & REG_EXTENDED == 0 {
+            (lex.con, lex.main) = (Con::Bre, Con::Bre);
+        }
+        let mut comp = Comp { lex, out, looks: vec![], subs: vec![], own: false, choices: 0 };
         comp.next();
-        comp.parse(Tok::Eos);
+        tree = comp.parse(Tok::Eos, false);
         if let Some(e) = comp.lex.err {
             return Err(e);
         }
+        (looks, own, plain, nsub) = (comp.looks, comp.own, comp.choices <= 1 && !comp.own, comp.lex.nsubexp as usize);
         out = comp.out;
     }
-    let re = regex::RegexBuilder::new(&out)
-        .case_insensitive(cflags & REG_ICASE != 0)
-        .size_limit(64 << 20)
-        .build()
-        .map_err(|e| match e {
-            regex::Error::CompiledTooBig(_) => RegErr::Unsupported("regular expression is too complex"),
+    let big = RegErr::Unsupported("regular expression is too complex");
+    if super::spencer::too_big(&tree, &looks) {
+        return Err(big);
+    }
+    let re = match own {
+        true => None,
+        false => Some(regex::RegexBuilder::new(&out).case_insensitive(icase).size_limit(64 << 20).build().map_err(|e| match e {
+            regex::Error::CompiledTooBig(_) => big,
             _ => RegErr::Unsupported("this pattern is not supported yet by rustyelephant's regular expression engine"),
-        })?;
-    let nsub = re.captures_len() - 1;
-    Ok(Compiled { re, nsub })
+        })?),
+    };
+    Ok(Compiled { re, tree: Regex::new(tree, looks, icase, word), plain, nsub })
 }
 
 /// RE_compile_and_cache(): compiled patterns are kept per thread
-pub fn compile_and_cache(pattern: &str, cflags: u32) -> PgResult<Arc<Compiled>> {
+pub fn compile_and_cache(pattern: &str, cflags: u32) -> PgResult<Rc<Compiled>> {
     thread_local! {
-        static CACHE: RefCell<HashMap<(String, u32), Arc<Compiled>>> = RefCell::new(HashMap::new());
+        static CACHE: RefCell<HashMap<(String, u32), Rc<Compiled>>> = RefCell::new(HashMap::new());
     }
     let cflags = cflags & !REG_NOSUB;
     CACHE.with(|c| {
@@ -1090,7 +1341,7 @@ pub fn compile_and_cache(pattern: &str, cflags: u32) -> PgResult<Arc<Compiled>> 
         if let Some(r) = c.borrow().get(&key) {
             return Ok(r.clone());
         }
-        let r = Arc::new(compile(pattern, cflags).map_err(|e| match e {
+        let r = Rc::new(compile(pattern, cflags).map_err(|e| match e {
             RegErr::Unsupported(w) if !w.starts_with("regular expression is too complex") => {
                 PgError::new(code::FEATURE_NOT_SUPPORTED, format!("invalid regular expression: {w}"))
             }
@@ -1107,7 +1358,14 @@ pub fn compile_and_cache(pattern: &str, cflags: u32) -> PgResult<Arc<Compiled>> 
 
 /// textregexeq / texticregexeq and friends
 pub fn re_match(s: &str, pattern: &str, cflags: u32) -> PgResult<bool> {
-    Ok(compile_and_cache(pattern, cflags)?.re.is_match(s))
+    let re = compile_and_cache(pattern, cflags)?;
+    match &re.re {
+        Some(r) => Ok(r.is_match(s)),
+        None => {
+            let subject = Subject::new(s);
+            Ok(Exec::new(&re.tree, &subject, re.nsub).find(0)?.is_some())
+        }
+    }
 }
 
 /// The flags of regexp_* functions (pg_re_flags)
@@ -1157,13 +1415,15 @@ pub fn parse_re_flags(opts: Option<&str>) -> PgResult<ReFlags> {
 struct Chars<'a> {
     s: &'a str,
     offs: Vec<usize>,
+    /// for spencer.rs (one pattern looks at it)
+    subject: std::cell::OnceCell<Subject>,
 }
 
 impl<'a> Chars<'a> {
     fn new(s: &'a str) -> Self {
         let mut offs: Vec<usize> = s.char_indices().map(|(i, _)| i).collect();
         offs.push(s.len());
-        Chars { s, offs }
+        Chars { s, offs, subject: Default::default() }
     }
     fn len(&self) -> usize {
         self.offs.len() - 1
@@ -1181,17 +1441,25 @@ impl<'a> Chars<'a> {
 
 /// pg_regexec() from character position `start`: the match locations (in
 /// characters) of the whole match and each subexpression.
-fn exec_at(re: &Compiled, cs: &Chars, start: usize, subs: bool) -> Option<Vec<Option<(usize, usize)>>> {
+#[allow(clippy::type_complexity)]
+fn exec_at(re: &Compiled, cs: &Chars, start: usize, subs: bool) -> PgResult<Option<Vec<Option<(usize, usize)>>>> {
     if start > cs.len() {
-        return None;
+        return Ok(None);
     }
     let from = cs.byte(start);
-    if !subs {
-        let m = re.re.find_at(cs.s, from)?;
-        return Some(vec![Some((cs.ch(m.start()), cs.ch(m.end())))]);
+    let mut first = start;
+    if let Some(r) = &re.re {
+        if re.plain && subs {
+            return Ok(r.captures_at(cs.s, from).map(|caps| (0..caps.len()).map(|i| caps.get(i).map(|m| (cs.ch(m.start()), cs.ch(m.end())))).collect()));
+        }
+        let Some(m) = r.find_at(cs.s, from) else { return Ok(None) };
+        first = cs.ch(m.start());
+        if re.plain {
+            return Ok(Some(vec![Some((first, cs.ch(m.end())))]));
+        }
     }
-    let caps = re.re.captures_at(cs.s, from)?;
-    Some((0..caps.len()).map(|i| caps.get(i).map(|m| (cs.ch(m.start()), cs.ch(m.end())))).collect())
+    let mut x = Exec::new(&re.tree, cs.subject.get_or_init(|| Subject::new(cs.s)), re.nsub);
+    Ok(x.find(first)?.map(|_| x.caps))
 }
 
 /// regexp_matches_ctx
@@ -1222,7 +1490,7 @@ fn setup_regexp_matches(
     let wide_len = cs.len();
     let mut ctx = MatchCtx { npatterns, nmatches: 0, locs: Vec::new() };
     let mut prev_match_end = 0;
-    while let Some(m) = exec_at(&re, cs, start_search, use_subpatterns) {
+    while let Some(m) = exec_at(&re, cs, start_search, use_subpatterns)? {
         let (so, eo) = m[0].unwrap();
         if !ignore_degenerate || (so < wide_len && eo > prev_match_end) {
             if use_subpatterns {
@@ -1349,7 +1617,7 @@ pub fn call(op: RegexpOp, a: &[Datum]) -> PgResult<Datum> {
         RegexpOp::Substr => {
             let re = compile_and_cache(&p, REG_ADVANCED)?;
             let cs = Chars::new(&s);
-            let Some(m) = exec_at(&re, &cs, 0, true) else { return Ok(Datum::Null) };
+            let Some(m) = exec_at(&re, &cs, 0, true)? else { return Ok(Datum::Null) };
             let l = if re.nsub > 0 { m[1] } else { m[0] };
             Ok(match l {
                 Some((so, eo)) => Datum::Text(cs.slice(so, eo).to_string()),
@@ -1473,7 +1741,7 @@ pub fn replace_text_regexp(src: &str, pattern: &str, replace: &str, cflags: u32,
     let mut data_pos = 0;
     let mut nmatches = 0;
     while search_start <= data_len {
-        let Some(m) = exec_at(&re, &cs, search_start, escapes) else { break };
+        let Some(m) = exec_at(&re, &cs, search_start, escapes)? else { break };
         let (so, eo) = m[0].unwrap();
         nmatches += 1;
         if n > 0 && nmatches != n {
@@ -1646,8 +1914,25 @@ mod tests {
     }
 
     #[test]
+    fn matches_like_spencer() {
+        let m = |p: &str, s: &str| {
+            let re = compile_and_cache(p, REG_ADVANCED).unwrap();
+            exec_at(&re, &Chars::new(s), 0, true).unwrap()
+        };
+        let at = |v: &[(usize, usize)]| Some(v.iter().map(|x| Some(*x)).collect::<Vec<_>>());
+        // the longest match, and the shortest if a quantifier asks for it
+        assert_eq!(m("a|ab", "xab"), at(&[(1, 3)]));
+        assert_eq!(m("(a|ab)(c|bcd)(d*)", "abcd"), at(&[(0, 4), (0, 2), (2, 3), (3, 4)]));
+        assert_eq!(m("Y*?([0-9]{1,3})", "XY1234Z"), at(&[(1, 3), (2, 3)]));
+        assert_eq!(m("(.*)\\1", "abcabc"), at(&[(0, 6), (0, 3)]));
+        assert_eq!(m("^(a|b)*\\1$", "aba"), None);
+        assert_eq!(m("(?<=b)a(?!b)", "abab ba"), at(&[(6, 7)]));
+        assert_eq!(m("(?<!x)\\mb", "ab xb b"), at(&[(6, 7)]));
+    }
+
+    #[test]
     fn translation() {
-        let m = |p: &str, s: &str| compile(p, REG_ADVANCED).unwrap().re.is_match(s);
+        let m = |p: &str, s: &str| re_match(s, p, REG_ADVANCED).unwrap();
         assert!(m("^a.c$", "a\nc"));
         assert!(m("\\mfoo\\M", "a foo b"));
         assert!(!m("\\mfoo\\M", "afoob"));

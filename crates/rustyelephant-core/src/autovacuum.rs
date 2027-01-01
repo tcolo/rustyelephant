@@ -37,7 +37,7 @@ fn parameter(t: &Table, option: &str, setting: &str) -> f64 {
     own.unwrap_or_else(|| number(setting))
 }
 
-fn enabled(t: &Table) -> bool {
+pub fn enabled(t: &Table) -> bool {
     !t.options.iter().any(|o| o.namespace.is_none() && o.name == "autovacuum_enabled" && o.value.as_deref().and_then(crate::roles::parse_bool) == Some(false))
 }
 

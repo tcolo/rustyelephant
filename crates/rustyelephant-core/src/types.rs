@@ -1266,7 +1266,10 @@ pub fn datum_from_text(s: &str, ty: &DataType) -> PgResult<Datum> {
         DataType::QChar => Datum::Text(s.chars().next().map(|c| c.to_string()).unwrap_or_default()),
         DataType::NodeTree | DataType::AclItem => Datum::Text(s.to_string()),
         DataType::Statistics(5017) => return pg_err!(code::FEATURE_NOT_SUPPORTED, "cannot accept a value of type pg_mcv_list"),
-        DataType::Statistics(_) => return pg_err!(code::FEATURE_NOT_SUPPORTED, "input of values of type {} is not implemented yet", ty.name()),
+        DataType::Statistics(o) => {
+            let deps = *o == 3402;
+            Datum::Text(crate::adt::mvstats::text(&crate::adt::mvstats::items(s, deps)?, deps))
+        }
         DataType::Int2Vector | DataType::OidVector => vector_in(s, ty)?,
         DataType::Record => return pg_err!(code::FEATURE_NOT_SUPPORTED, "input of anonymous composite types is not implemented"),
         DataType::Bit(n) => crate::adt::varbit::datum(crate::adt::varbit::bit_in(s, if *n == 0 { -1 } else { *n as i32 })?),

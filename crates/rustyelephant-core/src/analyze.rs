@@ -72,7 +72,7 @@ struct PushedLock {
 impl RangeEntry {
     /// What EXPLAIN needs to know of a scan
     fn rel(&self, name: &str) -> std::sync::Arc<Rel> {
-        Rel { alias: self.alias.clone(), name: name.into(), system: false, cte: false, cols: self.cols.iter().map(|c| (c.name.clone(), c.ty.clone())).collect(), barrier: false, pulled: 0, virt: None, keep: None, tlist: None, rule: false, parallel: 0 }.into()
+        Rel { alias: self.alias.clone(), name: name.into(), system: false, cte: false, cols: self.cols.iter().map(|c| (c.name.clone(), c.ty.clone())).collect(), barrier: false, pulled: 0, virt: None, keep: None, tlist: None, rule: false, parallel: 0, current: None }.into()
     }
 }
 
@@ -3172,6 +3172,11 @@ impl<'a> Binder<'a> {
         self.session.fn_args.as_ref()?.scope.clone()
     }
 
+    /// The parameter that a variable of this name is
+    pub fn variable_index(&self, name: &str) -> Option<usize> {
+        self.variables()?.resolve(&[name.to_string()]).ok()?.map(|a| a.index)
+    }
+
     /// plpgsql_pre_column_ref() and plpgsql_post_column_ref()
     fn variable_ref(&mut self, vars: &dyn crate::functions::Names, parts: &[String]) -> PgResult<Node> {
         use crate::plpgsql::gram::Conflict;
@@ -3516,6 +3521,8 @@ impl<'a> Binder<'a> {
         }
         match e {
             Expr::Default => pg_err!(code::SYNTAX_ERROR, "DEFAULT is not allowed in this context"),
+            // (cursors.rs finds the row)
+            Expr::CurrentOf(_) => Ok((BExpr::Const(Datum::Bool(true)), DataType::Bool)),
             Expr::Variadic(_) => pg_err!(code::SYNTAX_ERROR, "VARIADIC is only allowed for the last argument of a function call"),
             Expr::Func { name, args, star, distinct, filter, order_by, within, .. } => self.bind_func_fallback(name, args, *star, *distinct, filter.as_deref(), order_by, *within),
             other => pg_err!(code::INTERNAL_ERROR, "the binder has no fallback for {}", other.to_sql()),
@@ -4538,7 +4545,7 @@ fn append_part(root: &Table, c: &Table, alias: &str, tag: Tag) -> AppendPart {
             vec![c.columns.len()]
         });
     }
-    let rel = std::sync::Arc::new(Rel { alias: alias.to_string(), name: c.name.clone(), system: false, cte: false, cols, barrier: false, pulled: 0, virt: None, keep: None, tlist: None, rule: false, parallel: 0 });
+    let rel = std::sync::Arc::new(Rel { alias: alias.to_string(), name: c.name.clone(), system: false, cte: false, cols, barrier: false, pulled: 0, virt: None, keep: None, tlist: None, rule: false, parallel: 0, current: None });
     AppendPart { plan: Plan::SeqScan { table, rel }, oid: c.oid, map: root.map_to(c), key }
 }
 
@@ -7402,6 +7409,23 @@ impl Binder<'_> {
             }
             return Err(not_implemented(proc.name));
         };
+        // stats_fill_fcinfo_from_arg_pairs() looks at the types
+        if let crate::fmgr::Impl::Cat(func @ crate::syscat::CatFunc::Statistics(_)) = builtin.func
+            && proc.variadic == pgcat::ANYOID
+        {
+            let mut types = Vec::new();
+            let mut out = Vec::new();
+            for (b, t) in bound {
+                let (b, t) = if t == DataType::Unknown { (self.coerce(b, &t, &DataType::Text, false)?, DataType::Text) } else { (b, t) };
+                if variadic {
+                    types.push(0);
+                }
+                types.push(if variadic { t.elem_type().map_or(0, |e| e.oid()) } else { t.oid() });
+                out.push(b);
+            }
+            out.insert(0, BExpr::Const(Datum::Text(types.iter().map(u32::to_string).collect::<Vec<_>>().join(" "))));
+            return Ok((BExpr::Cat { func, args: out, ty: ty.clone() }, ty));
+        }
         // an explicit VARIADIC array for a VARIADIC "any" function
         if variadic && proc.variadic == pgcat::ANYOID {
             use crate::adt::misc::MiscOp;

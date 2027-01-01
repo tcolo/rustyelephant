@@ -697,6 +697,20 @@ thread_local! {
     static IN_USE: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
 }
 
+/// As long as it lives, the table cannot be altered
+pub struct Using;
+
+pub fn using(rel: u32) -> Using {
+    IN_USE.with(|u| u.borrow_mut().push(rel));
+    Using
+}
+
+impl Drop for Using {
+    fn drop(&mut self) {
+        IN_USE.with(|u| u.borrow_mut().pop());
+    }
+}
+
 /// CheckTableNotInUse()
 pub fn check_not_in_use(rel: u32, name: &str, what: &str, state: &crate::ri::RiState, cat: &Catalog) -> PgResult<()> {
     if IN_USE.with(|u| u.borrow().contains(&rel)) {

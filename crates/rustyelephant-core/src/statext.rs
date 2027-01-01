@@ -77,7 +77,7 @@ impl Statext {
 
     /// The attribute number of one of the columns or expressions, by its
     /// place
-    fn attribute(&self, t: &Table, at: usize) -> i64 {
+    pub(crate) fn attribute(&self, t: &Table, at: usize) -> i64 {
         match self.columns.get(at) {
             Some(c) => t.column_index(c).map_or(0, |i| i as i64 + 1),
             None => self.columns.len() as i64 - at as i64 - 1,
@@ -581,7 +581,7 @@ const KIND_DEPENDENCIES: i16 = 102;
 const KIND_ITEMS: i16 = 103;
 
 /// The name that this has among the statistics of the table
-fn data_name(oid: u32) -> String {
+pub(crate) fn data_name(oid: u32) -> String {
     format!("\u{1}{oid}")
 }
 
@@ -591,7 +591,7 @@ pub fn object_of(name: &str) -> Option<u32> {
 }
 
 impl Data {
-    fn write(&self, oid: u32, inherited: bool) -> ColumnStats {
+    pub(crate) fn write(&self, oid: u32, inherited: bool) -> ColumnStats {
         let sets = |kind: i16, l: &[(Vec<usize>, f64)]| {
             let values = l.iter().flat_map(|(at, n)| std::iter::once(at.len()).chain(at.iter().copied()).map(|n| Datum::Int4(n as i32)).chain([Datum::Float8(*n)])).collect();
             Slot { kind, op: 0, numbers: vec![], values }
@@ -607,7 +607,7 @@ impl Data {
         ColumnStats { name: data_name(oid), typ: 0, inherited, null_frac: 0.0, width: 0, distinct: 0.0, slots }
     }
 
-    fn read(c: &ColumnStats) -> Option<Data> {
+    pub(crate) fn read(c: &ColumnStats) -> Option<Data> {
         let sets = |s: &Slot| {
             let mut v = s.values.iter();
             let mut out = Vec::new();
@@ -861,20 +861,10 @@ pub fn build(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, t:
 // What the catalogs show
 // ----------------------------------------------------------------------
 
-/// pg_ndistinct_out()
-pub fn ndistinct_text(s: &Statext, t: &Table, l: &[(Vec<usize>, f64)]) -> String {
-    let one = |(at, n): &(Vec<usize>, f64)| format!("{{\"attributes\": [{}], \"ndistinct\": {}}}", at.iter().map(|&i| s.attribute(t, i).to_string()).collect::<Vec<_>>().join(", "), *n as i32);
-    format!("[{}]", l.iter().map(one).collect::<Vec<_>>().join(", "))
-}
-
-/// pg_dependencies_out()
-pub fn dependencies_text(s: &Statext, t: &Table, l: &[(Vec<usize>, f64)]) -> String {
-    let one = |(at, n): &(Vec<usize>, f64)| {
-        let a: Vec<String> = at.iter().map(|&i| s.attribute(t, i).to_string()).collect();
-        let (last, first) = a.split_last().expect("two or more");
-        format!("{{\"attributes\": [{}], \"dependency\": {last}, \"degree\": {n:.6}}}", first.join(", "))
-    };
-    format!("[{}]", l.iter().map(one).collect::<Vec<_>>().join(", "))
+/// The value of stxdndistinct or stxddependencies
+pub fn sets_text(s: &Statext, t: &Table, l: &[(Vec<usize>, f64)], deps: bool) -> String {
+    let items: Vec<crate::adt::mvstats::Item> = l.iter().map(|(at, n)| (at.iter().map(|&i| s.attribute(t, i) as i16).collect(), *n)).collect();
+    crate::adt::mvstats::text(&items, deps)
 }
 
 /// The value of stxdmcv

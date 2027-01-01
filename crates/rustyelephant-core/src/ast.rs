@@ -2058,6 +2058,7 @@ impl Expr {
                 s
             }
             Expr::Default => "DEFAULT".into(),
+            Expr::CurrentOf(c) => format!("CURRENT OF {}", quote_id(c)),
             Expr::Variadic(e) => format!("VARIADIC {}", e.to_sql()),
             Expr::NamedArg { name, arg, .. } => format!("{} => {}", crate::pgcat::quote_identifier(name), arg.to_sql()),
             Expr::Over { func, window, ignore_nulls } => {
@@ -2136,6 +2137,8 @@ impl PartialEq for Loc {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
+    /// WHERE CURRENT OF a cursor
+    CurrentOf(String),
     Literal(Literal, Loc),
     /// a, t.a
     ColumnRef(Vec<String>, Loc),
@@ -2210,7 +2213,7 @@ impl Expr {
     /// Visit the direct child expressions (not subqueries), mutably
     pub fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Expr)) {
         match self {
-            Expr::Literal(..) | Expr::ColumnRef(..) | Expr::Param(..) | Expr::Default | Expr::Exists { .. } | Expr::ScalarSubquery(..) | Expr::ArraySubquery(..) => {}
+            Expr::Literal(..) | Expr::ColumnRef(..) | Expr::Param(..) | Expr::Default | Expr::CurrentOf(_) | Expr::Exists { .. } | Expr::ScalarSubquery(..) | Expr::ArraySubquery(..) => {}
             Expr::BinaryOp { left, right, .. } | Expr::IsDistinctFrom { left, right, .. } | Expr::AnyAll { left, right, .. } => {
                 f(left);
                 f(right);
