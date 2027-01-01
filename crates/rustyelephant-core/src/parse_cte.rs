@@ -200,7 +200,7 @@ impl Walker<'_> {
                 if self.inner.iter().any(|i| i == name) { Ok(()) } else { (self.on_ref)(name, *loc, self.context) }
             }
             FromItem::Subquery { query, .. } => self.select(query),
-            FromItem::Function { args, .. } => args.iter().try_for_each(|a| self.expr(a)),
+            FromItem::Function { args, more, .. } => args.iter().chain(more.iter().flat_map(|f| &f.args)).try_for_each(|a| self.expr(a)),
             FromItem::JsonTable(t) => {
                 let mut all = Vec::new();
                 t.for_each_expr(&mut |e| all.push(e));

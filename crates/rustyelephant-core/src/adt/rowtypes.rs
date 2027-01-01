@@ -71,6 +71,71 @@ pub fn convert(r: &RecordVal, typ: u32, explicit: bool) -> PgResult<Datum> {
     Ok(RecordVal::of_type(vals, typ))
 }
 
+/// record_image_eq() and record_image_cmp(): by the bytes that PostgreSQL
+/// has for the values. (`equal`: only that is asked)
+pub fn image_compare(a: &RecordVal, b: &RecordVal, equal: bool) -> PgResult<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+    fn bytes(d: &Datum) -> Vec<u8> {
+        let mut v = Vec::new();
+        crate::storage::codec::encode_row(&mut v, &vec![d.clone()]);
+        v
+    }
+    // (values that fit into a Datum are compared as unsigned numbers)
+    fn word(d: &Datum) -> Option<u64> {
+        Some(match d {
+            Datum::Bool(v) => *v as u64,
+            Datum::Int2(v) => *v as i64 as u64,
+            Datum::Int4(v) => *v as i64 as u64,
+            Datum::Int8(v) => *v as u64,
+            Datum::Float4(v) => v.to_bits() as i32 as i64 as u64,
+            Datum::Float8(v) => v.to_bits(),
+            Datum::Date(v) => *v as i64 as u64,
+            Datum::Oid(v) => *v as u64,
+            _ => return None,
+        })
+    }
+    // (NumericShort if it can be, or NumericLong)
+    fn number(n: &crate::numeric::Numeric) -> Vec<u8> {
+        let (weight, sign, scale, digits) = n.to_nbase();
+        let head: Vec<u16> = match sign {
+            0xC000.. => vec![sign],
+            _ if scale <= 0x3F && (-64..=63).contains(&weight) => vec![0x8000 | (if sign == 0 { 0 } else { 0x2000 }) | scale << 7 | (if weight < 0 { 0x40 } else { 0 }) | (weight as u16 & 0x3F)],
+            _ => vec![sign | scale, weight as u16],
+        };
+        head.into_iter().chain(digits.into_iter().map(|d| d as u16)).flat_map(u16::to_le_bytes).collect()
+    }
+    if a.vals.len() != b.vals.len() && equal {
+        return Err(PgError::new(code::DATATYPE_MISMATCH, "cannot compare record types with different numbers of columns"));
+    }
+    let (da, db) = (a.desc(), b.desc());
+    for (i, (x, y)) in a.vals.iter().zip(&b.vals).enumerate() {
+        if let (Some((_, s)), Some((_, t))) = (da.get(i), db.get(i))
+            && s.oid() != t.oid()
+        {
+            return Err(PgError::new(
+                code::DATATYPE_MISMATCH,
+                format!("cannot compare dissimilar column types {} and {} at record column {}", crate::pgcat::format_type_be(s.oid()), crate::pgcat::format_type_be(t.oid()), i + 1),
+            ));
+        }
+        let c = match (x, y) {
+            _ if x.is_null() || y.is_null() => x.is_null().cmp(&y.is_null()),
+            (Datum::Text(x), Datum::Text(y)) => x.as_bytes().cmp(y.as_bytes()),
+            (Datum::Numeric(x), Datum::Numeric(y)) => number(x).cmp(&number(y)),
+            (x, y) => match (word(x), word(y)) {
+                (Some(x), Some(y)) => x.cmp(&y),
+                _ => bytes(x).cmp(&bytes(y)),
+            },
+        };
+        if c != Ordering::Equal {
+            return Ok(c);
+        }
+    }
+    if a.vals.len() != b.vals.len() {
+        return Err(PgError::new(code::DATATYPE_MISMATCH, "cannot compare record types with different numbers of columns"));
+    }
+    Ok(Ordering::Equal)
+}
+
 /// record_eq() and record_cmp(): the columns have to have the same types
 pub fn compare(a: &RecordVal, b: &RecordVal) -> PgResult<std::cmp::Ordering> {
     let (da, db) = (a.desc(), b.desc());

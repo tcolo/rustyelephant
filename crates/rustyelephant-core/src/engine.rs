@@ -5718,7 +5718,9 @@ fn explain_one(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
                 if let Some(w) = s.with() {
                     b.push_with(w)?;
                 }
-                plan_statement(b, cat, info, s, ps)
+                let src = TxnRows { storage, txn, catalog: cat };
+                let ctx = ExecCtx::new(cat, &src, params, info);
+                plan_statement(b, cat, info, s, ps, &|e| eval(e, &vec![], &ctx, None))
             })?;
             ctes.push((c.name.clone(), q, m.expect("INSERT, UPDATE or DELETE")));
         }
@@ -5726,7 +5728,11 @@ fn explain_one(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
             *w = None;
         }
     }
-    let (mut q, modify) = plan_statement(&mut b, cat, info, &main, ps)?;
+    let (mut q, modify) = {
+        let src = TxnRows { storage, txn, catalog: cat };
+        let ctx = ExecCtx::new(cat, &src, params, info);
+        plan_statement(&mut b, cat, info, &main, ps, &|e| eval(e, &vec![], &ctx, None))?
+    };
     {
         let src = TxnRows { storage, txn, catalog: cat };
         let ctx = ExecCtx::new(cat, &src, params, info);
@@ -5756,7 +5762,7 @@ fn explain_one(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
 
 /// The plan of a query, or the one that finds the rows of INSERT, UPDATE
 /// or DELETE, for EXPLAIN; the binder has its WITH queries
-fn plan_statement(b: &mut Binder, cat: &Catalog, info: &SessionInfo, stmt: &Statement, ps: &Settings) -> PgResult<(crate::plan::Query, Option<crate::explain::Modify>)> {
+fn plan_statement(b: &mut Binder, cat: &Catalog, info: &SessionInfo, stmt: &Statement, ps: &Settings, fold: &dyn Fn(&BExpr) -> PgResult<Datum>) -> PgResult<(crate::plan::Query, Option<crate::explain::Modify>)> {
     use crate::explain::Modify;
     use crate::plan::{Plan, Query};
     // UPDATE and DELETE: the scan that finds the rows (matching_rows)
@@ -5792,7 +5798,11 @@ fn plan_statement(b: &mut Binder, cat: &Catalog, info: &SessionInfo, stmt: &Stat
         TargetRel::Table(t) => alias.unwrap_or(names::bare(&t.name)).to_string(),
         TargetRel::View(_) => target.alias.clone(),
     };
-    let plan_select = |b: &mut Binder, s: &SelectStmt| -> PgResult<Query> { Ok(optimizer::optimize_select(b.bind_select(s)?, cat, ps)) };
+    let plan_select = |b: &mut Binder, s: &SelectStmt| -> PgResult<Query> {
+        let mut q = b.bind_select(s)?;
+        optimizer::constant_functions(&mut q, fold)?;
+        Ok(optimizer::optimize_select(q, cat, ps))
+    };
     let mut modify = None;
     let mut planned_conflict = None;
     let mut conflict_columns = Vec::new();
@@ -10050,6 +10060,12 @@ impl Part<'_> {
                 // (with data-modifying WITH queries, that has been done)
                 if !checked && s.with.as_ref().is_none_or(|w| w.outer.is_none() && w.modifying().is_none()) {
                     b.check_rights()?;
+                }
+                let mut q = q;
+                {
+                    let src = TxnRows { storage, txn, catalog: cat };
+                    let ctx = ExecCtx::new(cat, &src, params, info);
+                    optimizer::constant_functions(&mut q, &|e| eval(e, &vec![], &ctx, None))?;
                 }
                 let q = Arc::new(if txn.is_reader() { optimizer::optimize_query(q, cat, ps) } else { optimizer::optimize_select(q, cat, ps) });
                 if let Some((source, now)) = self.keep {

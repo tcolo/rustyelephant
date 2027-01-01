@@ -541,6 +541,26 @@ fn float_array(d: &Datum) -> Vec<f64> {
     }
 }
 
+/// float8_combine(), float8_regr_combine(), called by their names
+pub fn float_combine(a: &Datum, b: &Datum, n: usize) -> PgResult<Datum> {
+    let name = if n == 3 { "float8_combine" } else { "float8_regr_combine" };
+    let state = |d: &Datum| match d {
+        Datum::Array(a) if a.items.len() == n && !a.items.iter().any(Datum::is_null) => Ok(float_array(d)),
+        _ => pg_err!(code::INTERNAL_ERROR, "{name}: expected {n}-element float8 array"),
+    };
+    let (a, b) = (state(a)?, state(b)?);
+    let sum = if n == 3 {
+        let mut acc = Accum::from_array(&a);
+        acc.combine(&Accum::from_array(&b))?;
+        to_float_array(&acc.to_array())
+    } else {
+        let mut acc = RegrAccum::from_array(&a);
+        acc.combine(&RegrAccum::from_array(&b))?;
+        to_float_array(&acc.to_array())
+    };
+    Ok(sum.datum().clone())
+}
+
 fn to_float_array(v: &[f64]) -> TransValue {
     TransValue::Datum(ArrayVal::new(v.iter().map(|x| Datum::Float8(*x)).collect(), &DataType::Float8))
 }

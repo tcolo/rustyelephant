@@ -982,7 +982,12 @@ impl Transformer<'_> {
                 if self.ps.own_aggregate(&o.expr) {
                     return Err(nested(&o.expr));
                 }
-                order.push((self.transform_expr(&o.expr)?, o.desc, o.nulls_first.unwrap_or(o.desc)));
+                let n = self.transform_expr(&o.expr)?;
+                let desc = match DataType::from_oid(expr_type(&n)) {
+                    Some(t) => crate::analyze::sort_desc(o, if t == DataType::Unknown { &DataType::Text } else { &t })?,
+                    None => o.desc,
+                };
+                order.push((n, desc, o.nulls_first.unwrap_or(desc)));
             }
             if distinct
                 && let Some(o) = order_by.iter().find(|o| !args.contains(&o.expr)) {

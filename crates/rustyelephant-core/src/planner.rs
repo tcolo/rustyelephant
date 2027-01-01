@@ -202,8 +202,11 @@ impl Tree {
                 Shape::Join { join, left: Box::new(left.without(gone, change)?), right: Box::new(right.without(gone, change)?), on }
             }
         };
-        if let Shape::Join { left, right, .. } = &shape {
-            above.retain(|q| !left.above.contains(q) && !right.above.contains(q));
+        // (what is checked below holds above, unless the join adds rows that
+        // lack that side)
+        if let Shape::Join { join, left, right, .. } = &shape {
+            let keeps = |t: &Tree, others: &[JoinType], q: &BExpr| !others.contains(join) && t.above.contains(q);
+            above.retain(|q| !keeps(left, &[JoinType::Right, JoinType::Full, JoinType::RightAnti], q) && !keeps(right, &[JoinType::Left, JoinType::Full, JoinType::Anti], q));
         }
         Some(Tree { shape, above })
     }
@@ -513,6 +516,12 @@ impl Flat<'_> {
                 }
                 _ => self.leaf(p, width, at),
             },
+            // pull_up_constant_function(), of a function that the system has
+            // (constant_functions() did it for the others)
+            Plan::FunctionScan { func: crate::syscat::Srf::Scalar(_), args, ordinality: false, .. } if width == 1 && args.len() == 1 && matches!(optimizer::constant(&args[0]), BExpr::Const(_)) => {
+                let (t, _) = self.leaf(&Plan::Result, 0, at);
+                (t, vec![optimizer::constant(&args[0])])
+            }
             // pull_up_simple_values()
             Plan::ValuesScan { rows } if one_row(p) => {
                 let (t, out) = self.leaf(&Plan::Result, 0, at);
@@ -683,7 +692,7 @@ fn sublink(q: &BExpr) -> Option<(SubLinkKind, &Query, Option<&BExpr>, bool)> {
 fn values_list(q: &BExpr) -> Option<BExpr> {
     let (SubLinkKind::Any, query, Some(test), false) = sublink(q)? else { return None };
     let Plan::ValuesScan { rows } = &query.plan else { return None };
-    let list: Option<Vec<BExpr>> = rows.iter().map(|r| if let [e @ BExpr::Const(_)] = &r[..] { Some(e.clone()) } else { None }).collect();
+    let list: Option<Vec<BExpr>> = rows.iter().map(|r| if let [e] = &r[..] && let c @ BExpr::Const(_) = optimizer::constant(e) { Some(c) } else { None }).collect();
     let list = list.filter(|l| l.len() > 1)?;
     (!has_volatile(test) && !matches!(test, BExpr::Row(..)) && !row_columns(test).is_empty()).then(|| BExpr::InList { expr: Box::new(test.clone()), list, negated: false })
 }

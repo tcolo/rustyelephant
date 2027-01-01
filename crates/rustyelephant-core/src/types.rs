@@ -534,6 +534,7 @@ impl DataType {
         Ok(match name {
             "oid" => DataType::Oid,
             "regclass" => DataType::Reg(RegKind::Class),
+            "record" => DataType::Record,
             "regtype" => DataType::Reg(RegKind::Type),
             // a cursor's name
             "refcursor" => DataType::Text,

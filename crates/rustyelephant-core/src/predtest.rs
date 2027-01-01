@@ -181,6 +181,9 @@ pub(crate) fn strict_for(clause: &BExpr, sub: &BExpr, allow_false: bool) -> bool
             any(&[left]) && (filled || allow_false && !all) || any(&[right])
         }
         BExpr::Const(d) => d.is_null(),
+        // (find_nonnullable_rels(): these are false then)
+        BExpr::IsNull { expr, negated: true } => allow_false && strict_for(expr, sub, false),
+        BExpr::IsBool { expr, value: Some(_), negated: false } => allow_false && strict_for(expr, sub, false),
         _ => false,
     }
 }

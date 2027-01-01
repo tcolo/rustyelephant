@@ -986,5 +986,6 @@ pub fn ordering(op: u32) -> Option<(bool, bool)> {
     let found = with_all(|_, all| all.filter(|m| !m.func && m.method == BTREE && m.object == op && m.sort == 0 && m.left == m.right && matches!(m.number, 1 | 5)).min_by_key(|m| m.family).map(|m| (m.family, m.left, m.number == 5)))?;
     let (family, input, desc) = found;
     let c = Class { oid: if family < FIRST_NORMAL_OID { 0 } else { u32::MAX }, method: BTREE, key: String::new(), family, input, default: false, stored: 0, comment: None };
-    Some((desc, like_default(&c).0))
+    // (record_image_ops)
+    Some((desc, family != 3194 && like_default(&c).0))
 }

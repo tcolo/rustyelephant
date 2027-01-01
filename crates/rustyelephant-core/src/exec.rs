@@ -889,6 +889,10 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
         Plan::FunctionScan { func, args, ordinality, .. } => {
             let none: Row = vec![];
             let empty = levels(outer).1.unwrap_or(&none);
+            if *func == crate::syscat::Srf::RowsFrom {
+                let rows = rows_from(args, empty, ctx, outer)?;
+                return push_all(rows.into_iter().enumerate().map(|(i, r)| with_ordinality(r, *ordinality, i)), sink);
+            }
             if let [BExpr::UserFn { call, args }] = args.as_slice() {
                 let rows = user_rows(call, args, empty, ctx, outer)?;
                 return push_all(rows.into_iter().enumerate().map(|(i, r)| with_ordinality(r, *ordinality, i)), sink);
@@ -921,7 +925,9 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
         }
         Plan::LateralFunction { left, func, args, ordinality, qual, outer: left_join, width, .. } => run(left, ctx, outer, &mut |lr| {
             let mut matched = false;
-            let found: Vec<Row> = if let [BExpr::UserFn { call, args }] = args.as_slice() {
+            let found: Vec<Row> = if *func == crate::syscat::Srf::RowsFrom {
+                rows_from(args, &lr, ctx, outer)?
+            } else if let [BExpr::UserFn { call, args }] = args.as_slice() {
                 user_rows(call, args, &lr, ctx, outer)?
             } else {
                 let mut vals = Vec::with_capacity(args.len());
@@ -3290,6 +3296,36 @@ fn with_ordinality(mut r: Row, ordinality: bool, i: usize) -> Row {
         r.push(Datum::Int8(i as i64 + 1));
     }
     r
+}
+
+/// FunctionNext(): the rows of several functions side by side, with NULLs
+/// where one has no more
+fn rows_from(args: &[BExpr], row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Vec<Row>> {
+    let mut all: Vec<(usize, std::vec::IntoIter<Row>)> = Vec::new();
+    for f in args.chunks(2) {
+        let [BExpr::Const(Datum::Int4(width)), call] = f else { return pg_err!(code::INTERNAL_ERROR, "no function of ROWS FROM") };
+        let rows = match call {
+            BExpr::UserFn { call, args } => user_rows(call, args, row, ctx, outer)?,
+            BExpr::SrfCall { func, args } => {
+                let vals = args.iter().map(|a| eval(a, row, ctx, outer)).collect::<PgResult<Vec<_>>>()?;
+                srf_eval(*func, &vals, ctx)?.into_iter().map(|d| srf_row(*func, d)).collect()
+            }
+            e => vec![vec![eval(e, row, ctx, outer)?]],
+        };
+        all.push((*width as usize, rows.into_iter()));
+    }
+    let n = all.iter().map(|f| f.1.len()).max().unwrap_or(0);
+    Ok((0..n)
+        .map(|_| {
+            let mut out = Vec::new();
+            for (width, rows) in &mut all {
+                let to = out.len() + *width;
+                out.extend(rows.next().unwrap_or_default());
+                out.resize(to, Datum::Null);
+            }
+            out
+        })
+        .collect())
 }
 
 /// The rows of a user's function in FROM

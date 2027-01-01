@@ -299,7 +299,12 @@ impl<'n> Walk<'n> {
                     s.push((t.refname().to_string(), None));
                 }
             }
-            FromItem::Function { name, args, alias, loc, col_defs, .. } => {
+            FromItem::Function { name, args, alias, loc, col_defs, more, .. } => {
+                for f in more {
+                    f.col_defs.iter_mut().for_each(|c| self.type_name(&mut c.1));
+                    f.args.iter_mut().for_each(|e| self.expr(e));
+                    self.function(&mut f.name, f.loc);
+                }
                 let old = name.clone();
                 col_defs.iter_mut().for_each(|c| self.type_name(&mut c.1));
                 args.iter_mut().for_each(|e| self.expr(e));
