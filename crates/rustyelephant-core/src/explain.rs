@@ -806,7 +806,7 @@ impl Explainer<'_> {
             (None, Datum::Array(a)) => DataType::Array(Box::new(DataType::from_oid(a.elem_oid).unwrap_or(DataType::Text))),
             _ => DataType::Text,
         };
-        Node::Const { ty: ty.oid(), typmod: -1, value: d.clone() }
+        Node::Const { ty: ty.oid(), typmod: -1, value: if self.estimating { crate::planner::looked_at(d) } else { d.clone() } }
     }
 
     /// The node an expression came from, over the columns `cols`

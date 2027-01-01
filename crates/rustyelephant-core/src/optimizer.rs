@@ -68,6 +68,13 @@ pub struct Enable {
     pub gathermerge: bool,
 }
 
+impl Enable {
+    /// Is no kind of node off? (Then the costs alone decide)
+    fn every_way(&self) -> bool {
+        self.seqscan && self.indexscan && self.bitmapscan && self.indexonlyscan && self.nestloop && self.hashjoin && self.mergejoin && self.sort && self.hashagg
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         let enable = Enable { seqscan: true, indexscan: true, bitmapscan: true, nestloop: true, hashjoin: true, mergejoin: true, material: true, sort: true, indexonlyscan: true, hashagg: true, incsort: true, memoize: true, selfjoin: true, groupkeys: true, distinctkeys: true, partwise_join: false, partwise_agg: false, eager: true, pruning: true, parallel_append: true, parallel_hash: true, gathermerge: true };
@@ -89,6 +96,28 @@ pub fn optimize_query(q: Query, cat: &Catalog, s: &Settings) -> Query {
 pub fn optimize_select(q: Query, cat: &Catalog, s: &Settings) -> Query {
     if s.config.workers == 0 || !crate::parallel::is_allowed(&q.plan) {
         return optimize_query(q, cat, s);
+    }
+    // (a plan that costs less than to start workers is not looked for twice.
+    // To plan a join of many is what takes long)
+    fn relations(p: &Plan, plain: &mut bool, nested: &mut bool) -> usize {
+        *nested |= matches!(p, Plan::SubqueryScan { .. });
+        *plain &= !matches!(p, Plan::With { .. } | Plan::RecursiveUnion { .. }) && !p.exprs().into_iter().any(has_sublink);
+        usize::from(matches!(p, Plan::SeqScan { .. })) + p.inputs().into_iter().map(|p| relations(p, plain, nested)).sum::<usize>()
+    }
+    let (setup, mut plain, mut nested) = (s.config.parallel_setup, true, false);
+    let n = relations(&q.plan, &mut plain, &mut nested);
+    if n == 0 && plain && !s.force_gather {
+        return optimize_query(q, cat, s);
+    }
+    if setup > 0.0 && !s.force_gather && s.enable.every_way() && n <= 3 {
+        planner::take_chosen();
+        let alone = optimize_query(q.clone(), cat, s);
+        let (total, rows) = planner::take_chosen();
+        // (what is above so few rows does not cost much)
+        let little = plain && !nested && total > 0.0 && total <= setup / 4.0 && rows <= setup;
+        if little || crate::explain::estimate(cat, s, &alone.plan, 0).0.total <= setup {
+            return alone;
+        }
     }
     let mut q = optimize_query(q, cat, &Settings { parallel: true, ..s.clone() });
     // standard_planner(): debug_parallel_query
@@ -1794,9 +1823,8 @@ pub fn prune_at_start(p: &mut Plan, generic: bool, value: &dyn Fn(&BExpr) -> Opt
 /// Does it have a part that is only known when the query runs?
 fn later(e: &BExpr) -> bool {
     let mut found = false;
-    e.transform(&mut |x| {
+    e.visit(&mut |x| {
         found |= !matches!(x, BExpr::Column(_) | BExpr::Const(_)) && is_steady(x);
-        None
     });
     found
 }
@@ -2028,9 +2056,8 @@ fn pull_up(p: Plan) -> Plan {
 /// Does it have a set-returning function?
 pub(crate) fn has_set(e: &BExpr) -> bool {
     let mut found = false;
-    e.transform(&mut |x| {
+    e.visit(&mut |x| {
         found |= x.returns_set();
-        None
     });
     found
 }
@@ -2536,18 +2563,16 @@ fn hashed_exists(q: &Query) -> Option<(Query, Vec<BExpr>)> {
 
 pub(crate) fn has_sublink(e: &BExpr) -> bool {
     let mut found = false;
-    e.transform(&mut |x| {
+    e.visit(&mut |x| {
         found |= matches!(x, BExpr::SubLink { .. });
-        None
     });
     found
 }
 
 pub(crate) fn has_volatile(e: &BExpr) -> bool {
     let mut found = false;
-    e.transform(&mut |x| {
+    e.visit(&mut |x| {
         found |= is_volatile(x);
-        None
     });
     found
 }

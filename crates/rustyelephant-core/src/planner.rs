@@ -1130,6 +1130,16 @@ struct Planner<'a> {
     looks: std::cell::RefCell<HashMap<(usize, Vec<usize>), Option<Rc<BitLook>>>>,
 }
 
+thread_local! {
+    static CHOSEN: std::cell::Cell<(f64, f64)> = const { std::cell::Cell::new((0.0, 0.0)) };
+}
+
+/// The cost and the rows of the largest scan or join that was planned since
+/// this was called last
+pub fn take_chosen() -> (f64, f64) {
+    CHOSEN.with(|c| c.take())
+}
+
 /// The best plan for a tree of joins, or for a table with conditions; and
 /// by how many keys of the order that is wanted its rows are sorted. None:
 /// not such a tree
@@ -1396,6 +1406,10 @@ impl<'a> Planner<'a> {
         };
         let safe = out.iter().all(crate::parallel::is_safe);
         let (path, sorted, order, disabled) = self.choose(&top, w, ordered, safe);
+        CHOSEN.with(|c| {
+            let (total, rows) = c.get();
+            c.set((total.max(path.cost.total), rows.max(path.cost.rows)));
+        });
         // (a key that says nothing new is there with those before it)
         upto.push(self.order.len());
         let same: Vec<usize> = if ordered { (0..w.order.len()).filter(|n| upto[*n] == upto[*n + 1]).collect() } else { vec![] };
@@ -5216,6 +5230,17 @@ fn range_operator(op: crate::adt::rangetypes::RangeOp) -> Option<&'static str> {
     })
 }
 
+/// A value as far as the estimates look at it: no statistics have more of a
+/// long one than its start, which can be hundreds of megabytes
+pub fn looked_at(d: &Datum) -> Datum {
+    const START: usize = 4096;
+    match d {
+        Datum::Text(t) if t.len() > START => Datum::Text(t[..t.floor_char_boundary(START)].into()),
+        Datum::Bytea(b) if b.len() > START => Datum::Bytea(b[..START].to_vec().into()),
+        d => d.clone(),
+    }
+}
+
 /// An expression as far as the estimates look at it. (The binder's own nodes
 /// are only kept for EXPLAIN)
 pub fn to_node(e: &BExpr, ty: &dyn Fn(usize) -> DataType) -> Node {
@@ -5246,7 +5271,7 @@ pub fn to_node(e: &BExpr, ty: &dyn Fn(usize) -> DataType) -> Node {
             Datum::TsQuery(_) => 3615,
             _ => 25,
         };
-        Node::Const { ty: t, typmod: -1, value: d.clone() }
+        Node::Const { ty: t, typmod: -1, value: looked_at(d) }
     };
     // the operators compare the operands as they are
     fn own(e: &BExpr) -> &BExpr {

@@ -1041,6 +1041,15 @@ impl BExpr {
         matches!(self, BExpr::SrfCall { func, .. } if !matches!(func, crate::syscat::Srf::Json(crate::adt::json::JsonSrf::Record { set: false, .. })))
     }
 
+    /// Look at it and all in it. (Without a copy of its constants, which can
+    /// be large)
+    pub fn visit(&self, f: &mut dyn FnMut(&BExpr)) {
+        self.transform(&mut |x| {
+            f(x);
+            matches!(x, BExpr::Const(_)).then_some(BExpr::WindowRef(0))
+        });
+    }
+
     pub fn transform(&self, f: &mut dyn FnMut(&BExpr) -> Option<BExpr>) -> BExpr {
         if let Some(r) = f(self) {
             return r;

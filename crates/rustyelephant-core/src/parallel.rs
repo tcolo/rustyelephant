@@ -622,12 +622,11 @@ fn one(e: &BExpr) -> Hazard {
 
 fn hazard(e: &BExpr) -> Hazard {
     let mut worst = Hazard::Safe;
-    e.transform(&mut |x| {
+    e.visit(&mut |x| {
         let h = one(x);
         if h > worst {
             worst = h;
         }
-        None
     });
     worst
 }
@@ -665,12 +664,11 @@ pub fn is_allowed(p: &Plan) -> bool {
     own && p.inputs().into_iter().all(is_allowed)
         && p.exprs().into_iter().all(|e| {
             let mut ok = true;
-            e.transform(&mut |x| {
+            e.visit(&mut |x| {
                 ok &= match x {
                     BExpr::SubLink { plan, .. } => is_allowed(&plan.plan),
                     x => one(x) != Hazard::Unsafe,
                 };
-                None
             });
             ok
         })
