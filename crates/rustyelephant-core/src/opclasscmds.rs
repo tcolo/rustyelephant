@@ -802,6 +802,10 @@ pub fn set_user_classes(c: std::sync::Arc<Classes>) {
     CLASSES.with(|x| *x.borrow_mut() = c);
 }
 
+pub fn user_classes() -> std::sync::Arc<Classes> {
+    CLASSES.with(|x| x.borrow().clone())
+}
+
 type All<'a, T> = Box<dyn Iterator<Item = &'a T> + 'a>;
 
 fn with_all<R>(f: impl FnOnce(All<Class>, All<Member>) -> R) -> R {

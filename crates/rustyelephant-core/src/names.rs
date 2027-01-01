@@ -16,7 +16,6 @@ use crate::pgcat::quote_identifier;
 use crate::analyze::SessionInfo;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::rc::Rc;
 use std::sync::Arc;
 
 const OPEN: char = '\u{1d}';
@@ -208,7 +207,7 @@ pub struct Current {
 }
 
 thread_local! {
-    static CURRENT: RefCell<Option<Rc<Current>>> = const { RefCell::new(None) };
+    static CURRENT: RefCell<Option<Arc<Current>>> = const { RefCell::new(None) };
 }
 
 /// A schema of the catalog
@@ -306,22 +305,33 @@ pub fn enter(cat: &Catalog, sess: &SessionInfo) -> Arc<Path> {
         {
             let path = c.path.clone();
             if !Arc::ptr_eq(&c.twins, &cat.twins) {
-                *c = Rc::new(Current { setting: setting.into(), user: sess.user.clone(), role: sess.me.role, sec: cat.sec.clone(), schemas: cat.schemas.clone(), twins: cat.twins.clone(), path: path.clone() });
+                *c = Arc::new(Current { setting: setting.into(), user: sess.user.clone(), role: sess.me.role, sec: cat.sec.clone(), schemas: cat.schemas.clone(), twins: cat.twins.clone(), path: path.clone() });
             }
             return path;
         }
         let path = Arc::new(compute(setting, sess, cat, &sess.temp.schema));
-        *c = Some(Rc::new(Current { setting: setting.into(), user: sess.user.clone(), role: sess.me.role, sec: cat.sec.clone(), schemas: cat.schemas.clone(), twins: cat.twins.clone(), path: path.clone() }));
+        *c = Some(Arc::new(Current { setting: setting.into(), user: sess.user.clone(), role: sess.me.role, sec: cat.sec.clone(), schemas: cat.schemas.clone(), twins: cat.twins.clone(), path: path.clone() }));
         path
     })
 }
 
 /// Puts the path back that is in effect now, when a function that may have
 /// its own ends
-pub struct Kept(Option<Rc<Current>>);
+pub struct Kept(Option<Arc<Current>>);
 
 pub fn keep() -> Kept {
     Kept(CURRENT.with_borrow(|c| c.clone()))
+}
+
+/// The path that is in effect, for another thread
+pub type Saved = Option<Arc<Current>>;
+
+pub fn save() -> Saved {
+    CURRENT.with_borrow(|c| c.clone())
+}
+
+pub fn restore(s: &Saved) {
+    CURRENT.set(s.clone());
 }
 
 /// Names are looked up in pg_catalog, and in the schema if it is another
@@ -334,7 +344,7 @@ pub fn enter_system(schema: &str) {
     CURRENT.with_borrow_mut(|c| {
         if let Some(c) = c {
             let path = Path { schemas, system: 0, explicit_system: false, temp: c.path.temp.clone(), temp_there: false, temp_listed: false };
-            *c = Rc::new(Current { setting: String::new(), user: String::new(), role: c.role, sec: c.sec.clone(), schemas: c.schemas.clone(), twins: Default::default(), path: Arc::new(path) });
+            *c = Arc::new(Current { setting: String::new(), user: String::new(), role: c.role, sec: c.sec.clone(), schemas: c.schemas.clone(), twins: Default::default(), path: Arc::new(path) });
         }
     });
 }

@@ -24,7 +24,8 @@ use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Condvar, Mutex};
 
 /// Where scans get their rows: the storage engine under a transaction snapshot.
 pub trait RowSource {
@@ -79,6 +80,33 @@ pub trait RowSource {
         None
     }
     fn leave(&self, _c: crate::storage::Caller) {}
+    /// for a scan that several threads share: the key where a piece of a
+    /// range ends that has about so many pages
+    fn piece(&self, _table: &str, _index: Option<&str>, _range: &KeyRange, _back: bool, _leaves: usize) -> PgResult<Option<Vec<Datum>>> {
+        Ok(None)
+    }
+    /// the rows of a part of a table, and the key to go on after
+    fn scan_piece(&self, table: &str, _range: &KeyRange, n: usize, keep: Option<&[bool]>) -> PgResult<(Vec<Row>, Option<Vec<Datum>>)> {
+        self.scan_first(table, n, keep)
+    }
+    /// what a bitmap has, in the table's order, and how many each of its
+    /// indexes has found; and the rows with these keys
+    fn bitmap_keys(&self, _table: &str, _b: &Found) -> PgResult<(Vec<Vec<Datum>>, Vec<u64>)> {
+        Ok((vec![], vec![]))
+    }
+    fn rows_by_keys(&self, _table: &str, _keys: &[Vec<Datum>], _keep: Option<&[bool]>) -> PgResult<Vec<Row>> {
+        Ok(vec![])
+    }
+    /// the same source for another thread, if it can have one
+    fn reader(&self) -> Option<crate::parallel::Reader<'_>> {
+        None
+    }
+    /// a thread takes part in a scan of the table
+    fn started(&self, _table: &str) {}
+    /// take the lock that a scan of the table takes
+    fn lock_to_read(&self, _table: &str) -> PgResult<()> {
+        Ok(())
+    }
     /// the storage and transaction the rows come from
     fn transaction(&self) -> Option<(&crate::storage::Storage, &crate::storage::Txn)> {
         None
@@ -218,7 +246,7 @@ pub struct ExecCtx<'a> {
     /// the rows that the running tests of SubLinks look at
     subvalues: RefCell<Vec<Row>>,
     /// a sort of which only so many rows are read: its node, and how many
-    bound: std::cell::Cell<Option<(usize, usize)>>,
+    pub(crate) bound: std::cell::Cell<Option<(usize, usize)>>,
     /// work_mem and what hash tables may use, in bytes
     memory: std::cell::OnceCell<(f64, f64)>,
     /// the work tables of running recursive unions
@@ -229,11 +257,32 @@ pub struct ExecCtx<'a> {
     pub instr: Option<&'a Instrumentation>,
     /// the table of the row that a statement changes (BExpr::TableOid)
     pub tableoid: std::cell::Cell<u32>,
+    /// below a Gather: what its processes share
+    shared: RefCell<Option<Arc<crate::parallel::Shared>>>,
 }
 
 impl<'a> ExecCtx<'a> {
     pub fn new(catalog: &'a Catalog, rows: &'a dyn RowSource, params: &'a [Datum], session: &'a SessionInfo) -> Self {
-        ExecCtx { catalog, rows, params, session, cache: RefCell::new(HashMap::new()), hashed: RefCell::new(HashMap::new()), subvalues: Default::default(), worktables: RefCell::new(HashMap::new()), ctes: Default::default(), bound: Default::default(), memory: Default::default(), instr: None, tableoid: Default::default() }
+        ExecCtx { catalog, rows, params, session, cache: RefCell::new(HashMap::new()), hashed: RefCell::new(HashMap::new()), subvalues: Default::default(), worktables: RefCell::new(HashMap::new()), ctes: Default::default(), bound: Default::default(), memory: Default::default(), instr: None, tableoid: Default::default(), shared: Default::default() }
+    }
+
+    /// What the processes below a Gather share, if there are several
+    fn shared(&self) -> Option<Arc<crate::parallel::Shared>> {
+        self.shared.borrow().clone()
+    }
+
+    /// Run below a Gather, or (None) not any more
+    pub(crate) fn share(&self, s: Option<Arc<crate::parallel::Shared>>) -> Option<Arc<crate::parallel::Shared>> {
+        self.shared.replace(s)
+    }
+
+    /// The results of InitPlans, for a worker (SerializeParamExecParams())
+    pub(crate) fn known(&self) -> Vec<(Arc<Query>, Vec<Row>)> {
+        self.cache.borrow().values().map(|(q, r)| (q.clone(), (**r).clone())).collect()
+    }
+
+    pub(crate) fn know(&self, all: &[(Arc<Query>, Vec<Row>)]) {
+        self.cache.borrow_mut().extend(all.iter().map(|(q, r)| (Arc::as_ptr(q) as usize, (q.clone(), Rc::new(r.clone())))));
     }
 
     pub(crate) fn memory(&self) -> (f64, f64) {
@@ -401,7 +450,7 @@ fn charged(used: isize, n: usize, each: usize, tuples: usize) -> f64 {
 }
 
 /// About how many bytes a value takes
-fn bytes_of(d: &Datum) -> usize {
+pub(crate) fn bytes_of(d: &Datum) -> usize {
     match d {
         Datum::Null => 0,
         Datum::Bool(_) => 1,
@@ -558,7 +607,7 @@ pub fn exec_query(q: &Query, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<V
 pub fn exec_plan(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Vec<Row>> {
     match p {
         // no row by row copy for the rows of a whole table
-        Plan::SeqScan { table, .. } if ctx.instr.is_none() => return ctx.rows.scan(table),
+        Plan::SeqScan { table, rel } if ctx.instr.is_none() && rel.parallel == 0 => return ctx.rows.scan(table),
         Plan::Values { rows, .. } if ctx.instr.is_none() => return Ok(rows.clone()),
         _ => {}
     }
@@ -592,7 +641,7 @@ pub fn run_discard(q: &Query, ctx: &ExecCtx) -> PgResult<()> {
 }
 
 /// Where a node's rows go. The answer is whether more rows are wanted.
-type Sink<'s> = dyn FnMut(Row) -> PgResult<bool> + 's;
+pub(crate) type Sink<'s> = dyn FnMut(Row) -> PgResult<bool> + 's;
 
 fn push_all(rows: impl IntoIterator<Item = Row>, sink: &mut Sink) -> PgResult<bool> {
     for r in rows {
@@ -743,7 +792,7 @@ fn limit_value(e: &Option<BExpr>, state: &'static str, what: &str, ctx: &ExecCtx
 }
 
 /// Run a plan, sending its rows to `sink`. False if the sink wanted no more.
-fn run(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> PgResult<bool> {
+pub(crate) fn run(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> PgResult<bool> {
     let Some(instr) = ctx.instr else { return run_node(p, ctx, outer, sink) };
     let mut seen = Instr { loops: 1, ..Default::default() };
     // the time the consumers take is not the node's
@@ -921,6 +970,22 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
             if a.merge && parts.len() > 1 {
                 return merge_append(&a.order, &parts, &row, ctx, outer, sink);
             }
+            if a.parallel > 0
+                && let Some(shared) = ctx.shared()
+            {
+                // choose_next_subplan_for_worker()
+                let state = shared.parts(node_key(p), a.parts.len());
+                let mut done = vec![false; a.parts.len()];
+                while let Some(i) = state.next(&done, a.alone, |i| gone.contains(&a.parts[i].oid) && a.parts[i].oid != 0) {
+                    let part = &a.parts[i];
+                    if !run(&part.plan, ctx, outer, &mut |r| sink(row(part, r)))? {
+                        return Ok(false);
+                    }
+                    done[i] = true;
+                    state.finish(i);
+                }
+                return Ok(true);
+            }
             for part in parts {
                 let more = run(&part.plan, ctx, outer, &mut |r| sink(row(part, r)))?;
                 if !more {
@@ -931,6 +996,27 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
         }
         Plan::SeqScan { table, rel } => {
             let keep = rel.keep.as_deref();
+            if rel.parallel > 0
+                && let Some(shared) = ctx.shared()
+            {
+                // table_parallelscan_nextpage()
+                let state = shared.scan(node_key(p), || vec![KeyRange::default()]);
+                let mut first = true;
+                while let Some(r) = state.next(|r, n| ctx.rows.piece(table, None, r, false, n), false)? {
+                    let mut left = Some(r);
+                    while let Some(r) = left {
+                        let (rows, next) = ctx.rows.scan_piece(table, &r, 1000, keep)?;
+                        left = next.map(|k| KeyRange { lo: Some((k, false)), ..r });
+                        if std::mem::take(&mut first) {
+                            ctx.rows.started(table);
+                        }
+                        if !push_all(rows, sink)? {
+                            return Ok(false);
+                        }
+                    }
+                }
+                return Ok(true);
+            }
             // a few rows first: often enough for LIMIT or EXISTS
             let (mut rows, mut next) = ctx.rows.scan_first(table, 100, keep)?;
             loop {
@@ -942,6 +1028,25 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
             }
         }
         Plan::IndexScan { table, rel, tree: Some(tree), .. } => {
+            if rel.parallel > 0
+                && let Some(shared) = ctx.shared()
+            {
+                // (one of them finds the keys)
+                let state = shared.keys(node_key(p), || {
+                    let found = eval_bitmap(&tree.root, ctx, outer)?;
+                    let (keys, counts) = ctx.rows.bitmap_keys(table, &found)?;
+                    if let Some(instr) = ctx.instr {
+                        bitmap_counts(&tree.root, &found, &mut counts.into_iter(), instr);
+                    }
+                    Ok(keys)
+                })?;
+                while let Some(keys) = state.next() {
+                    if !push_all(ctx.rows.rows_by_keys(table, keys, rel.keep.as_deref())?, sink)? {
+                        return Ok(false);
+                    }
+                }
+                return Ok(true);
+            }
             let found = eval_bitmap(&tree.root, ctx, outer)?;
             let (rows, counts) = ctx.rows.bitmap(table, &found, rel.keep.as_deref())?;
             if let Some(instr) = ctx.instr {
@@ -959,11 +1064,51 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
                     instr.add(node_key(p), i);
                 }
             };
+            if rel.parallel > 0
+                && *order == ScanOrder::Table
+                && let Some(shared) = ctx.shared()
+            {
+                let state = shared.keys(node_key(p), || {
+                    count(Instr { searches: evaluated.len() as u64, ..Default::default() });
+                    Ok(ctx.rows.bitmap_keys(table, &Found::Index(index.clone(), std::mem::take(&mut evaluated)))?.0)
+                })?;
+                while let Some(keys) = state.next() {
+                    if !push_all(ctx.rows.rows_by_keys(table, keys, keep)?, sink)? {
+                        return Ok(false);
+                    }
+                }
+                return Ok(true);
+            }
             count(Instr { searches: evaluated.len() as u64, ..Default::default() });
             if *order != ScanOrder::Table {
                 let back = *order == ScanOrder::Backward;
                 if back {
                     evaluated.reverse();
+                }
+                if rel.parallel > 0
+                    && let Some(shared) = ctx.shared()
+                {
+                    // _bt_parallel_seize()
+                    let state = shared.scan(node_key(p), || evaluated);
+                    while let Some(r) = state.next(|r, n| ctx.rows.piece(table, Some(index), r, back, n), back)? {
+                        let mut left = Some(r);
+                        while let Some(r) = left {
+                            let rows;
+                            (rows, left) = if *only {
+                                let (rows, next, there) = ctx.rows.index_only(table, index, &r, back, 1000)?;
+                                if there {
+                                    count(Instr { heap: rows.len() as u64, ..Default::default() });
+                                }
+                                (rows, next)
+                            } else {
+                                ctx.rows.index_some(table, index, &r, back, 1000, keep)?
+                            };
+                            if !push_all(rows, sink)? {
+                                return Ok(false);
+                            }
+                        }
+                    }
+                    return Ok(true);
                 }
                 // a few rows first: often enough for LIMIT
                 let mut n = 10;
@@ -1195,6 +1340,7 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
                 }
             })
         }
+        Plan::Gather(g) => crate::parallel::gather(p, g, ctx, outer, sink),
         Plan::SubqueryScan { query, .. } => {
             // the enclosing query is a level of its own for references
             // further out; of its columns, those of LATERAL are visible
@@ -1573,7 +1719,12 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
             let mut stopped = false;
             if let Some(n) = left {
                 let mut below = &**input;
-                while let Plan::Trim { input, .. } | Plan::Project { input, .. } = below {
+                loop {
+                    let input = match below {
+                        Plan::Trim { input, .. } | Plan::Project { input, .. } => input,
+                        Plan::Gather(g) if g.merge.is_some() => &g.input,
+                        _ => break,
+                    };
                     if matches!(below, Plan::Project { exprs, .. } if exprs.iter().any(BExpr::returns_set)) {
                         break;
                     }
@@ -3469,7 +3620,7 @@ struct Hashed {
     /// with the lower half of the hash value
     links: Vec<(u32, u32)>,
     /// right and full joins: which rows have been joined
-    matched: Vec<bool>,
+    matched: Vec<AtomicBool>,
     batch: usize,
     batches: usize,
     /// false: more batches would not help
@@ -3625,9 +3776,148 @@ impl Hashed {
     }
 }
 
+/// A hash join, without its rows. If its condition says more than that the
+/// keys are equal, all of it is checked for the rows that have the same ones
+struct HashJoin<'a> {
+    join: JoinType,
+    qual: &'a BExpr,
+    keys: &'a [(BExpr, BExpr)],
+    left_width: usize,
+    right_width: usize,
+    ctx: &'a ExecCtx<'a>,
+    outer: Option<&'a Outer<'a>>,
+    /// the columns that are read, of each side
+    keep_l: Kept,
+    keep_r: Kept,
+    /// is there more to the condition than the keys?
+    more_to_it: bool,
+    /// the keys of the right side are columns
+    columns: bool,
+}
+
+impl HashJoin<'_> {
+    /// Rows of the right side without a match are wanted, too
+    fn keep_right(&self) -> bool {
+        matches!(self.join, JoinType::Right | JoinType::Full | JoinType::RightAnti)
+    }
+
+    fn marks(&self) -> bool {
+        self.keep_right() || self.join == JoinType::RightSemi
+    }
+
+    fn fill_left(&self) -> bool {
+        matches!(self.join, JoinType::Left | JoinType::Full | JoinType::Anti)
+    }
+
+    /// (a NULL key joins with nothing)
+    fn key(&self, row: &Row, right: bool) -> PgResult<Option<u64>> {
+        let mut h = hashing::SEED;
+        for (le, re) in self.keys {
+            let v = eval_ref(if right { re } else { le }, row, self.ctx, self.outer)?;
+            if v.is_null() {
+                return Ok(None);
+            }
+            h = hashing::add(h, &v);
+        }
+        Ok(Some(hashing::finish(h)))
+    }
+
+    /// Are the keys equal? None: the comparison is not that simple
+    fn equal(&self, l: &Row, r: &[Datum]) -> PgResult<Option<bool>> {
+        let row = if self.columns { vec![] } else { r.to_vec() };
+        for (le, re) in self.keys {
+            let a = eval_ref(le, l, self.ctx, self.outer)?;
+            let b = match re {
+                BExpr::Column(c) => Cow::Borrowed(&r[*c]),
+                re => eval_ref(re, &row, self.ctx, self.outer)?,
+            };
+            if matches!(*a, Datum::Record(_)) {
+                return Ok(None);
+            }
+            if !hashing::same(&a, &b) {
+                return Ok(Some(false));
+            }
+        }
+        Ok(Some(true))
+    }
+
+    /// The rows for one of the left side
+    fn probe(&self, table: &Hashed, h: u64, mut lr: Row, sink: &mut Sink) -> PgResult<bool> {
+        let (join, marks) = (self.join, self.marks());
+        let (mut matched, mut slim) = (false, false);
+        let mut next = table.first(h);
+        while next != 0 {
+            let i = next as usize - 1;
+            next = table.find(h, table.links[i].0);
+            if matches!(join, JoinType::RightSemi | JoinType::RightAnti) && table.matched[i].load(Relaxed) {
+                continue;
+            }
+            let sure = match self.equal(&lr, table.row(i))? {
+                Some(false) => continue,
+                Some(true) => !self.more_to_it,
+                None => false,
+            };
+            // (others get a copy: not of what nobody reads)
+            if next != 0 && !slim {
+                only(&mut lr, &self.keep_l);
+                slim = true;
+            }
+            // (the last one can have the row itself)
+            let mut row = if sure && next == 0 { std::mem::take(&mut lr) } else { vec![] };
+            row.reserve_exact(self.left_width + self.right_width - row.len());
+            if row.is_empty() {
+                row.extend_from_slice(&lr);
+            }
+            row.extend_from_slice(table.row(i));
+            if !sure && !is_true(Some(self.qual), &row, self.ctx, self.outer)? {
+                continue;
+            }
+            matched = true;
+            if marks {
+                table.matched[i].store(true, Relaxed);
+            }
+            match join {
+                JoinType::Semi => return sink(row),
+                JoinType::Anti => break,
+                JoinType::RightAnti => continue,
+                _ => {}
+            }
+            if !sink(row)? {
+                return Ok(false);
+            }
+        }
+        if !matched && self.fill_left() { sink(null_extend(lr, self.right_width)) } else { Ok(true) }
+    }
+
+    /// A row of the right side by itself
+    fn alone(&self, rr: Row) -> Row {
+        let mut row = vec![Datum::Null; self.left_width];
+        row.extend(rr);
+        row
+    }
+
+    /// The rows of the right side that no other joined with
+    fn leave(&self, table: &mut Hashed, sink: &mut Sink) -> PgResult<bool> {
+        if self.keep_right() {
+            for (rr, _) in table.rows().zip(&table.matched).filter(|(_, m)| !m.load(Relaxed)) {
+                if !sink(self.alone(rr))? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn indexed(&self, table: &mut Hashed) {
+        if self.marks() {
+            table.matched = std::iter::repeat_with(AtomicBool::default).take(table.len()).collect();
+        }
+        table.index();
+    }
+}
+
 /// Hash join: the rows of the right side are found by the hash values of
-/// their keys. If the condition says more than that the keys are equal, all
-/// of it is checked for those that have the same ones. If they need too much memory, both
+/// their keys. If they need too much memory, both
 /// sides are divided into batches by the hash values of their keys
 #[allow(clippy::too_many_arguments)]
 fn hash_join(
@@ -3644,60 +3934,42 @@ fn hash_join(
     outer: Option<&Outer>,
     sink: &mut Sink,
 ) -> PgResult<bool> {
-    let keep_right = matches!(join, JoinType::Right | JoinType::Full | JoinType::RightAnti);
-    let marks = keep_right || join == JoinType::RightSemi;
-    let fill_left = matches!(join, JoinType::Left | JoinType::Full | JoinType::Anti);
-    let (work_mem, hash_mem) = ctx.memory();
-    // the columns that are read, of each side
     let side = |right: bool| -> Kept {
         let c = plan?.keep.as_ref()?;
         Some(Arc::new(c.iter().filter(|c| (**c >= left_width) == right).map(|c| if right { c - left_width } else { *c }).collect()))
     };
-    let (keep_l, keep_r) = (side(false), side(true));
-    // is there more to the condition than the keys?
     fn parts(q: &BExpr) -> usize {
         if let BExpr::And(a, b) = q { parts(a) + parts(b) } else { 1 }
     }
-    let more_to_it = parts(qual) != keys.len();
-    // a NULL key joins with nothing
-    let key = |row: &Row, right: bool| -> PgResult<Option<u64>> {
-        let mut h = hashing::SEED;
-        for (le, re) in keys {
-            let v = eval_ref(if right { re } else { le }, row, ctx, outer)?;
-            if v.is_null() {
-                return Ok(None);
-            }
-            h = hashing::add(h, &v);
-        }
-        Ok(Some(hashing::finish(h)))
+    let j = &HashJoin {
+        join,
+        qual,
+        keys,
+        left_width,
+        right_width,
+        ctx,
+        outer,
+        keep_l: side(false),
+        keep_r: side(true),
+        more_to_it: parts(qual) != keys.len(),
+        columns: keys.iter().all(|k| matches!(k.1, BExpr::Column(_))),
     };
-    // are the keys equal? None: the comparison is not that simple
-    let columns = keys.iter().all(|k| matches!(k.1, BExpr::Column(_)));
-    let equal = |l: &Row, r: &[Datum]| -> PgResult<Option<bool>> {
-        let row = if columns { vec![] } else { r.to_vec() };
-        for (le, re) in keys {
-            let a = eval_ref(le, l, ctx, outer)?;
-            let b = match re {
-                BExpr::Column(c) => Cow::Borrowed(&r[*c]),
-                re => eval_ref(re, &row, ctx, outer)?,
-            };
-            if matches!(*a, Datum::Record(_)) {
-                return Ok(None);
-            }
-            if !hashing::same(&a, &b) {
-                return Ok(Some(false));
-            }
-        }
-        Ok(Some(true))
-    };
+    if let Some(h) = plan
+        && h.parallel > 0
+        && let Some(shared) = ctx.shared()
+    {
+        return parallel_hash_join(p, j, left, right, h, &shared, sink);
+    }
+    let (keep_right, fill_left) = (j.keep_right(), j.fill_left());
+    let (work_mem, hash_mem) = ctx.memory();
     // rows of the right side with a NULL key, if they are wanted
     let mut nulls = Store::new(work_mem);
     let mut load = || -> PgResult<Hashed> {
         let mut table = Hashed::new(plan, hash_mem, right_width);
         run(right, ctx, outer, &mut |mut rr| {
-            match key(&rr, true)? {
+            match j.key(&rr, true)? {
                 Some(k) => {
-                    only(&mut rr, &keep_r);
+                    only(&mut rr, &j.keep_r);
                     table.total += 1;
                     table.insert(k, rr)?;
                 }
@@ -3706,73 +3978,8 @@ fn hash_join(
             }
             Ok(true)
         })?;
-        if marks {
-            table.matched = vec![false; table.len()];
-        }
-        table.index();
+        j.indexed(&mut table);
         Ok(table)
-    };
-    // the rows for one of the left side
-    let probe = |table: &mut Hashed, h: u64, mut lr: Row, sink: &mut Sink| -> PgResult<bool> {
-        let (mut matched, mut slim) = (false, false);
-        let mut next = table.first(h);
-        while next != 0 {
-            let i = next as usize - 1;
-            next = table.find(h, table.links[i].0);
-            if matches!(join, JoinType::RightSemi | JoinType::RightAnti) && table.matched[i] {
-                continue;
-            }
-            let sure = match equal(&lr, table.row(i))? {
-                Some(false) => continue,
-                Some(true) => !more_to_it,
-                None => false,
-            };
-            // (others get a copy: not of what nobody reads)
-            if next != 0 && !slim {
-                only(&mut lr, &keep_l);
-                slim = true;
-            }
-            // (the last one can have the row itself)
-            let mut row = if sure && next == 0 { std::mem::take(&mut lr) } else { vec![] };
-            row.reserve_exact(left_width + right_width - row.len());
-            if row.is_empty() {
-                row.extend_from_slice(&lr);
-            }
-            row.extend_from_slice(table.row(i));
-            if !sure && !is_true(Some(qual), &row, ctx, outer)? {
-                continue;
-            }
-            matched = true;
-            if marks {
-                table.matched[i] = true;
-            }
-            match join {
-                JoinType::Semi => return sink(row),
-                JoinType::Anti => break,
-                JoinType::RightAnti => continue,
-                _ => {}
-            }
-            if !sink(row)? {
-                return Ok(false);
-            }
-        }
-        if !matched && fill_left { sink(null_extend(lr, right_width)) } else { Ok(true) }
-    };
-    let alone = |rr: Row| {
-        let mut row = vec![Datum::Null; left_width];
-        row.extend(rr);
-        row
-    };
-    // the rows of the right side that no other joined with
-    let leave = |table: &mut Hashed, sink: &mut Sink| -> PgResult<bool> {
-        if keep_right {
-            for (rr, _) in table.rows().zip(&table.matched).filter(|(_, m)| !**m) {
-                if !sink(alone(rr))? {
-                    return Ok(false);
-                }
-            }
-        }
-        Ok(true)
     };
     let mut table = None;
     let mut more = run(left, ctx, outer, &mut |mut lr| {
@@ -3780,14 +3987,14 @@ fn hash_join(
             table = Some(load()?);
         }
         let table = table.as_mut().expect("just loaded");
-        let Some(k) = key(&lr, false)? else {
+        let Some(k) = j.key(&lr, false)? else {
             return if fill_left { sink(null_extend(lr, right_width)) } else { Ok(true) };
         };
         let b = table.batch_of(k);
         if b == 0 {
-            return probe(table, k, lr, sink);
+            return j.probe(table, k, lr, sink);
         }
-        only(&mut lr, &keep_l);
+        only(&mut lr, &j.keep_l);
         if table.outer[b].is_none() {
             table.outer[b] = Some(RowFile::create()?);
         }
@@ -3798,7 +4005,7 @@ fn hash_join(
         table = Some(load()?);
     }
     let Some(mut table) = table else { return Ok(more) };
-    more = more && leave(&mut table, sink)?;
+    more = more && j.leave(&mut table, sink)?;
     let mut batch = 1;
     while more && batch < table.batches {
         let (inner, rows) = (table.inner[batch].take(), table.outer[batch].take());
@@ -3814,32 +4021,29 @@ fn hash_join(
             if let Some((f, _)) = inner {
                 let mut f = RowReader::new(f)?;
                 while let Some(rr) = f.next()? {
-                    if let Some(k) = key(&rr, true)? {
+                    if let Some(k) = j.key(&rr, true)? {
                         table.insert(k, rr)?;
                     }
                 }
             }
-            if marks {
-                table.matched = vec![false; table.len()];
-            }
-            table.index();
+            j.indexed(&mut table);
             if let Some(f) = rows {
                 let mut f = RowReader::new(f)?;
                 while let Some(lr) = f.next()? {
-                    let k = key(&lr, false)?.expect("it had one");
+                    let k = j.key(&lr, false)?.expect("it had one");
                     let b = table.batch_of(k);
                     if b != batch {
                         if table.outer[b].is_none() {
                             table.outer[b] = Some(RowFile::create()?);
                         }
                         table.outer[b].as_mut().expect("just made").push(&lr)?;
-                    } else if !probe(&mut table, k, lr, sink)? {
+                    } else if !j.probe(&table, k, lr, sink)? {
                         more = false;
                         break;
                     }
                 }
             }
-            more = more && leave(&mut table, sink)?;
+            more = more && j.leave(&mut table, sink)?;
         }
         batch += 1;
     }
@@ -3849,9 +4053,393 @@ fn hash_join(
     drop(table);
     let mut nulls = nulls.into_reader()?;
     while more && let Some(rr) = nulls.next()? {
-        more = sink(alone(rr))?;
+        more = sink(j.alone(rr))?;
     }
     Ok(more)
+}
+
+// ----------------------------------------------------------------------
+// Parallel hash join: all processes make one table of the right side, and
+// look up their rows of the left side in it
+// ----------------------------------------------------------------------
+
+/// The rows of a table in memory are divided into so many parts, by the
+/// upper bits of the lower half of the hash value
+const PARTS: usize = 32;
+
+fn part_of(h: u64) -> usize {
+    (h as u32 >> 27) as usize
+}
+
+/// Rows of the right side that one process has read: those of the first
+/// batch by part, and files with the others
+struct Mine {
+    cells: Vec<Vec<Datum>>,
+    hashes: Vec<Vec<u64>>,
+    /// one for each batch, when there are several
+    files: Vec<Option<RowFile>>,
+    /// the number of batches it knows of
+    batches: usize,
+    bytes: usize,
+}
+
+impl Mine {
+    fn new() -> Mine {
+        Mine { cells: (0..PARTS).map(|_| vec![]).collect(), hashes: (0..PARTS).map(|_| vec![]).collect(), files: vec![None], batches: 1, bytes: 0 }
+    }
+
+    fn file(&mut self, b: usize, row: &[Datum]) -> PgResult<()> {
+        if self.files[b].is_none() {
+            self.files[b] = Some(RowFile::create()?);
+        }
+        self.files[b].as_mut().expect("just made").push(row)
+    }
+
+    /// Divide them into more batches
+    fn split(&mut self, batches: usize, width: usize, key: &dyn Fn(&Row) -> PgResult<Option<u64>>) -> PgResult<()> {
+        if batches == self.batches {
+            return Ok(());
+        }
+        let old = std::mem::take(&mut self.files);
+        self.batches = batches;
+        self.files = (0..batches).map(|_| None).collect();
+        for f in old.into_iter().flatten() {
+            let mut f = RowReader::new(f)?;
+            while let Some(r) = f.next()? {
+                let h = key(&r)?.expect("it had one");
+                self.file(h as usize & (batches - 1), &r)?;
+            }
+        }
+        for p in 0..PARTS {
+            let mut cells = std::mem::take(&mut self.cells[p]).into_iter();
+            for h in std::mem::take(&mut self.hashes[p]) {
+                let row: Row = cells.by_ref().take(width).collect();
+                let b = h as usize & (batches - 1);
+                if b == 0 {
+                    self.cells[p].extend(row);
+                    self.hashes[p].push(h);
+                } else {
+                    self.bytes -= 16 + tuple_len(&row);
+                    self.file(b, &row)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct HashState {
+    /// 0: reading the right side, 1: making the table of its parts, 2: the
+    /// table is there, 3: the left side is divided into batches, too
+    phase: u8,
+    /// how many processes are at work on that now
+    active: usize,
+    /// what those have left that are done
+    done: Vec<Mine>,
+    /// the parts that are not made yet, by their number, and those that are
+    todo: Vec<(usize, Vec<(Vec<Datum>, Vec<u64>)>)>,
+    made: Vec<(usize, Hashed)>,
+    table: Option<Arc<Vec<Hashed>>>,
+    /// rows of the right side with a NULL key
+    nulls: Vec<Row>,
+    /// the rows without a match were given
+    left: bool,
+    /// by batch: the files of both sides
+    inner: Vec<Vec<RowFile>>,
+    outer: Vec<Vec<RowFile>>,
+    next: usize,
+    /// who still has to divide what he has, since there are more batches
+    behind: usize,
+    grow: bool,
+    total: usize,
+    peak: usize,
+    /// the bytes before the last time
+    before: usize,
+}
+
+struct SharedHash {
+    state: Mutex<HashState>,
+    cv: Condvar,
+    batches: AtomicUsize,
+    bytes: AtomicUsize,
+}
+
+fn parallel_hash_join(p: &Plan, j: &HashJoin, left: &Plan, right: &Plan, plan: &HashPlan, shared: &crate::parallel::Shared, sink: &mut Sink) -> PgResult<bool> {
+    let (ctx, outer, width) = (j.ctx, j.outer, j.right_width);
+    let start = plan.batches.max(1) as usize;
+    let sh = shared.node(node_key(p), || SharedHash {
+        state: Mutex::new(HashState { grow: true, ..Default::default() }),
+        cv: Condvar::new(),
+        batches: AtomicUsize::new(start),
+        bytes: AtomicUsize::new(0),
+    });
+    let lock = || sh.state.lock().unwrap_or_else(|e| e.into_inner());
+    // ExecChooseHashTableSize() with try_combined_hash_mem
+    let hash_mem = ctx.memory().1;
+    let limit = (if start == 1 { hash_mem * (plan.parallel as f64 + 1.0) } else { hash_mem }) as usize;
+    let key = |r: &Row| j.key(r, true);
+    // MultiExecParallelHash(): read a part of the right side
+    let builds = {
+        let mut s = lock();
+        let now = s.phase == 0;
+        s.active += usize::from(now);
+        now
+    };
+    if builds {
+        let (mut mine, mut nulls, mut new, mut total) = (Mine::new(), vec![], 0, 0);
+        mine.split(start, width, &key)?;
+        let adapt = |mine: &mut Mine| -> PgResult<()> {
+            let n = sh.batches.load(Relaxed);
+            if n != mine.batches {
+                let before = mine.bytes;
+                mine.split(n, width, &key)?;
+                sh.bytes.fetch_sub(before - mine.bytes, Relaxed);
+                lock().behind -= 1;
+            }
+            Ok(())
+        };
+        run(right, ctx, outer, &mut |mut rr| {
+            match j.key(&rr, true)? {
+                Some(h) => {
+                    only(&mut rr, &j.keep_r);
+                    total += 1;
+                    let b = h as usize & (mine.batches - 1);
+                    if b != 0 {
+                        mine.file(b, &rr)?;
+                    } else {
+                        let size = 16 + tuple_len(&rr);
+                        mine.bytes += size;
+                        new += size;
+                        mine.hashes[part_of(h)].push(h);
+                        mine.cells[part_of(h)].extend(rr);
+                    }
+                }
+                None if j.keep_right() => nulls.push(rr),
+                None => {}
+            }
+            if new > 32 << 10 {
+                let all = sh.bytes.fetch_add(std::mem::take(&mut new), Relaxed);
+                adapt(&mut mine)?;
+                if all > limit {
+                    // ExecParallelHashIncreaseNumBatches()
+                    let mut s = lock();
+                    let s = &mut *s;
+                    let n = sh.batches.load(Relaxed);
+                    if s.behind == 0 && s.grow && s.phase == 0 && n == mine.batches && n < 1 << 16 {
+                        let now = sh.bytes.load(Relaxed);
+                        s.peak = s.peak.max(now);
+                        if s.before > 0 && now >= s.before {
+                            s.grow = false;
+                        } else if now > limit {
+                            s.before = now;
+                            s.behind = s.active;
+                            for m in &mut s.done {
+                                let before = m.bytes;
+                                m.split(n * 2, width, &key)?;
+                                sh.bytes.fetch_sub(before - m.bytes, Relaxed);
+                            }
+                            sh.batches.store(n * 2, Relaxed);
+                        }
+                    }
+                }
+            }
+            Ok(true)
+        })?;
+        sh.bytes.fetch_add(new, Relaxed);
+        adapt(&mut mine)?;
+        let mut s = lock();
+        // (there may be more since then)
+        let n = sh.batches.load(Relaxed);
+        if n != mine.batches {
+            let before = mine.bytes;
+            mine.split(n, width, &key)?;
+            sh.bytes.fetch_sub(before - mine.bytes, Relaxed);
+            s.behind -= 1;
+        }
+        s.done.push(mine);
+        s.nulls.append(&mut nulls);
+        s.total += total;
+        s.active -= 1;
+        if s.active == 0 {
+            // all of the right side is read
+            s.peak = s.peak.max(sh.bytes.load(Relaxed));
+            s.inner = (0..n).map(|_| vec![]).collect();
+            s.outer = (0..n).map(|_| vec![]).collect();
+            let mut parts: Vec<(usize, Vec<_>)> = (0..PARTS).map(|i| (i, vec![])).collect();
+            for m in std::mem::take(&mut s.done) {
+                for (i, c) in m.cells.into_iter().zip(m.hashes).enumerate() {
+                    parts[i].1.push(c);
+                }
+                for (b, f) in m.files.into_iter().enumerate() {
+                    s.inner[b].extend(f);
+                }
+            }
+            s.todo = parts;
+            s.phase = 1;
+        }
+        drop(s);
+        sh.cv.notify_all();
+    }
+    // the parts of the table, each by one process
+    let (mut s, _) = shared.wait(&sh.state, &sh.cv, |s| (s.phase > 0).then_some(()))?;
+    while let Some((i, rows)) = s.todo.pop() {
+        drop(s);
+        let mut t = Hashed::new(None, 0.0, width);
+        t.cells.reserve_exact(rows.iter().map(|r| r.0.len()).sum());
+        for (mut c, mut h) in rows {
+            t.cells.append(&mut c);
+            t.hashes.append(&mut h);
+        }
+        j.indexed(&mut t);
+        s = lock();
+        s.made.push((i, t));
+        if s.made.len() == PARTS {
+            let mut all = std::mem::take(&mut s.made);
+            all.sort_by_key(|p| p.0);
+            s.table = Some(Arc::new(all.into_iter().map(|p| p.1).collect()));
+            s.phase = 2;
+            sh.cv.notify_all();
+        }
+    }
+    drop(s);
+    let (mut s, _) = shared.wait(&sh.state, &sh.cv, |s| (s.phase > 1).then_some(()))?;
+    let n = sh.batches.load(Relaxed);
+    if let Some(instr) = ctx.instr {
+        let rows = if builds { s.total + s.nulls.len() } else { 0 };
+        let buckets = ((s.total / n).max(1)).next_power_of_two().max(plan.buckets as usize);
+        // (every process has read a part of them)
+        let share = if rows == 0 { 0 } else { std::mem::take(&mut s.total) as u64 };
+        instr.add(node_key(p) + 3, Instr { hash: [n as u64, s.peak as u64, buckets as u64], loops: 1, rows: share, ..Default::default() });
+    }
+    if s.left {
+        return Ok(true);
+    }
+    if n == 1 {
+        // (the last one that is done gives the rows without a match)
+        s.active += 1;
+        let table = s.table.clone().expect("it is made");
+        drop(s);
+        let more = run(left, ctx, outer, &mut |lr| match j.key(&lr, false)? {
+            Some(h) => j.probe(&table[part_of(h)], h, lr, sink),
+            None if j.fill_left() => sink(null_extend(lr, width)),
+            None => Ok(true),
+        })?;
+        drop(table);
+        let mut s = lock();
+        s.active -= 1;
+        if !more || s.active > 0 || s.left || !j.keep_right() {
+            return Ok(more);
+        }
+        s.left = true;
+        let (table, nulls) = (s.table.take().expect("it is made"), std::mem::take(&mut s.nulls));
+        drop(s);
+        // (nobody else has it any more)
+        for mut t in Arc::into_inner(table).expect("the last one") {
+            if !j.leave(&mut t, sink)? {
+                return Ok(false);
+            }
+        }
+        for r in nulls {
+            if !sink(j.alone(r))? {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+    // ExecParallelHashJoinPartitionOuter(): first all of the left side goes
+    // into files. Nobody may give rows away before, as the others wait
+    let mut lonely = Store::new(ctx.memory().0);
+    if s.phase == 2 {
+        s.active += 1;
+        drop(s);
+        let mut files: Vec<Option<RowFile>> = (0..n).map(|_| None).collect();
+        run(left, ctx, outer, &mut |mut lr| {
+            match j.key(&lr, false)? {
+                Some(h) => {
+                    let b = h as usize & (n - 1);
+                    only(&mut lr, &j.keep_l);
+                    if files[b].is_none() {
+                        files[b] = Some(RowFile::create()?);
+                    }
+                    files[b].as_mut().expect("just made").push(&lr)?;
+                }
+                None if j.fill_left() => lonely.push(lr)?,
+                None => {}
+            }
+            Ok(true)
+        })?;
+        s = lock();
+        files.into_iter().enumerate().for_each(|(b, f)| s.outer[b].extend(f));
+        s.active -= 1;
+        if s.active == 0 {
+            s.phase = 3;
+            sh.cv.notify_all();
+        }
+    }
+    drop(s);
+    drop(shared.wait(&sh.state, &sh.cv, |s| (s.phase > 2).then_some(()))?);
+    let mut lonely = lonely.into_reader()?;
+    while let Some(lr) = lonely.next()? {
+        if !sink(null_extend(lr, width))? {
+            return Ok(false);
+        }
+    }
+    // each batch by one process
+    loop {
+        let mut s = lock();
+        let b = s.next;
+        if b > n {
+            return Ok(true);
+        }
+        s.next += 1;
+        if b == n {
+            let nulls = std::mem::take(&mut s.nulls);
+            drop(s);
+            for r in nulls {
+                if !sink(j.alone(r))? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+        let (inner, rows) = (std::mem::take(&mut s.inner[b]), std::mem::take(&mut s.outer[b]));
+        let mut table = if b == 0 { s.table.take() } else { None };
+        drop(s);
+        if rows.is_empty() && !j.keep_right() {
+            continue;
+        }
+        let mut made = match table.take() {
+            Some(t) => Arc::into_inner(t).expect("nobody else has it"),
+            None => {
+                let mut t = Hashed::new(None, f64::MAX, width);
+                for f in inner {
+                    let mut f = RowReader::new(f)?;
+                    while let Some(rr) = f.next()? {
+                        t.hashes.push(j.key(&rr, true)?.expect("it had one"));
+                        t.cells.extend(rr);
+                    }
+                }
+                j.indexed(&mut t);
+                vec![t]
+            }
+        };
+        for f in rows {
+            let mut f = RowReader::new(f)?;
+            while let Some(lr) = f.next()? {
+                let h = j.key(&lr, false)?.expect("it had one");
+                let t = if made.len() == 1 { &made[0] } else { &made[part_of(h)] };
+                if !j.probe(t, h, lr, sink)? {
+                    return Ok(false);
+                }
+            }
+        }
+        for t in &mut made {
+            if !j.leave(t, sink)? {
+                return Ok(false);
+            }
+        }
+    }
 }
 
 /// textregexeq / texticregexeq (adt::regexp)

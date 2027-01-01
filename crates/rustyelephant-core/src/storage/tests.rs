@@ -902,3 +902,34 @@ fn readers_against_writers_with_few_pages() {
     drop(s);
     fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A transaction that deletes rows of a table, or writes some, after it has
+/// dropped it (a deferred check does), or has dropped it and made it again
+#[test]
+fn recovery_of_changes_after_a_drop() {
+    let dir = tmpdir("after-drop");
+    let s = Storage::open(Some(&dir), Options::default()).unwrap();
+    setup(&s, 610);
+    setup(&s, 611);
+    let w = s.begin();
+    for t in [610, 611] {
+        for i in 0..50 {
+            s.write(&w, t, k(i), WriteMode::Insert, Some(row(i, &noise(i as u64, 9000)))).unwrap();
+        }
+    }
+    s.commit(w).unwrap();
+    let w = s.begin();
+    s.drop_tree(&w, 610);
+    s.write(&w, 610, k(1), WriteMode::Delete, None).unwrap();
+    s.write(&w, 610, k(2), WriteMode::Update, Some(row(2, "y"))).unwrap();
+    s.write(&w, 611, k(1), WriteMode::Delete, None).unwrap();
+    s.commit(w).unwrap();
+    drop(s);
+    let s = Storage::open(Some(&dir), Options::default()).unwrap();
+    assert!(!s.lock().bt.has_tree(610));
+    let r = s.begin();
+    assert_eq!(values(&s, &r, 611).len(), 49);
+    s.commit(r).unwrap();
+    drop(s);
+    fs::remove_dir_all(&dir).unwrap();
+}

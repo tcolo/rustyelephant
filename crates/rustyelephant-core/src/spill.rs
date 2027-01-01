@@ -50,6 +50,18 @@ pub fn set_session(used: &Arc<AtomicU64>) {
     });
 }
 
+/// Both of these, for another thread
+pub struct Limits(Option<u64>, Arc<AtomicU64>);
+
+pub fn limits() -> Limits {
+    Limits(LIMIT.get(), USED.with_borrow(|u| u.clone()))
+}
+
+pub fn set_limits(l: &Limits) {
+    LIMIT.set(l.0);
+    set_session(&l.1);
+}
+
 /// Where the files go: a data directory's own place for them. What an earlier
 /// server left there is removed (RemovePgTempFiles())
 pub fn set_directory(data: &Path) {

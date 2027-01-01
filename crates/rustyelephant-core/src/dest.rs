@@ -111,6 +111,7 @@ impl Found {
                 self.table(table);
                 self.exprs(keys.iter().flatten().chain(lower.iter().chain(upper).map(|b| &b.0)).chain(search.iter().map(|s| &s.value)).chain(own).chain(qual).chain(memo.iter().flat_map(|m| &m.keys)));
             }
+            Plan::Gather(g) => self.plan(&g.input),
             Plan::PartNestLoop(j) => {
                 self.plan(&j.left);
                 self.plan(&j.right.plan);

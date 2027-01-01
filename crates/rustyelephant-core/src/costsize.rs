@@ -30,6 +30,21 @@ pub struct Config {
     /// in bytes
     pub work_mem: f64,
     pub hash_mem: f64,
+    /// parallel_setup_cost, parallel_tuple_cost
+    pub parallel_setup: f64,
+    pub parallel_tuple: f64,
+    /// max_parallel_workers_per_gather
+    pub workers: u32,
+    /// min_parallel_table_scan_size, min_parallel_index_scan_size, in pages
+    pub least_table: f64,
+    pub least_index: f64,
+    /// parallel_leader_participation
+    pub leads: bool,
+    /// of a node that several processes run: into how many parts its work
+    /// is divided (get_parallel_divisor()); see [`Config::shared`]
+    divisor: f64,
+    /// Parallel Hash: the planned workers
+    makers: f64,
 }
 
 /// A size setting (a number of `unit` bytes, or with a unit) in bytes
@@ -65,7 +80,114 @@ impl Config {
             cache: mem("effective_cache_size", BLCKSZ, 4294967296.0) / BLCKSZ,
             work_mem,
             hash_mem: work_mem * num("hash_mem_multiplier", 2.0),
+            parallel_setup: num("parallel_setup_cost", 1000.0),
+            parallel_tuple: num("parallel_tuple_cost", 0.1),
+            workers: num("max_parallel_workers_per_gather", 2.0) as u32,
+            least_table: mem("min_parallel_table_scan_size", BLCKSZ, 8388608.0) / BLCKSZ,
+            least_index: mem("min_parallel_index_scan_size", BLCKSZ, 524288.0) / BLCKSZ,
+            leads: !matches!(setting("parallel_leader_participation").map(|v| v.to_lowercase()).as_deref(), Some("off" | "false" | "0" | "no")),
+            divisor: 1.0,
+            makers: 0.0,
         }
+    }
+
+    /// get_parallel_divisor()
+    pub fn divisor(&self, workers: u32) -> f64 {
+        if workers == 0 {
+            return 1.0;
+        }
+        let n = workers as f64;
+        if self.leads { n + (1.0 - 0.3 * n).max(0.0) } else { n }
+    }
+
+    /// The same for a scan that so many workers share
+    pub fn shared(&self, workers: u32) -> Config {
+        Config { divisor: self.divisor(workers), ..self.clone() }
+    }
+
+    /// The same for a hash join whose table so many workers make together
+    pub fn hashed(&self, workers: u32) -> Config {
+        Config { divisor: self.divisor(workers), makers: workers as f64, ..self.clone() }
+    }
+
+    /// The rows that each of them gets
+    pub fn part(&self, rows: f64, workers: u32) -> f64 {
+        if workers == 0 { rows } else { clamp_row_est(rows / self.divisor(workers)) }
+    }
+
+    /// compute_gather_rows()
+    pub fn gathered(&self, rows: f64, workers: u32) -> f64 {
+        clamp_row_est(rows * self.divisor(workers))
+    }
+
+    /// compute_parallel_worker(), of a table with that many pages to read, or
+    /// (and) of an index. `asked`: its storage parameter; `child`: a partition
+    pub fn workers_for(&self, asked: Option<u32>, child: bool, table: Option<f64>, index: Option<f64>) -> u32 {
+        if let Some(n) = asked {
+            return n.min(self.workers);
+        }
+        if !child && (table.is_some_and(|p| p < self.least_table) || index.is_some_and(|p| p < self.least_index)) {
+            return 0;
+        }
+        let count = |pages: f64, least: f64| {
+            let (mut n, mut limit) = (1, least.floor().max(1.0));
+            while pages >= limit * 3.0 && limit < 715827882.0 {
+                n += 1;
+                limit *= 3.0;
+            }
+            n
+        };
+        let (t, i) = (table.map(|p| count(p, self.least_table)), index.map(|p| count(p, self.least_index)));
+        match (t, i) {
+            (Some(a), Some(b)) => a.min(b),
+            (a, b) => a.or(b).unwrap_or(0),
+        }
+        .min(self.workers)
+    }
+
+    /// cost_gather(), cost_gather_merge(): of a plan that `workers` run
+    pub fn gather(&self, input: Cost, workers: u32, merge: bool, rows: f64) -> Cost {
+        if !merge {
+            let startup = input.startup + self.parallel_setup;
+            return Cost { startup, total: startup + input.total - input.startup + self.parallel_tuple * rows, rows, width: input.width };
+        }
+        let n = workers as f64 + 1.0;
+        let compare = 2.0 * self.cpu_operator;
+        let startup = compare * n * n.log2() + self.parallel_setup;
+        let run = rows * compare * n.log2() + self.cpu_operator * rows + self.parallel_tuple * rows * 1.05;
+        Cost { startup: startup + input.startup, total: startup + run + input.total, rows, width: input.width }
+    }
+
+    /// cost_append() of a Parallel Append: what its parts cost, with their
+    /// workers, and the first `alone` of them are each run by one process
+    pub fn parallel_append(&self, parts: &[(Cost, u32)], alone: usize, workers: u32) -> Cost {
+        let d = self.divisor(workers);
+        let mut c = Cost::default();
+        for (i, (p, w)) in parts.iter().enumerate() {
+            if i == 0 {
+                c.startup = p.startup;
+            } else if i < workers as usize {
+                c.startup = c.startup.min(p.startup);
+            }
+            if i < alone {
+                c.rows += p.rows / d;
+            } else {
+                c.rows += p.rows * (self.divisor(*w) / d);
+                c.total += p.total;
+            }
+            c.rows = clamp_row_est(c.rows);
+        }
+        // append_nonpartial_cost()
+        let n = alone.min(workers as usize);
+        let mut all: Vec<f64> = parts[..n].iter().map(|p| p.0.total).collect();
+        let mut least = n.wrapping_sub(1);
+        for p in &parts[n..alone] {
+            all[least] += p.0.total;
+            least = (0..n).fold(0, |m, i| if all[i] < all[m] { i } else { m });
+        }
+        c.total += all.into_iter().fold(0.0, f64::max);
+        c.total += self.cpu_tuple * 0.5 * c.rows;
+        c
     }
 }
 
@@ -219,7 +341,7 @@ impl Config {
     /// cost_seqscan(), and with no pages the scans of what is in memory
     pub fn seq_scan(&self, table: (f64, f64), per_row: f64, qual: Qual, rows: f64) -> Cost {
         let (tuples, pages) = table;
-        Cost { startup: qual.startup, total: qual.startup + (per_row + qual.per_tuple) * tuples + self.seq_page * pages, rows, width: 0 }
+        Cost { startup: qual.startup, total: qual.startup + (per_row + qual.per_tuple) * tuples / self.divisor + self.seq_page * pages, rows, width: 0 }
     }
 
     /// index_pages_fetched(): Mackert and Lohman's formula
@@ -354,7 +476,7 @@ impl Config {
         let startup = index.0 + qual.startup;
         let mut run = index.1 - index.0;
         run += most + correlation * correlation * (least - most);
-        run += (self.cpu_tuple + qual.per_tuple) * fetched;
+        run += (self.cpu_tuple + qual.per_tuple) * fetched / self.divisor;
         Cost { startup, total: startup + run, rows, width: 0 }
     }
 
@@ -377,7 +499,7 @@ impl Config {
         }
         let per_page = if read >= 2.0 { self.random_page - (self.random_page - self.seq_page) * (read / t).sqrt() } else { self.random_page };
         let startup = index + qual.startup;
-        Cost { startup, total: startup + read * per_page + (self.cpu_tuple + qual.per_tuple) * fetched, rows, width: 0 }
+        Cost { startup, total: startup + read * per_page + (self.cpu_tuple + qual.per_tuple) * fetched / self.divisor, rows, width: 0 }
     }
 
     /// cost_sort(); `limit`: only so many rows are wanted (0: all)
@@ -549,6 +671,12 @@ impl Config {
 
     /// ExecChooseHashTableSize(): (buckets, batches)
     pub fn hash_table(&self, rows: f64, width: i32) -> (f64, f64) {
+        // (try_combined_hash_mem: one table in the memory of all of them)
+        if self.makers > 0.0 {
+            let rows = rows * self.divisor;
+            let all = Config { hash_mem: self.hash_mem * (self.makers + 1.0), makers: 0.0, ..self.clone() }.hash_table(rows, width);
+            return if all.1 > 1.0 { Config { makers: 0.0, ..self.clone() }.hash_table(rows, width) } else { all };
+        }
         let rows = if rows <= 0.0 { 1000.0 } else { rows };
         let tuple = 16.0 + 16.0 + maxalign(width as f64);
         let bytes = rows * tuple;

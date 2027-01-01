@@ -133,6 +133,8 @@ pub struct Txn {
     done: RefCell<Done>,
     /// commit() or abort() has it
     ended: Cell<bool>,
+    /// see [`Txn::reader`]
+    reader: Cell<bool>,
     /// SERIALIZABLE: what it reads and writes is followed
     serial: Cell<Serial>,
     /// PredicateLockingNeededForRelation(): not of these trees
@@ -166,6 +168,32 @@ impl Drop for Txn {
     }
 }
 
+impl Txn {
+    /// For a thread that reads with it: it sees the same, but it cannot
+    /// write, and it has the locks that this one has now. None: its reads
+    /// have to be noted
+    pub fn reader(&self) -> Option<Txn> {
+        if matches!(self.serial.get(), Serial::Tracked(_)) {
+            return None;
+        }
+        let t = Txn::new(self.oxid.get(), self.snapshot.get(), self.pid);
+        t.ended.set(true);
+        t.reader.set(true);
+        t.known.set(self.known.get());
+        t.hide.set(self.hide.get());
+        t.started.set(self.started.get());
+        t.read_committed.set(self.read_committed.get());
+        *t.called.borrow_mut() = self.called.borrow().clone();
+        *t.tables.borrow_mut() = self.tables.borrow().clone();
+        Some(t)
+    }
+
+    /// Is it one of those? (IsParallelWorker())
+    pub fn is_reader(&self) -> bool {
+        self.reader.get()
+    }
+}
+
 /// What a transaction has done so far
 #[derive(Debug, Default)]
 struct Done {
@@ -188,7 +216,7 @@ struct Done {
 
 impl Txn {
     fn new(oxid: Oxid, snapshot: Csn, pid: i32) -> Txn {
-        Txn { oxid: Cell::new(oxid), snapshot: Cell::new(snapshot), known: Cell::new(false), hide: Cell::new(UndoLoc::MAX), started: Cell::new(UndoLoc::MAX), called: RefCell::default(), wait_on: RefCell::default(), pid, lock_timeout: Cell::new(0), patience: Cell::new(1000), session_locks: RefCell::default(), queued_lock: Cell::new(None), tables: RefCell::default(), read_committed: Cell::new(false), met_newer: Cell::new(false), queued: RefCell::default(), done: RefCell::default(), ended: Cell::new(false), serial: Cell::default(), exempt: RefCell::default() }
+        Txn { oxid: Cell::new(oxid), snapshot: Cell::new(snapshot), known: Cell::new(false), hide: Cell::new(UndoLoc::MAX), started: Cell::new(UndoLoc::MAX), called: RefCell::default(), wait_on: RefCell::default(), pid, lock_timeout: Cell::new(0), patience: Cell::new(1000), session_locks: RefCell::default(), queued_lock: Cell::new(None), tables: RefCell::default(), read_committed: Cell::new(false), met_newer: Cell::new(false), queued: RefCell::default(), done: RefCell::default(), ended: Cell::new(false), reader: Cell::new(false), serial: Cell::default(), exempt: RefCell::default() }
     }
 
     /// what read_version() needs to know its versions
@@ -1802,13 +1830,17 @@ impl Storage {
     /// key if there may be more (see [`Storage::scan_after`]).
     /// (of the columns `keep`; the others are NULL)
     pub fn scan_first(&self, txn: &Txn, tree: TreeId, after: Option<Key>, n: usize, keep: Option<&[bool]>) -> PgResult<(Vec<Row>, Option<Key>)> {
-        let range = KeyRange { lo: after.map(|k| (k, false)), ..Default::default() };
+        self.scan_piece(txn, tree, &KeyRange { lo: after.map(|k| (k, false)), ..Default::default() }, n, keep)
+    }
+
+    /// The same of a part of it
+    pub fn scan_piece(&self, txn: &Txn, tree: TreeId, range: &KeyRange, n: usize, keep: Option<&[bool]>) -> PgResult<(Vec<Row>, Option<Key>)> {
         // (heap_beginscan() locks the relation)
         self.read(txn, tree, |_| Read::Tree, |bt, v, mut passed| {
-            let (mut seen, mut out, mut last) = (0, Vec::with_capacity(n), None);
+            let (mut seen, mut out, mut last) = (0, Vec::with_capacity(n.min(1000)), None);
             // the rows with large values, and how much memory those take
             let (mut large, mut weight) = (vec![], 0);
-            bt.for_each_range_while(tree, &range, &mut |t| {
+            bt.for_each_range_while(tree, range, &mut |t| {
                 seen += 1;
                 if let Some(p) = &mut passed {
                     v.passed(t, txn.own(), txn.snapshot.get(), p);
@@ -1832,6 +1864,13 @@ impl Storage {
             }
             Ok((out, last))
         })
+    }
+
+    /// Divide a range among several readers: the key where the first piece
+    /// of about so many pages ends (or the last one starts); see
+    /// [`btree::Walk::piece`]
+    pub fn piece(&self, tree: TreeId, range: &KeyRange, back: bool, leaves: usize) -> PgResult<Option<Key>> {
+        self.look(|bt, _, _| if bt.here().has_tree(tree) { bt.piece(tree, range, back, leaves) } else { Ok(None) })
     }
 
     /// The least and the greatest value, not NULL, of the first column of a
@@ -2283,6 +2322,10 @@ impl Storage {
     }
 
     fn write_as(&self, txn: &Txn, tree: TreeId, key: Key, mode: WriteMode, mut row: Option<Row>, large: Large) -> PgResult<Write> {
+        if txn.is_reader() {
+            // PreventCommandIfParallelMode()
+            return Err(PgError::new("25000", "cannot change data during a parallel operation"));
+        }
         if tree == CATALOG_TREE
             && let Some(crate::types::Datum::Text(def)) = row.as_mut().and_then(|r| r.get_mut(2))
             && let Some(settled) = crate::literals::settle(def)?
@@ -2902,6 +2945,9 @@ fn recover(g: &mut Inner, dir: &Path) -> PgResult<()> {
     // redo committed work after the checkpoint
     let path = wal_path(dir, chkp);
     let (recs, end) = wal::read_all(&path)?;
+    // (what a transaction does to a tree after it has dropped it does not
+    // matter any more)
+    let mut gone: BTreeSet<TreeId> = BTreeSet::new();
     for rec in recs {
         match rec {
             WalRecord::Commit { oxid, csn, ops } => {
@@ -2910,11 +2956,14 @@ fn recover(g: &mut Inner, dir: &Path) -> PgResult<()> {
                 for op in ops {
                     match op {
                         WalOp::CreateTree { tree } => {
+                            gone.remove(&tree);
+                            gone.remove(&(tree | toast::TOAST));
                             if !g.bt.has_tree(tree) {
                                 g.bt.create_tree(tree)?;
                             }
                         }
                         WalOp::DropTree { tree } => {
+                            gone.extend([tree, tree | toast::TOAST]);
                             // the checkpoint image may still list the tree:
                             // a crash before the next checkpoint must find
                             // its file and map again
@@ -2923,6 +2972,13 @@ fn recover(g: &mut Inner, dir: &Path) -> PgResult<()> {
                                 g.dead_files.push(map_path(dir, t, chkp));
                             }
                         }
+                        WalOp::Put { tree, .. } | WalOp::Delete { tree, .. } if gone.contains(&tree) => {}
+                        WalOp::Put { tree, .. } | WalOp::Delete { tree, .. } if tree & toast::TOAST == 0 && !g.bt.has_tree(tree) => {
+                            return Err(PgError::new("XX001", format!("the WAL changes the rows of tree {tree}, which does not exist")));
+                        }
+                        // (none of its values was ever large, as far as this
+                        // log and the last checkpoint know)
+                        WalOp::Delete { tree, .. } if !g.bt.has_tree(tree) => {}
                         WalOp::Put { tree, key, row } => {
                             // (nothing says that a TOAST tree is made)
                             if tree & toast::TOAST != 0 && !g.bt.has_tree(tree) {

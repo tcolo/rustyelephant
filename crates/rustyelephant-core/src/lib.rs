@@ -53,6 +53,7 @@ pub mod like;
 pub mod literals;
 pub mod interrupt;
 pub mod memory;
+pub mod parallel;
 pub mod names;
 pub mod notify;
 pub mod resolve;

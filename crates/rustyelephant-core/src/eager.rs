@@ -212,7 +212,7 @@ impl<'a> Planner<'a> {
             let states = self.leaves[leaf].offset..self.leaves[leaf].offset + self.leaves[leaf].width;
             self.tlists.insert(rels, info.keys.iter().chain(&info.others).copied().chain(states).collect());
         }
-        Rel { rels, rows: info.rows, paths: vec![], total: None, startup: None, parts: None, lateral: 0, grouped: None, info: Some(info) }
+        Rel { rels, rows: info.rows, paths: vec![], total: None, startup: None, parts: None, lateral: 0, grouped: None, info: Some(info), partial: vec![], safe: false }
     }
 
     /// build_simple_grouped_rel()
@@ -286,11 +286,11 @@ impl<'a> Planner<'a> {
             let done = there == order.len();
             let keys = if done { p.keys.clone() } else { order.clone() };
             let kind = Kind::Partial { input: p.clone(), keys: info.keys.clone(), others: info.others.clone(), sort: Some((if done { vec![] } else { order.clone() }, there)) };
-            self.add_path(g, Path { kind, cost, disabled, keys });
+            self.add_path(g, Path { kind, cost, disabled, keys, ..Path::new() });
         }
         let cost = Cost { width, ..self.conf.agg('h', input.cost, info.keys.len(), groups, trans, fin, n, space) };
         let kind = Kind::Partial { input: input.clone(), keys: info.keys.clone(), others: info.others.clone(), sort: None };
-        self.add_path(g, Path { kind, cost, disabled: input.disabled + u32::from(!self.s.enable.hashagg), keys: vec![] });
+        self.add_path(g, Path { kind, cost, disabled: input.disabled + u32::from(!self.s.enable.hashagg), keys: vec![], ..Path::new() });
     }
 
     /// make_grouped_join_rel()
