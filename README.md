@@ -1027,6 +1027,7 @@ python3 tests/driver/spill_check.py 5433 5440     # random joins, groupings and 
 python3 tests/driver/index_check.py 5433 5440     # expression and partial indexes under concurrency
 python3 tests/driver/upsert_check.py 5433 5440    # ON CONFLICT under concurrency, and a stress run
 python3 tests/driver/fk_race_check.py 5433 5440   # foreign keys under concurrency, and a stress run
+python3 tests/driver/recheck_check.py 5433 5440 1 # UPDATE and DELETE of rows that others change
 python3 tests/driver/role_check.py target/release/rustyelephant-server   # logging in with passwords, pg_hba.conf, GRANTs at the same time, kill -9
 python3 tests/driver/cancel_check.py 5440         # cancel requests and clients that go away
 python3 tests/driver/frame_check.py 5433 5440     # random window frames, in memory and on disk
