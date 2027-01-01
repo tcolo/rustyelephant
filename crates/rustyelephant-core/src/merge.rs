@@ -327,6 +327,16 @@ pub(crate) fn merge(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionI
     let checks = crate::ri::compile_checks(cat, info, t)?;
     let mut todo = Todo::default();
     let both = engine::uses_old_new(&m.returning);
+    // (see engine's Returning)
+    let each = p.returning.as_ref().is_some_and(|r| engine::calls_functions(&r.0));
+    if each {
+        storage.hide_from_here(txn);
+    }
+    let (mut events, mut at_once) = (vec![], vec![]);
+    let either = |e: PgError| match e.sqlstate {
+        "27000" => PgError { message: e.message.replace("to be updated was", "to be updated or deleted was").replace("to be deleted was", "to be updated or deleted was"), ..e },
+        _ => e,
+    };
     {
         let src = TxnRows::new(storage, txn, cat);
         let ctx = ExecCtx::new(cat, &src, params, info);
@@ -412,17 +422,26 @@ pub(crate) fn merge(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionI
                 if both {
                     out = engine::with_old_new(out, (old.as_ref(), new.as_ref()), n);
                 }
-                todo.returned.push((what, out));
+                if each {
+                    let (_, now) = write(storage, txn, t, &mut todo, cat, info).map_err(either)?;
+                    if !now.is_empty() {
+                        let (exprs, _) = p.returning.as_ref().expect("there is one");
+                        at_once.push(exprs.iter().map(|e| eval(e, &out, &ctx, None)).collect::<PgResult<Row>>()?);
+                    }
+                    events.extend(now);
+                } else {
+                    todo.returned.push((what, out));
+                }
             }
         }
     }
     // an error here is for after the writes, as with INSERT
     let returned = returning_rows(storage, txn, cat, info, &p, &todo, params);
     let ops = ops.into_iter().rev().collect();
-    let (done, count) = write(storage, txn, t, &mut todo, cat, info, ri, ops, updated).map_err(|e| match e.sqlstate {
-        "27000" => PgError { message: e.message.replace("to be updated was", "to be updated or deleted was").replace("to be deleted was", "to be updated or deleted was"), ..e },
-        _ => e,
-    })?;
+    let (done, rest) = write(storage, txn, t, &mut todo, cat, info).map_err(either)?;
+    events.extend(rest);
+    let count = events.len();
+    crate::ri::after_statement(&mut crate::ri::RiCtx::new(storage, txn, cat, info, ri), t, crate::ri::Batch { table: t.name.clone(), events, ops, updated, statement: false })?;
     storage.hide_as_before(txn, hidden);
     let mut rows = returned?.into_iter();
     let mut out = ExecResult::command(format!("MERGE {count}"));
@@ -441,9 +460,29 @@ pub(crate) fn merge(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionI
                 };
                 kept.then_some(row)
             })
+            .chain(at_once)
             .collect();
     }
     Ok(out)
+}
+
+type Gone<'c> = (std::rc::Rc<crate::family::Leaf<'c>>, Vec<Datum>, Row);
+type New<'c> = (std::rc::Rc<crate::family::Leaf<'c>>, Row);
+
+/// The writes that have come together
+fn write_family<'c>(fam: &crate::family::Family<'c>, deletes: &mut Vec<Gone<'c>>, updates: &mut Vec<crate::family::Change<'c>>, inserts: &mut Vec<New<'c>>, done: &mut crate::family::Done) -> PgResult<()> {
+    let (storage, txn, by) = (fam.storage, fam.txn, (fam.cat, fam.info));
+    for (leaf, key, old) in deletes.drain(..) {
+        for gone in engine::write_delete(storage, txn, by, leaf.t, vec![(key, old)], &mut vec![])? {
+            done.add(leaf.t.oid, Event::Delete(gone));
+        }
+    }
+    fam.write_updates(&std::mem::take(updates), done)?;
+    for (leaf, new) in inserts.drain(..) {
+        engine::write_insert(storage, txn, by, leaf.t, std::slice::from_ref(&new))?;
+        done.add(leaf.t.oid, Event::Insert(new));
+    }
+    Ok(())
 }
 
 /// ExecMerge() on a table with partitions, or that others inherit from
@@ -470,7 +509,12 @@ fn merge_family(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo,
     let mut done = Done::default();
     let mut changed: BTreeSet<(u32, KeyVec)> = BTreeSet::new();
     let mut returned: Vec<(u32, Row)> = Vec::new();
-    // written at the end, but for tables with BEFORE ROW triggers
+    let each = p.returning.as_ref().is_some_and(|r| engine::calls_functions(&r.0));
+    if each {
+        storage.hide_from_here(txn);
+    }
+    let mut at_once: Vec<Row> = Vec::new();
+    // written at the end, unless RETURNING calls functions
     let mut deletes = Vec::new();
     let mut updates: Vec<Change> = Vec::new();
     let mut inserts = Vec::new();
@@ -552,6 +596,14 @@ fn merge_family(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo,
             }
             returned.push((oid, out));
         }
+        if each {
+            write_family(&fam, &mut deletes, &mut updates, &mut inserts, &mut done)?;
+            let (exprs, _) = p.returning.as_ref().expect("there is one");
+            for (oid, r) in returned.drain(..) {
+                ctx.tableoid.set(oid);
+                at_once.push(exprs.iter().map(|e| eval(e, &r, &ctx, None)).collect::<PgResult<Row>>()?);
+            }
+        }
     }
     let rows = match &p.returning {
         None => Ok(vec![]),
@@ -563,22 +615,13 @@ fn merge_family(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo,
             })
             .collect::<PgResult<Vec<Row>>>(),
     };
-    for (leaf, key, old) in deletes {
-        for gone in engine::write_delete(storage, txn, (cat, info), leaf.t, vec![(key, old)], &mut vec![])? {
-            done.add(leaf.t.oid, Event::Delete(gone));
-        }
-    }
-    fam.write_updates(&updates, &mut done)?;
-    for (leaf, new) in inserts {
-        engine::write_insert(storage, txn, (cat, info), leaf.t, std::slice::from_ref(&new))?;
-        done.add(leaf.t.oid, Event::Insert(new));
-    }
+    write_family(&fam, &mut deletes, &mut updates, &mut inserts, &mut done)?;
     fam.after(ri, done, ops.into_iter().rev().collect())?;
     storage.hide_as_before(txn, hidden);
     let mut out = ExecResult::command(format!("MERGE {count}"));
     if let Some((_, cols)) = p.returning {
         out.columns = Some(cols);
-        out.rows = rows?;
+        out.rows = rows?.into_iter().chain(at_once).collect();
     }
     Ok(out)
 }
@@ -608,20 +651,18 @@ fn returning_rows(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInf
     todo.returned.iter().map(|(_, r)| exprs.iter().map(|e| eval(e, r, &ctx, None)).collect()).collect()
 }
 
-/// Which deletes and updates were done, and the number of all changes
-type Done = ((Vec<bool>, Vec<bool>), usize);
+/// Which deletes and updates were done, and all changes
+type Done = ((Vec<bool>, Vec<bool>), Vec<Event>);
 
 #[allow(clippy::too_many_arguments)]
-fn write(storage: &Storage, txn: &Txn, t: &Table, todo: &mut Todo, cat: &Catalog, info: &SessionInfo, ri: &mut crate::ri::RiState, ops: Vec<Op>, columns: Vec<usize>) -> PgResult<Done> {
+fn write(storage: &Storage, txn: &Txn, t: &Table, todo: &mut Todo, cat: &Catalog, info: &SessionInfo) -> PgResult<Done> {
     let (mut deleted, mut updated) = (Vec::new(), Vec::new());
     let mut events: Vec<Event> = Vec::new();
     events.extend(engine::write_delete(storage, txn, (cat, info), t, std::mem::take(&mut todo.deletes), &mut deleted)?.into_iter().map(Event::Delete));
     if !todo.updates.is_empty() {
-        events.extend(engine::write_update(storage, txn, (cat, info), t, &todo.updates, &mut updated)?.into_iter().map(|(o, n)| Event::Update(o, n)));
+        events.extend(engine::write_update(storage, txn, (cat, info), t, &std::mem::take(&mut todo.updates), &mut updated)?.into_iter().map(|(o, n)| Event::Update(o, n)));
     }
     engine::write_insert(storage, txn, (cat, info), t, &todo.inserts)?;
     events.extend(std::mem::take(&mut todo.inserts).into_iter().map(Event::Insert));
-    let n = events.len();
-    crate::ri::after_statement(&mut crate::ri::RiCtx::new(storage, txn, cat, info, ri), t, crate::ri::Batch { table: t.name.clone(), events, ops, updated: columns, statement: false })?;
-    Ok(((deleted, updated), n))
+    Ok(((deleted, updated), events))
 }

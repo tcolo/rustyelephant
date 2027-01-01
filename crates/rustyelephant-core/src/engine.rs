@@ -3947,9 +3947,8 @@ impl Session {
         }
         state.snapshot_set |= takes_snapshot(stmt);
         // READ COMMITTED: a statement that meets a row changed since its
-        // snapshot runs again with a new one. (PostgreSQL goes on with the
-        // row's latest version, EvalPlanQual; here the whole statement sees
-        // the same, newer state.)
+        // snapshot goes on with the latest version of the row (EvalPlanQual)
+        // if it changes one table, and else runs again with a new snapshot
         let each_statement = !state.modes.isolation.one_snapshot();
         // An implicit block (a pipeline up to its Sync, which is how drivers
         // send even single statements) that has done nothing yet can start
@@ -3987,12 +3986,21 @@ impl Session {
                     // the checks of the undone statement go with it
                     self.ri.deferred.truncate(queued);
                 }
+                // (one that cannot go on with the latest versions does not ask)
+                let recheck = each_statement && !sent && matches!(&r, Err(e) if e.sqlstate == WAIT_SQLSTATE || (e.sqlstate == code::SERIALIZATION_FAILURE && !crate::storage::predicate::is_failure(e))) && state.txn.start_recheck();
+                if !recheck {
+                    state.txn.end_recheck();
+                }
                 // (before an error that stays one, the client gets the rows)
                 let again = matches!(&r, Err(e) if e.sqlstate == WAIT_SQLSTATE || e.sqlstate == code::SERIALIZATION_FAILURE);
                 if let (true, Some(d), false) = (again, &self.dest, sent) {
                     d.borrow_mut().discard();
                 }
                 match r {
+                    Err(_) if recheck => {
+                        storage.rollback_to(&state.txn, mark)?;
+                        storage.undo_session_locks(&state.txn);
+                    }
                     Err(e) if sent => {
                         storage.rollback_to(&state.txn, mark)?;
                         let waits = e.sqlstate == WAIT_SQLSTATE;
@@ -6577,60 +6585,85 @@ pub(crate) fn remove_index(storage: &Storage, txn: &Txn, t: &Table, i: &Index) -
     storage.mark_ddl(txn, t.oid)
 }
 
-/// The rows of RETURNING. Its subqueries do not see what the statement
-/// itself changes, so this comes before the rows are written; an error is
-/// for after that, where PostgreSQL would come to it.
-#[allow(clippy::too_many_arguments)]
-fn returning_result<'r>(
-    storage: &Storage,
-    txn: &Txn,
-    cat: &Catalog,
-    info: &SessionInfo,
-    rel: &TargetRel,
-    target: &Target,
-    alias: Option<&str>,
-    items: &crate::ast::Returning,
-    rows: &[Row],
-    old_new: &dyn Fn(usize) -> OldNew<'r>,
-    // the table each row is in
-    oid: &dyn Fn(usize) -> u32,
-    params: &[Datum],
-    param_types: &[Option<DataType>],
-    excluded: bool,
-    with: &Option<WithClause>,
-    from: &[FromItem],
-) -> PgResult<ExecResult> {
-    if items.is_empty() {
-        return Ok(ExecResult::command(""));
+/// The RETURNING list of a statement, and what it has returned so far
+struct Returning {
+    exprs: Vec<BExpr>,
+    cols: Option<Vec<crate::plan::OutputColumn>>,
+    /// it shows the old or the new row
+    both: bool,
+    /// columns of the table
+    width: usize,
+    /// it calls functions, which can look at what the statement has written
+    /// (or change it): it is evaluated for each row once that is written, and
+    /// before the next one is. Else all rows can be written at once
+    each: bool,
+    rows: PgResult<Vec<Row>>,
+}
+
+impl Returning {
+    #[allow(clippy::too_many_arguments)]
+    fn new(cat: &Catalog, info: &SessionInfo, rel: &TargetRel, target: &Target, alias: Option<&str>, items: &crate::ast::Returning, param_types: &[Option<DataType>], excluded: bool, with: &Option<WithClause>, from: &[FromItem]) -> PgResult<Returning> {
+        let width = target.table.columns.len();
+        if items.is_empty() {
+            return Ok(Returning { exprs: vec![], cols: None, both: false, width, each: false, rows: Ok(vec![]) });
+        }
+        let mut b = dml_binder(cat, info, param_types, with)?;
+        rel.push_scope(&mut b, alias);
+        let list_width = if from.is_empty() { 0 } else { b.bind_dml_from(from)?.1 };
+        if excluded {
+            b.mention_excluded();
+        }
+        let (exprs, cols) = b.bind_returning(items, false)?;
+        let exprs: Vec<BExpr> = exprs.into_iter().map(|e| target.on_returning(e, list_width)).collect();
+        Ok(Returning { each: calls_functions(&exprs), exprs, cols: Some(cols), both: uses_old_new(items), width, rows: Ok(vec![]) })
     }
-    let mut b = dml_binder(cat, info, param_types, with)?;
-    rel.push_scope(&mut b, alias);
-    let list_width = if from.is_empty() { 0 } else { b.bind_dml_from(from)?.1 };
-    if excluded {
-        b.mention_excluded();
-    }
-    let (exprs, cols) = b.bind_returning(items, false)?;
-    let exprs: Vec<BExpr> = exprs.into_iter().map(|e| target.on_returning(e, list_width)).collect();
-    let both = uses_old_new(items);
-    let src = TxnRows { storage, txn, catalog: cat };
-    let ctx = ExecCtx::new(cat, &src, params, info);
-    let mut out = Vec::new();
-    for (i, r) in rows.iter().enumerate() {
-        ctx.tableoid.set(oid(i));
+
+    /// for a row of the table `oid`
+    fn row(&mut self, ctx: &ExecCtx, oid: u32, row: &Row, old_new: OldNew) -> PgResult<()> {
+        if self.cols.is_none() {
+            return Ok(());
+        }
+        ctx.tableoid.set(oid);
         let extended;
-        let r = if both {
-            extended = with_old_new(r.clone(), old_new(i), target.table.columns.len());
+        let row = if self.both {
+            extended = with_old_new(row.clone(), old_new, self.width);
             &extended
         } else {
-            r
+            row
         };
-        let mut o = Vec::new();
-        for e in &exprs {
-            o.push(eval(e, r, &ctx, None)?);
+        let o = self.exprs.iter().map(|e| eval(e, row, ctx, None)).collect::<PgResult<Row>>()?;
+        if let Ok(rows) = &mut self.rows {
+            rows.push(o);
         }
-        out.push(o);
+        Ok(())
     }
-    Ok(ExecResult { columns: Some(cols), rows: out, tag: String::new(), notices: vec![], txn_event: None, copy: None, stored: None, streamed: false })
+
+    /// for all rows, before they are written. (An error is for afterwards)
+    fn all<'r>(&mut self, ctx: &ExecCtx, rows: &[Row], old_new: &dyn Fn(usize) -> OldNew<'r>, oid: &dyn Fn(usize) -> u32) {
+        for (i, r) in rows.iter().enumerate() {
+            if let Err(e) = self.row(ctx, oid(i), r, old_new(i)) {
+                self.rows = Err(e);
+                return;
+            }
+        }
+    }
+
+    /// `written`: without the rows that another transaction had deleted by
+    /// the time they were written
+    fn result(self, written: &[bool], tag: String) -> PgResult<ExecResult> {
+        let mut rows = self.rows?;
+        if !self.each {
+            let mut w = written.iter();
+            rows.retain(|_| w.next().copied().unwrap_or(true));
+        }
+        Ok(ExecResult { columns: self.cols, rows, ..ExecResult::command(tag) })
+    }
+}
+
+/// Is there a function that is not built in?
+pub(crate) fn calls_functions(exprs: &[BExpr]) -> bool {
+    // (also in the plans of subqueries)
+    exprs.iter().any(|e| format!("{e:?}").contains("UserFn {"))
 }
 
 /// The row before and after the change, if there is one
@@ -6651,14 +6684,6 @@ pub(crate) fn with_old_new(mut row: Row, (old, new): OldNew, width: usize) -> Ro
         }
     }
     row
-}
-
-/// RETURNING's rows, without those of rows that another transaction had
-/// deleted by the time they were written
-fn returned_rows(mut r: ExecResult, written: &[bool], tag: String) -> PgResult<ExecResult> {
-    let mut w = written.iter();
-    r.rows.retain(|_| w.next().copied().unwrap_or(true));
-    Ok(ExecResult { tag, ..r })
 }
 
 fn lookup<'c>(cat: &'c Catalog, name: &str) -> PgResult<&'c Table> {
@@ -6778,6 +6803,11 @@ fn insert(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, i: &I
         }
         None => None,
     };
+    let select_or_update = i.on_conflict.as_ref().is_some_and(|c| c.action != crate::ast::ConflictAction::Nothing);
+    let mut returning = Returning::new(cat, info, &rel, &target, i.alias.as_deref(), &i.returning, param_types, select_or_update, &i.with, &[])?;
+    if returning.each {
+        storage.hide_from_here(txn);
+    }
     let checks = crate::ri::compile_checks(cat, info, t)?;
     let mut decider = conflict.as_ref().map(|c| crate::conflict::Decider::new(storage, cat, info, params, &target, c, &checks, fire.as_ref()));
     if let (Some(d), Some(w)) = (&mut decider, &i.with) {
@@ -6800,7 +6830,7 @@ fn insert(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, i: &I
         let mut n = 0;
         let quiet = |l: &crate::family::Leaf| l.fire.is_none() && !l.t.checks_later();
         if let Some(c) = &conflict {
-            return insert_or(&fam, i, &rel, &target, c, source, &items, params, param_types, ri, hidden, if updates { vec![Op::Update, Op::Insert] } else { vec![Op::Insert] });
+            return insert_or(&fam, i, returning, &target, c, source, &items, params, ri, hidden, if updates { vec![Op::Update, Op::Insert] } else { vec![Op::Insert] });
         }
         for vals in source {
             let row = fill_row(cat, info, t, &items, vals?, &ctx)?;
@@ -6810,8 +6840,12 @@ fn insert(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, i: &I
             if !i.returning.is_empty() {
                 shown.push((leaf.t.oid, leaf.to_root(&row)));
             }
-            if leaf.by_row(Op::Insert) {
+            if leaf.by_row(Op::Insert) || returning.each {
                 write_insert(storage, txn, (cat, info), leaf.t, std::slice::from_ref(&row))?;
+                if returning.each {
+                    let (oid, r) = shown.pop().expect("just now");
+                    returning.row(&ctx, oid, &r, (None, Some(&r)))?;
+                }
                 done.add(leaf.t.oid, Event::Insert(row));
             } else {
                 pending.push((leaf, row));
@@ -6823,7 +6857,7 @@ fn insert(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, i: &I
             }
         }
         let new_rows: Vec<Row> = shown.iter().map(|s| s.1.clone()).collect();
-        let returned = returning_result(storage, txn, cat, info, &rel, &target, i.alias.as_deref(), &i.returning, &new_rows, &|k| (None, Some(&new_rows[k])), &|k| shown[k].0, params, param_types, false, &i.with, &[]);
+        returning.all(&ctx, &new_rows, &|k| (None, Some(&new_rows[k])), &|k| shown[k].0);
         for (leaf, row) in pending {
             write_insert(storage, txn, (cat, info), leaf.t, std::slice::from_ref(&row))?;
             if !(forgets && quiet(&leaf)) {
@@ -6832,7 +6866,7 @@ fn insert(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, i: &I
         }
         fam.after(ri, done, vec![Op::Insert])?;
         storage.hide_as_before(txn, hidden);
-        return Ok(ExecResult { tag: format!("INSERT 0 {n}"), ..returned? });
+        return returning.result(&[], format!("INSERT 0 {n}"));
     }
     let mut new_rows: Vec<Row> = Vec::new();
     let mut written = 0;
@@ -6841,7 +6875,12 @@ fn insert(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, i: &I
         let check_ctx = ExecCtx::new(cat, &check_src, params, info);
         let mut row = fill_row(cat, info, t, &items, vals?, &check_ctx)?;
         if let Some(f) = fire.as_ref().filter(|_| target.instead) {
-            new_rows.extend(f.row(TriggerTiming::InsteadOf, Op::Insert, None, Some(&row))?);
+            if let Some(row) = f.row(TriggerTiming::InsteadOf, Op::Insert, None, Some(&row))? {
+                if returning.each {
+                    returning.row(&check_ctx, t.oid, &row, (None, Some(&row)))?;
+                }
+                new_rows.push(row);
+            }
             continue;
         }
         if let Some(f) = by_row {
@@ -6856,8 +6895,11 @@ fn insert(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, i: &I
             continue;
         }
         target.check_new_row(&row, &check_ctx)?;
-        if by_row.is_some() {
+        if by_row.is_some() || returning.each {
             write_insert(storage, txn, (cat, info), t, std::slice::from_ref(&row))?;
+        }
+        if returning.each {
+            returning.row(&check_ctx, t.oid, &row, (None, Some(&row)))?;
         }
         new_rows.push(row);
         if new_rows.len() >= BUFFERED && forgets {
@@ -6867,30 +6909,47 @@ fn insert(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, i: &I
         }
     }
     let actions = decider.map(|d| d.actions).unwrap_or_default();
+    let src = TxnRows { storage, txn, catalog: cat };
+    let ctx = ExecCtx::new(cat, &src, params, info);
     if let Some(c) = &conflict {
-        new_rows = actions.iter().map(|a| a.row().clone()).collect();
-        let returned = returning_result(storage, txn, cat, info, &rel, &target, i.alias.as_deref(), &i.returning, &new_rows, &|k| actions[k].old_new(), &|_| t.oid, params, param_types, c.action != crate::ast::ConflictAction::Nothing, &i.with, &[]);
-        let events = write_actions(storage, txn, (cat, info), t, c, actions)?;
+        let n = actions.len();
+        let events = if returning.each {
+            let mut events = vec![];
+            for a in actions {
+                let shown = a.clone();
+                events.extend(write_actions(storage, txn, (cat, info), t, c, vec![a])?);
+                returning.row(&ctx, t.oid, shown.row(), shown.old_new())?;
+            }
+            events
+        } else {
+            if !i.returning.is_empty() {
+                new_rows = actions.iter().map(|a| a.row().clone()).collect();
+                returning.all(&ctx, &new_rows, &|k| actions[k].old_new(), &|_| t.oid);
+            }
+            write_actions(storage, txn, (cat, info), t, c, actions)?
+        };
         let ops = if updates { vec![Op::Update, Op::Insert] } else { vec![Op::Insert] };
         after_statement(&mut RiCtx::new(storage, txn, cat, info, ri), t, Batch { table: t.name.clone(), events, ops, updated: set_column, statement: false })?;
         storage.hide_as_before(txn, hidden);
-        return Ok(ExecResult { tag: format!("INSERT 0 {}", new_rows.len()), ..returned? });
+        return returning.result(&[], format!("INSERT 0 {n}"));
     }
-    let returned = returning_result(storage, txn, cat, info, &rel, &target, i.alias.as_deref(), &i.returning, &new_rows, &|k| (None, Some(&new_rows[k])), &|_| t.oid, params, param_types, false, &i.with, &[]);
-    if by_row.is_none() && !target.instead {
+    if !returning.each {
+        returning.all(&ctx, &new_rows, &|k| (None, Some(&new_rows[k])), &|_| t.oid);
+    }
+    if by_row.is_none() && !target.instead && !returning.each {
         write_insert(storage, txn, (cat, info), t, &new_rows)?;
     }
     let n = written + new_rows.len();
     let events = if target.instead || forgets { vec![] } else { new_rows.into_iter().map(Event::Insert).collect() };
     after_statement(&mut RiCtx::new(storage, txn, cat, info, ri), t, Batch { table: t.name.clone(), events, ops: vec![Op::Insert], updated: vec![], statement: false })?;
     storage.hide_as_before(txn, hidden);
-    Ok(ExecResult { tag: format!("INSERT 0 {n}"), ..returned? })
+    returning.result(&[], format!("INSERT 0 {n}"))
 }
 
 /// INSERT ... ON CONFLICT into a partitioned table: each partition decides
 /// with its own indexes
 #[allow(clippy::too_many_arguments)]
-fn insert_or<'c>(fam: &crate::family::Family<'c>, i: &InsertStmt, rel: &TargetRel<'c>, target: &Target<'c>, c: &crate::conflict::Conflict, source: Source, items: &[InsertItem], params: &[Datum], param_types: &[Option<DataType>], ri: &mut crate::ri::RiState, hidden: u64, ops: Vec<Op>) -> PgResult<ExecResult> {
+fn insert_or<'c>(fam: &crate::family::Family<'c>, i: &InsertStmt, mut returning: Returning, target: &Target<'c>, c: &crate::conflict::Conflict, source: Source, items: &[InsertItem], params: &[Datum], ri: &mut crate::ri::RiState, hidden: u64, ops: Vec<Op>) -> PgResult<ExecResult> {
     let (storage, txn, cat, info, t) = (fam.storage, fam.txn, fam.cat, fam.info, fam.root);
     let src = TxnRows { storage, txn, catalog: cat };
     let ctx = ExecCtx::new(cat, &src, params, info);
@@ -6926,7 +6985,7 @@ fn insert_or<'c>(fam: &crate::family::Family<'c>, i: &InsertStmt, rel: &TargetRe
             order.push((k, n));
         }
     }
-    let actions: Vec<Vec<crate::conflict::Action>> = deciders.into_iter().map(|d| d.actions).collect();
+    let mut actions: Vec<Vec<crate::conflict::Action>> = deciders.into_iter().map(|d| d.actions).collect();
     let shown: Vec<(u32, Row, Option<Row>, Option<Row>)> = order
         .iter()
         .map(|&(k, n)| {
@@ -6935,9 +6994,20 @@ fn insert_or<'c>(fam: &crate::family::Family<'c>, i: &InsertStmt, rel: &TargetRe
             (l.t.oid, l.to_root(a.row()), old.map(|r| l.to_root(r)), new.map(|r| l.to_root(r)))
         })
         .collect();
-    let new_rows: Vec<Row> = shown.iter().map(|s| s.1.clone()).collect();
-    let returned = returning_result(storage, txn, cat, info, rel, target, i.alias.as_deref(), &i.returning, &new_rows, &|k| (shown[k].2.as_ref(), shown[k].3.as_ref()), &|k| shown[k].0, params, param_types, c.action != crate::ast::ConflictAction::Nothing, &i.with, &[]);
     let mut done = crate::family::Done::default();
+    if returning.each {
+        for (&(k, n), (oid, row, old, new)) in order.iter().zip(&shown) {
+            // (one that does nothing takes its place)
+            let a = std::mem::replace(&mut actions[k][n], crate::conflict::Action::Select(vec![]));
+            for e in write_actions(storage, txn, (cat, info), leaves[k].t, &clauses[k], vec![a])? {
+                done.add(leaves[k].t.oid, e);
+            }
+            returning.row(&ctx, *oid, row, (old.as_ref(), new.as_ref()))?;
+        }
+    } else {
+        let new_rows: Vec<Row> = shown.iter().map(|s| s.1.clone()).collect();
+        returning.all(&ctx, &new_rows, &|k| (shown[k].2.as_ref(), shown[k].3.as_ref()), &|k| shown[k].0);
+    }
     for ((l, c), a) in leaves.iter().zip(&clauses).zip(actions) {
         for e in write_actions(storage, txn, (cat, info), l.t, c, a)? {
             done.add(l.t.oid, e);
@@ -6945,7 +7015,7 @@ fn insert_or<'c>(fam: &crate::family::Family<'c>, i: &InsertStmt, rel: &TargetRe
     }
     fam.after(ri, done, ops)?;
     storage.hide_as_before(txn, hidden);
-    Ok(ExecResult { tag: format!("INSERT 0 {}", new_rows.len()), ..returned? })
+    returning.result(&[], format!("INSERT 0 {}", shown.len()))
 }
 
 /// The rows of an INSERT as they are given (None: DEFAULT)
@@ -6986,10 +7056,10 @@ pub(crate) fn before_statement(storage: &Storage, txn: &Txn, cat: &Catalog, info
 
 /// Write updates (tree key, old row, new row) that pass `check`, after
 /// their BEFORE ROW triggers
-pub(crate) fn update_rows(storage: &Storage, txn: &Txn, by: By, t: &Table, fire: Option<&Firing>, mut changes: Vec<(Vec<Datum>, Row, Row)>, check: &dyn Fn(&mut Row) -> PgResult<()>, written: &mut Vec<bool>) -> PgResult<Vec<(Row, Row)>> {
+pub(crate) fn update_rows(storage: &Storage, txn: &Txn, by: By, t: &Table, fire: Option<&Firing>, mut changes: Vec<(Vec<Datum>, Row, Row)>, check: &dyn Fn(&mut Row) -> PgResult<()>, latest: bool, written: &mut Vec<bool>) -> PgResult<Vec<(Row, Row)>> {
     let Some(f) = fire.filter(|f| f.by_row(Op::Update)) else {
         changes.iter_mut().try_for_each(|c| check(&mut c.2))?;
-        return write_update(storage, txn, by, t, &changes, written);
+        return txn.writing(latest, || write_update(storage, txn, by, t, &changes, written));
     };
     let mut done = vec![];
     for (key, old, new) in changes {
@@ -6999,7 +7069,7 @@ pub(crate) fn update_rows(storage: &Storage, txn: &Txn, by: By, t: &Table, fire:
             Some(new) => {
                 let mut new = new;
                 check(&mut new)?;
-                done.extend(write_update(storage, txn, by, t, &[(key, old, new)], written)?);
+                done.extend(txn.writing(latest, || write_update(storage, txn, by, t, &[(key, old, new)], written))?);
             }
             None => written.push(false),
         }
@@ -7008,13 +7078,13 @@ pub(crate) fn update_rows(storage: &Storage, txn: &Txn, by: By, t: &Table, fire:
 }
 
 /// Delete rows, after their BEFORE ROW triggers
-pub(crate) fn delete_rows(storage: &Storage, txn: &Txn, by: By, t: &Table, fire: Option<&Firing>, targets: Vec<(Vec<Datum>, Row)>, written: &mut Vec<bool>) -> PgResult<Vec<Row>> {
-    let Some(f) = fire.filter(|f| f.by_row(Op::Delete)) else { return write_delete(storage, txn, by, t, targets, written) };
+pub(crate) fn delete_rows(storage: &Storage, txn: &Txn, by: By, t: &Table, fire: Option<&Firing>, targets: Vec<(Vec<Datum>, Row)>, latest: bool, written: &mut Vec<bool>) -> PgResult<Vec<Row>> {
+    let Some(f) = fire.filter(|f| f.by_row(Op::Delete)) else { return txn.writing(latest, || write_delete(storage, txn, by, t, targets, written)) };
     let mut done = vec![];
     for (key, old) in targets {
         not_modified_by_call(storage, txn, t, &key, "updated")?;
         match f.row(TriggerTiming::Before, Op::Delete, Some(&old), None)? {
-            Some(_) => done.extend(write_delete(storage, txn, by, t, vec![(key, old)], written)?),
+            Some(_) => done.extend(txn.writing(latest, || write_delete(storage, txn, by, t, vec![(key, old)], written))?),
             None => written.push(false),
         }
     }
@@ -7262,19 +7332,16 @@ impl Found {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn find_rows(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, rel: &TargetRel, target: &Target, alias: Option<&str>, with: &Option<WithClause>, from: &[FromItem], w: &Option<Expr>, params: &[Datum], param_types: &[Option<DataType>], ps: &Settings) -> PgResult<Found> {
+fn find_rows(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, rel: &TargetRel, target: &Target, alias: Option<&str>, with: &Option<WithClause>, from: &[FromItem], w: &Option<Expr>, params: &[Datum], param_types: &[Option<DataType>], ps: &Settings, lock: Option<LockStrength>) -> PgResult<Found> {
     let mut b = dml_binder(cat, info, param_types, with)?;
-    // a row that another part of the statement (a WITH query) has changed
-    // stays as that left it (TM_SelfModified)
-    // (one that a function has changed is an error when it is written)
+    // (see each_match())
     let changed = |key: &[Datum]| Ok::<_, PgError>(!target.instead && storage.hidden_change(txn, target.table.oid, key)?.is_some() && !storage.called_change(txn, target.table.oid, key)?);
     if from.is_empty() {
         let mut rows = Vec::new();
-        for (k, r) in matching_rows(storage, txn, cat, info, rel, target, alias, w, params, &mut b, ps)? {
-            if !changed(&k)? {
-                rows.push((k, r));
-            }
-        }
+        each_match(storage, txn, cat, info, rel, target, alias, w, params, &mut b, ps, lock, &mut |k, r| {
+            rows.push((k, r));
+            Ok(())
+        })?;
         return Ok(Found { rows, list: vec![], list_width: 0 });
     }
     rel.push_scope(&mut b, alias);
@@ -7354,9 +7421,11 @@ fn target_qual(b: &mut Binder, rel: &TargetRel, target: &Target, alias: Option<&
     Ok(quals.into_iter().reduce(|a, b| BExpr::And(Box::new(a), Box::new(b))))
 }
 
-/// Rows of the table matching WHERE, with their tree keys.
+/// Rows of the table matching WHERE, with their tree keys, one after the
+/// other. With `lock`, each is locked before it is handed on, in its latest
+/// version if that still matches
 #[allow(clippy::too_many_arguments)]
-fn matching_rows(
+fn each_match(
     storage: &Storage,
     txn: &Txn,
     cat: &Catalog,
@@ -7368,13 +7437,29 @@ fn matching_rows(
     params: &[Datum],
     b: &mut Binder,
     ps: &Settings,
-) -> PgResult<Vec<(Vec<Datum>, Row)>> {
+    lock: Option<LockStrength>,
+    each: &mut dyn FnMut(Vec<Datum>, Row) -> PgResult<()>,
+) -> PgResult<()> {
     let t = target.table;
     let all = || match &target.rows {
         Some(r) => Ok(r.clone()),
         None => storage.scan(txn, t.oid).inspect(|r| crate::stats::scanned(t.oid, r.len())),
     };
-    let Some(q) = target_qual(b, rel, target, alias, w)? else { return all() };
+    let cols = lock.map(|_| t.key_columns()).unwrap_or_default();
+    let mut found = |k: Vec<Datum>, r: Row, still: &dyn Fn(&Row) -> PgResult<bool>| {
+        // a row that another part of the statement (a WITH query) has changed
+        // stays as that left it (TM_SelfModified)
+        // (one that a function has changed is an error when it is written)
+        if !target.instead && storage.hidden_change(txn, t.oid, &k)?.is_some() && !storage.called_change(txn, t.oid, &k)? {
+            return Ok(());
+        }
+        let r = match lock {
+            Some(s) => storage.latest_row(txn, t.oid, &k, s, &cols, r, still)?,
+            None => Some(r),
+        };
+        r.map_or(Ok(()), |r| each(k, r))
+    };
+    let Some(q) = target_qual(b, rel, target, alias, w)? else { return all()?.into_iter().try_for_each(|(k, r)| found(k, r, &|_| Ok(true))) };
     let q = optimizer::scan_qual(q, cat, ps);
     let src = TxnRows { storage, txn, catalog: cat };
     let ctx = ExecCtx::new(cat, &src, params, info);
@@ -7403,13 +7488,12 @@ fn matching_rows(
             out
         }
     };
-    let mut out = Vec::new();
     for (k, r) in rows {
         if crate::exec::holds(&q, &r, &ctx, None)? {
-            out.push((k, r));
+            found(k, r, &|r| crate::exec::holds(&q, r, &ctx, None))?;
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7433,7 +7517,17 @@ fn update(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, u: &U
         crate::publication::check_identity(cat, t, true)?;
     }
     let (places, family_width) = if family { family_rows(true, storage, txn, cat, info, &rel, &target, u.alias.as_deref(), &u.with, &u.from, &u.where_clause, params, param_types, ps)? } else { (vec![], 0) };
-    let found = if family { Found { rows: vec![], list: vec![], list_width: family_width } } else { find_rows(storage, txn, cat, info, &rel, &target, u.alias.as_deref(), &u.with, &u.from, &u.where_clause, params, param_types, ps)? };
+    // rows of one table: with BEFORE ROW triggers, each goes all the way
+    // before the next one is looked at, and is locked first
+    // (GetTupleForTrigger())
+    let plain = !family && !target.instead && u.from.is_empty();
+    let latest = plain && txn.rechecks(by_row.is_some());
+    if !plain {
+        txn.cannot_recheck();
+    }
+    // ExecUpdateLockMode()
+    let lock = latest.then(|| if t.key_columns().iter().any(|c| updated.contains(c)) { LockStrength::Update } else { LockStrength::NoKeyUpdate });
+    let found = if family || (plain && by_row.is_some()) { Found { rows: vec![], list: vec![], list_width: family_width } } else { find_rows(storage, txn, cat, info, &rel, &target, u.alias.as_deref(), &u.with, &u.from, &u.where_clause, params, param_types, ps, lock)? };
     let targets = &found.rows;
     let mut b = dml_binder(cat, info, param_types, &u.with)?;
     rel.push_scope(&mut b, u.alias.as_deref());
@@ -7451,6 +7545,10 @@ fn update(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, u: &U
         })
         .collect();
     crate::conflict::check_identity(t, &assigns)?;
+    let mut returning = Returning::new(cat, info, &rel, &target, u.alias.as_deref(), &u.returning, param_types, false, &u.with, &u.from)?;
+    if returning.each {
+        storage.hide_from_here(txn);
+    }
     let src = TxnRows { storage, txn, catalog: cat };
     let ctx = ExecCtx::new(cat, &src, params, info);
     if family {
@@ -7490,45 +7588,38 @@ fn update(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, u: &U
             at_once |= matches!(&c, Change::Moved { leaf, to, .. } if leaf.by_row(Op::Delete) || to.by_row(Op::Insert));
             changes.push(c);
             lists.push(list);
-            if at_once {
+            if at_once || returning.each {
                 let k = written.len();
                 written.extend(fam.write_updates(&changes[k..], &mut done)?);
             }
+            if returning.each && written.last() == Some(&true)
+                && let (Some((oid, old, new)), Some(l)) = (changes.last().and_then(Change::as_root), lists.last())
+            {
+                let row = new.iter().chain(l).cloned().collect();
+                returning.row(&ctx, oid, &row, (Some(&old), Some(&new)))?;
+            }
         }
-        let rows: Vec<(u32, Row, Row)> = if u.returning.is_empty() { vec![] } else { changes.iter().filter_map(Change::as_root).collect() };
+        let rows: Vec<(u32, Row, Row)> = if u.returning.is_empty() || returning.each { vec![] } else { changes.iter().filter_map(Change::as_root).collect() };
         let new_rows: Vec<Row> = rows.iter().zip(&lists).map(|(r, l)| r.2.iter().chain(l).cloned().collect()).collect();
-        let returned = returning_result(storage, txn, cat, info, &rel, &target, u.alias.as_deref(), &u.returning, &new_rows, &|k| (Some(&rows[k].1), Some(&rows[k].2)), &|k| rows[k].0, params, param_types, false, &u.with, &u.from);
+        returning.all(&ctx, &new_rows, &|k| (Some(&rows[k].1), Some(&rows[k].2)), &|k| rows[k].0);
         let k = written.len();
         written.extend(fam.write_updates(&changes[k..], &mut done)?);
         let n = written.iter().filter(|w| **w).count();
         fam.after(ri, done, vec![Op::Update])?;
         storage.hide_as_before(txn, hidden);
-        return returned_rows(returned?, &written, format!("UPDATE {n}"));
+        return returning.result(&written, format!("UPDATE {n}"));
     }
     let checks = crate::ri::compile_checks(cat, info, t)?;
-    let mut changes: Vec<(Vec<Datum>, Row)> = Vec::new();
-    for (n, (key, old)) in targets.iter().enumerate() {
+    let changed = |old: &Row, from: &Row| -> PgResult<Row> {
         let mut row = old.clone();
-        let joined;
-        let from = if u.from.is_empty() {
-            old
-        } else {
-            joined = found.joined(n, old.clone());
-            &joined
-        };
         for (ci, e) in &assigns {
             row[*ci] = match e {
                 SetTo::Expr(e) => eval(e, from, &ctx, None)?,
                 SetTo::Default => eval_default(&src, cat, t, *ci, info)?,
             };
         }
-        if by_row.is_none() {
-            checks.compute(&mut row, &ctx)?;
-            crate::policy::run_checks(&target.policies, t, &row, &ctx)?;
-            check_not_null(t, &row)?;
-        }
-        changes.push((key.clone(), row));
-    }
+        Ok(row)
+    };
     if let Some(f) = by_row {
         // each row is written before the triggers of the next one
         let check = |row: &mut Row| {
@@ -7536,35 +7627,68 @@ fn update(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, u: &U
             target.check_new_row(row, &ctx)
         };
         let mut done: Vec<(usize, Row, Row)> = vec![];
-        for (n, (key, new)) in changes.into_iter().enumerate() {
-            let old = &targets[n].1;
-            if target.instead {
-                done.extend(f.row(TriggerTiming::InsteadOf, Op::Update, Some(old), Some(&new))?.map(|r| (n, old.clone(), r)));
+        if plain {
+            let mut b = dml_binder(cat, info, param_types, &u.with)?;
+            each_match(storage, txn, cat, info, &rel, &target, u.alias.as_deref(), &u.where_clause, params, &mut b, ps, lock, &mut |key, old| {
+                let new = changed(&old, &old)?;
+                for (o, r) in update_rows(storage, txn, (cat, info), t, Some(f), vec![(key, old, new)], &check, latest, &mut vec![])? {
+                    returning.row(&ctx, t.oid, &r, (Some(&o), Some(&r)))?;
+                    done.push((0, o, r));
+                }
+                Ok(())
+            })?;
+        }
+        let changes = targets.iter().enumerate().map(|(n, (_, old))| changed(old, &found.joined(n, old.clone()))).collect::<PgResult<Vec<Row>>>()?;
+        for (n, ((key, old), new)) in targets.iter().zip(changes).enumerate() {
+            let now = if target.instead {
+                f.row(TriggerTiming::InsteadOf, Op::Update, Some(old), Some(&new))?.map(|r| (old.clone(), r)).into_iter().collect()
             } else {
-                done.extend(update_rows(storage, txn, (cat, info), t, Some(f), vec![(key, old.clone(), new)], &check, &mut vec![])?.into_iter().map(|(o, r)| (n, o, r)));
+                update_rows(storage, txn, (cat, info), t, Some(f), vec![(key.clone(), old.clone(), new)], &check, false, &mut vec![])?
+            };
+            for (o, r) in now {
+                returning.row(&ctx, t.oid, &found.joined(n, r.clone()), (Some(&o), Some(&r)))?;
+                done.push((n, o, r));
             }
         }
-        let new_rows: Vec<Row> = if u.returning.is_empty() { vec![] } else { done.iter().map(|(n, _, r)| found.joined(*n, r.clone())).collect() };
-        let returned = returning_result(storage, txn, cat, info, &rel, &target, u.alias.as_deref(), &u.returning, &new_rows, &|k| (Some(&done[k].1), Some(&done[k].2)), &|_| t.oid, params, param_types, false, &u.with, &u.from);
         let n = done.len();
         let events = if target.instead { vec![] } else { done.into_iter().map(|(_, o, r)| Event::Update(o, r)).collect() };
         after_statement(&mut RiCtx::new(storage, txn, cat, info, ri), t, Batch { table: t.name.clone(), events, ops: vec![Op::Update], updated, statement: false })?;
         storage.hide_as_before(txn, hidden);
-        return Ok(ExecResult { tag: format!("UPDATE {n}"), ..returned? });
+        return returning.result(&[], format!("UPDATE {n}"));
+    }
+    let mut changes: Vec<(Vec<Datum>, Row)> = Vec::with_capacity(targets.len());
+    for (n, (key, old)) in targets.iter().enumerate() {
+        let mut row = if u.from.is_empty() { changed(old, old)? } else { changed(old, &found.joined(n, old.clone()))? };
+        checks.compute(&mut row, &ctx)?;
+        crate::policy::run_checks(&target.policies, t, &row, &ctx)?;
+        check_not_null(t, &row)?;
+        changes.push((key.clone(), row));
     }
     for (_, row) in &mut changes {
         checks.complete(t, row, &ctx)?;
         target.check_new_row(row, &ctx)?;
     }
-    let new_rows: Vec<Row> = if u.returning.is_empty() { vec![] } else { changes.iter().enumerate().map(|(i, (_, r))| found.joined(i, r.clone())).collect() };
-    let returned = returning_result(storage, txn, cat, info, &rel, &target, u.alias.as_deref(), &u.returning, &new_rows, &|k| (Some(&targets[k].1), Some(&changes[k].1)), &|_| t.oid, params, param_types, false, &u.with, &u.from);
+    let new_rows: Vec<Row> = if u.returning.is_empty() || returning.each { vec![] } else { changes.iter().enumerate().map(|(i, (_, r))| found.joined(i, r.clone())).collect() };
+    returning.all(&ctx, &new_rows, &|k| (Some(&targets[k].1), Some(&changes[k].1)), &|_| t.oid);
     let triples: Vec<(Vec<Datum>, Row, Row)> = changes.into_iter().zip(targets).map(|((k, new), (_, old))| (k, old.clone(), new)).collect();
     let mut written = Vec::new();
-    let pairs = write_update(storage, txn, (cat, info), t, &triples, &mut written)?;
+    let pairs = if returning.each {
+        let mut pairs = vec![];
+        for (k, c) in triples.iter().enumerate() {
+            let now = txn.writing(latest, || write_update(storage, txn, (cat, info), t, std::slice::from_ref(c), &mut written))?;
+            for (o, r) in &now {
+                returning.row(&ctx, t.oid, &found.joined(k, r.clone()), (Some(o), Some(r)))?;
+            }
+            pairs.extend(now);
+        }
+        pairs
+    } else {
+        txn.writing(latest, || write_update(storage, txn, (cat, info), t, &triples, &mut written))?
+    };
     let n = pairs.len();
     after_statement(&mut RiCtx::new(storage, txn, cat, info, ri), t, Batch { table: t.name.clone(), events: pairs.into_iter().map(|(o, n)| Event::Update(o, n)).collect(), ops: vec![Op::Update], updated, statement: false })?;
     storage.hide_as_before(txn, hidden);
-    returned_rows(returned?, &written, format!("UPDATE {n}"))
+    returning.result(&written, format!("UPDATE {n}"))
 }
 
 /// ExecUpdate()'s writes for rows that passed their constraints: (tree
@@ -7924,49 +8048,92 @@ fn delete(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, d: &D
     let hidden = before_statement(storage, txn, cat, info, &fire, &[Op::Delete], param_types, &d.with, || Statement::Delete(d.clone()))?;
     view_rows(storage, txn, cat, info, &mut target)?;
     target.with_family(cat, info, d.only)?;
+    let mut returning = Returning::new(cat, info, &rel, &target, d.alias.as_deref(), &d.returning, param_types, false, &d.with, &d.using)?;
+    if returning.each {
+        storage.hide_from_here(txn);
+    }
+    let src = TxnRows { storage, txn, catalog: cat };
+    let ctx = ExecCtx::new(cat, &src, params, info);
+    let plain = target.family.is_none() && !target.instead && d.using.is_empty();
+    if !plain {
+        txn.cannot_recheck();
+    }
     if target.family.is_some() {
         use crate::family::{Done, Family};
         let fam = Family::new(storage, txn, cat, info, t, vec![]);
         let (places, _) = family_rows(false, storage, txn, cat, info, &rel, &target, d.alias.as_deref(), &d.with, &d.using, &d.where_clause, params, param_types, ps)?;
-        let old_rows: Vec<Row> = if d.returning.is_empty() { vec![] } else { places.iter().map(|(_, r, l)| r.iter().chain(l).cloned().collect()).collect() };
-        let returned = returning_result(storage, txn, cat, info, &rel, &target, d.alias.as_deref(), &d.returning, &old_rows, &|k| (Some(&places[k].1), None), &|k| places[k].0.oid, params, param_types, false, &d.with, &d.using);
+        let old_rows: Vec<Row> = if d.returning.is_empty() || returning.each { vec![] } else { places.iter().map(|(_, r, l)| r.iter().chain(l).cloned().collect()).collect() };
+        returning.all(&ctx, &old_rows, &|k| (Some(&places[k].1), None), &|k| places[k].0.oid);
         let (mut done, mut written) = (Done::default(), Vec::new());
-        for (p, old, _) in places {
+        for (p, shown, list) in places {
             let leaf = fam.leaf(p.oid)?;
-            let old = fam.stored(&leaf, &p.key, &old)?;
-            for gone in delete_rows(storage, txn, (cat, info), leaf.t, leaf.fire.as_ref(), vec![(p.key, old)], &mut written)? {
+            let old = fam.stored(&leaf, &p.key, &shown)?;
+            for gone in delete_rows(storage, txn, (cat, info), leaf.t, leaf.fire.as_ref(), vec![(p.key, old)], false, &mut written)? {
                 done.add(leaf.t.oid, Event::Delete(gone));
+                if returning.each {
+                    let row = shown.iter().chain(&list).cloned().collect();
+                    returning.row(&ctx, leaf.t.oid, &row, (Some(&shown), None))?;
+                }
             }
         }
         let n = written.iter().filter(|w| **w).count();
         fam.after(ri, done, vec![Op::Delete])?;
         storage.hide_as_before(txn, hidden);
-        return returned_rows(returned?, &written, format!("DELETE {n}"));
+        return returning.result(&written, format!("DELETE {n}"));
     }
     if !target.instead {
         crate::publication::check_identity(cat, t, false)?;
     }
-    let found = find_rows(storage, txn, cat, info, &rel, &target, d.alias.as_deref(), &d.with, &d.using, &d.where_clause, params, param_types, ps)?;
-    let old_rows: Vec<Row> = if d.returning.is_empty() { vec![] } else { found.rows.iter().enumerate().map(|(i, (_, r))| found.joined(i, r.clone())).collect() };
-    let returned = returning_result(storage, txn, cat, info, &rel, &target, d.alias.as_deref(), &d.returning, &old_rows, &|k| (Some(&found.rows[k].1), None), &|_| t.oid, params, param_types, false, &d.with, &d.using);
+    let by_row = fire.as_ref().filter(|f| plain && f.by_row(Op::Delete));
+    let latest = plain && txn.rechecks(by_row.is_some());
+    let lock = latest.then_some(LockStrength::Update);
     let mut written = Vec::new();
-    let deleted = match &fire {
+    let mut deleted = vec![];
+    let mut found = Found { rows: vec![], list: vec![], list_width: 0 };
+    if by_row.is_some() {
+        // (as in update())
+        let mut b = dml_binder(cat, info, param_types, &d.with)?;
+        each_match(storage, txn, cat, info, &rel, &target, d.alias.as_deref(), &d.where_clause, params, &mut b, ps, lock, &mut |key, old| {
+            for gone in delete_rows(storage, txn, (cat, info), t, by_row, vec![(key, old)], latest, &mut written)? {
+                returning.row(&ctx, t.oid, &gone, (Some(&gone), None))?;
+                deleted.push(gone);
+            }
+            Ok(())
+        })?;
+    } else {
+        found = find_rows(storage, txn, cat, info, &rel, &target, d.alias.as_deref(), &d.with, &d.using, &d.where_clause, params, param_types, ps, lock)?;
+    }
+    let old_rows: Vec<Row> = if d.returning.is_empty() || returning.each { vec![] } else { found.rows.iter().enumerate().map(|(i, (_, r))| found.joined(i, r.clone())).collect() };
+    returning.all(&ctx, &old_rows, &|k| (Some(&found.rows[k].1), None), &|_| t.oid);
+    match &fire {
+        // (they are gone, and returned)
+        _ if by_row.is_some() => written.clear(),
+        f if returning.each => {
+            for (k, (key, old)) in found.rows.iter().enumerate() {
+                let gone = match f {
+                    Some(f) if target.instead => f.row(TriggerTiming::InsteadOf, Op::Delete, Some(old), None)?.into_iter().collect(),
+                    f => delete_rows(storage, txn, (cat, info), t, f.as_ref(), vec![(key.clone(), old.clone())], latest, &mut written)?,
+                };
+                for gone in gone {
+                    returning.row(&ctx, t.oid, &found.joined(k, gone.clone()), (Some(&gone), None))?;
+                    deleted.push(gone);
+                }
+            }
+        }
         Some(f) if target.instead => {
-            let mut done = vec![];
             for (_, old) in found.rows {
                 let kept = f.row(TriggerTiming::InsteadOf, Op::Delete, Some(&old), None)?;
                 written.push(kept.is_some());
-                done.extend(kept);
+                deleted.extend(kept);
             }
-            done
         }
-        f => delete_rows(storage, txn, (cat, info), t, f.as_ref(), found.rows, &mut written)?,
-    };
+        f => deleted = delete_rows(storage, txn, (cat, info), t, f.as_ref(), found.rows, latest, &mut written)?,
+    }
     let n = deleted.len();
     let events = if target.instead { vec![] } else { deleted.into_iter().map(Event::Delete).collect() };
     after_statement(&mut RiCtx::new(storage, txn, cat, info, ri), t, Batch { table: t.name.clone(), events, ops: vec![Op::Delete], updated: vec![], statement: false })?;
     storage.hide_as_before(txn, hidden);
-    returned_rows(returned?, &written, format!("DELETE {n}"))
+    returning.result(&written, format!("DELETE {n}"))
 }
 
 // keep the storage module reachable for callers that only import engine

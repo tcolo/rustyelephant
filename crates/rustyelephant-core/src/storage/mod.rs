@@ -130,6 +130,9 @@ pub struct Txn {
     read_committed: Cell<bool>,
     /// a check for duplicates met a row committed since the snapshot
     met_newer: Cell<bool>,
+    recheck: Cell<Recheck>,
+    /// the rows being written are locked, and their latest versions known
+    latest: Cell<bool>,
     done: RefCell<Done>,
     /// commit() or abort() has it
     ended: Cell<bool>,
@@ -139,6 +142,20 @@ pub struct Txn {
     serial: Cell<Serial>,
     /// PredicateLockingNeededForRelation(): not of these trees
     exempt: RefCell<BTreeSet<TreeId>>,
+}
+
+/// What an UPDATE or DELETE does at READ COMMITTED about a row that has
+/// changed since its snapshot
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+enum Recheck {
+    /// start over with a new snapshot
+    #[default]
+    No,
+    /// the same, but it could go on with the latest version of the row
+    Could,
+    /// it locks each row that it finds, and goes on with the latest version
+    /// if that still qualifies (EvalPlanQual)
+    On,
 }
 
 /// MySerializableXact
@@ -217,7 +234,7 @@ struct Done {
 
 impl Txn {
     fn new(oxid: Oxid, snapshot: Csn, pid: i32) -> Txn {
-        Txn { oxid: Cell::new(oxid), snapshot: Cell::new(snapshot), known: Cell::new(false), hide: Cell::new(UndoLoc::MAX), started: Cell::new(UndoLoc::MAX), called: RefCell::default(), wait_on: RefCell::default(), pid, lock_timeout: Cell::new(0), patience: Cell::new(1000), session_locks: RefCell::default(), queued_lock: Cell::new(None), tables: RefCell::default(), read_committed: Cell::new(false), met_newer: Cell::new(false), queued: RefCell::default(), done: RefCell::default(), ended: Cell::new(false), reader: Cell::new(false), serial: Cell::default(), exempt: RefCell::default() }
+        Txn { oxid: Cell::new(oxid), snapshot: Cell::new(snapshot), known: Cell::new(false), hide: Cell::new(UndoLoc::MAX), started: Cell::new(UndoLoc::MAX), called: RefCell::default(), wait_on: RefCell::default(), pid, lock_timeout: Cell::new(0), patience: Cell::new(1000), session_locks: RefCell::default(), queued_lock: Cell::new(None), tables: RefCell::default(), read_committed: Cell::new(false), met_newer: Cell::new(false), recheck: Cell::default(), latest: Cell::new(false), queued: RefCell::default(), done: RefCell::default(), ended: Cell::new(false), reader: Cell::new(false), serial: Cell::default(), exempt: RefCell::default() }
     }
 
     /// what read_version() needs to know its versions
@@ -254,6 +271,7 @@ impl Txn {
         self.queued.swap(&other.queued);
         self.read_committed.swap(&other.read_committed);
         self.met_newer.swap(&other.met_newer);
+        self.recheck.swap(&other.recheck);
         self.done.swap(&other.done);
         self.ended.swap(&other.ended);
         self.serial.swap(&other.serial);
@@ -270,6 +288,50 @@ impl Txn {
 
     pub fn read_committed(&self) -> bool {
         self.read_committed.get()
+    }
+
+    /// Is an UPDATE or DELETE that can go on with the latest versions of its
+    /// rows to do so? Most never meet a changed row, and locking all of them
+    /// first takes time: that is for the second attempt, unless it locks
+    /// them anyway
+    pub fn rechecks(&self, anyway: bool) -> bool {
+        if !self.read_committed.get() {
+            return false;
+        }
+        if self.recheck.get() == Recheck::No {
+            self.recheck.set(Recheck::Could);
+        }
+        anyway || self.recheck.get() == Recheck::On
+    }
+
+    /// This one cannot
+    pub fn cannot_recheck(&self) {
+        if self.recheck.get() == Recheck::Could {
+            self.recheck.set(Recheck::No);
+        }
+    }
+
+    /// The statement met a changed row: is it worth to run it again with the
+    /// same snapshot, and lock the rows? What it waits for is found again
+    pub fn start_recheck(&self) -> bool {
+        let yes = self.recheck.get() == Recheck::Could;
+        self.recheck.set(if yes { Recheck::On } else { Recheck::No });
+        if yes {
+            self.wait_on.take();
+        }
+        yes
+    }
+
+    pub fn end_recheck(&self) {
+        self.recheck.set(Recheck::No);
+    }
+
+    /// Write rows; `latest`: they are locked by [`Storage::latest_row`]
+    pub fn writing<T>(&self, latest: bool, f: impl FnOnce() -> T) -> T {
+        let before = self.latest.replace(latest);
+        let r = f();
+        self.latest.set(before);
+        r
     }
 }
 
@@ -2310,6 +2372,21 @@ impl Storage {
         Ok(RowLock::Done)
     }
 
+    /// ExecUpdate() and ExecDelete() at a row that may have changed since the
+    /// snapshot: lock it, and wait if that takes it. Its latest version, if
+    /// there is one that is `still` to be changed
+    pub fn latest_row(&self, txn: &Txn, tree: TreeId, key: &Key, strength: LockStrength, cols: &[usize], old: Row, still: impl FnOnce(&Row) -> PgResult<bool>) -> PgResult<Option<Row>> {
+        loop {
+            match self.lock_row(txn, tree, key, strength, cols)? {
+                // (Own: the caller knows what to do about that)
+                RowLock::Done | RowLock::Own => return Ok(Some(old)),
+                RowLock::Gone => return Ok(None),
+                RowLock::Busy => self.wait(txn)?,
+                RowLock::Changed(r) => return Ok(still(&r)?.then_some(r)),
+            }
+        }
+    }
+
     // ------------------------------------------------------------------
     // Writes
     // ------------------------------------------------------------------
@@ -2391,10 +2468,10 @@ impl Storage {
                             }
                             return Err(PgError::new(WAIT_SQLSTATE, "row is locked by another transaction"));
                         }
-                        XState::Committed(c) if c > txn.snapshot.get() && mode != WriteMode::Insert => {
+                        XState::Committed(c) if c > txn.snapshot.get() && mode != WriteMode::Insert && !txn.latest.get() => {
                             return Err(if t.hdr.deleted && !g.went_elsewhere(&t) { concurrent_delete() } else { serialization_failure() });
                         }
-                        XState::Committed(c) if c > txn.snapshot.get() && !t.hdr.deleted => txn.met_newer.set(true),
+                        XState::Committed(c) if c > txn.snapshot.get() && !t.hdr.deleted && mode == WriteMode::Insert => txn.met_newer.set(true),
                         _ => {}
                     }
                 }
