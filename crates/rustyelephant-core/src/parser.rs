@@ -880,7 +880,7 @@ impl<'a> Parser<'a> {
                 "vacuum" | "analyze" | "analyse" => {
                     let vacuum = self.is_kw("vacuum");
                     let mut analyze = !vacuum;
-                    let mut skip_locked = false;
+                    let (mut skip_locked, mut full) = (false, false);
                     let what = if vacuum { "VACUUM" } else { "ANALYZE" };
                     self.next();
                     if self.eat(&Token::LParen) {
@@ -903,6 +903,9 @@ impl<'a> Parser<'a> {
                             if matches!(name.as_str(), "analyze" | "analyse") {
                                 analyze = on;
                             }
+                            if name == "full" {
+                                full = on;
+                            }
                             if name == "skip_locked" {
                                 skip_locked = on;
                             }
@@ -913,8 +916,9 @@ impl<'a> Parser<'a> {
                         self.expect(&Token::RParen)?;
                     } else if vacuum {
                         for k in ["full", "freeze", "verbose", "analyze"] {
-                            if self.eat_kw(k) && k == "analyze" {
-                                analyze = true;
+                            if self.eat_kw(k) {
+                                analyze |= k == "analyze";
+                                full |= k == "full";
                             }
                         }
                         analyze |= self.eat_kw("analyse");
@@ -933,7 +937,7 @@ impl<'a> Parser<'a> {
                             break;
                         }
                     }
-                    Ok(Statement::Vacuum { vacuum, analyze, skip_locked, rels, only: alone })
+                    Ok(Statement::Vacuum { vacuum, full, analyze, skip_locked, rels, only: alone })
                 }
                 "refresh" => {
                     self.next();
