@@ -643,8 +643,9 @@ fn class_text(cls: ClassEsc) -> &'static str {
 /// [:name:] (regc_locale.c lookupcclass), as the inside of a class
 fn named_class(name: &str) -> Option<&'static str> {
     Some(match name {
-        "alnum" => "\\p{Alphabetic}0-9",
-        "alpha" => "\\p{Alphabetic}",
+        "alnum" => "\\p{Alphabetic}\\p{Nd}",
+        // (digits of other scripts are letters: see ctype.rs)
+        "alpha" => "\\p{Alphabetic}[\\p{Nd}--0-9]",
         "ascii" => "\\x00-\\x7F",
         "blank" => " \\t",
         "cntrl" => "\\p{Cc}",
@@ -1651,6 +1652,7 @@ mod tests {
         assert!(m("\\mfoo\\M", "a foo b"));
         assert!(!m("\\mfoo\\M", "afoob"));
         assert!(m("[[:alpha:]]+\\d", "abc1"));
+        assert!(m("^[[:alpha:]x]$", "٤") && m("^[[:alnum:]]$", "٤") && !m("[[:alpha:]]", "4½") && !m("[^[:alpha:]]", "a٤") && m("[^[:alpha:]]", "4"));
         assert!(m("a\\b", "a\u{8}"));
         assert!(m("***=a.b", "a.b"));
         assert!(!m("***=a.b", "axb"));

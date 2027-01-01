@@ -7,6 +7,7 @@
 
 use super::nonspacing::NONSPACING;
 use super::tables::{BASE, IN_URLPATH_FIRST, STATES, STRANGE};
+use crate::adt::ctype::{is_alnum, is_alpha};
 use crate::error::PgResult;
 
 pub const ASCIIWORD: u8 = 1;
@@ -163,7 +164,6 @@ impl<'a> Parser<'a> {
     fn test(&mut self, a: &Action) -> PgResult<bool> {
         let p = *self.now();
         let c = if p.charlen == 0 { None } else { self.char(&p) };
-        let alpha = |c: char| if c.is_ascii() { c.is_ascii_alphabetic() } else { c.is_alphabetic() };
         let one = |c: u8| p.charlen == 1 && self.s.as_bytes()[p.at] == c;
         Ok(match a.test {
             Test::Eof => p.charlen == 0,
@@ -171,10 +171,10 @@ impl<'a> Parser<'a> {
             Test::IsNot => !one(a.c),
             Test::Ignore => self.ignore,
             Test::AsciiLetter => c.is_some_and(|c| c.is_ascii_alphabetic()),
-            Test::Alpha => c.is_some_and(alpha),
+            Test::Alpha => c.is_some_and(is_alpha),
             Test::Digit => c.is_some_and(|c| c.is_ascii_digit()),
-            Test::Alnum => c.is_some_and(|c| c.is_ascii_digit() || alpha(c)),
-            Test::NotAlnum => !c.is_some_and(|c| c.is_ascii_digit() || alpha(c)),
+            Test::Alnum => c.is_some_and(is_alnum),
+            Test::NotAlnum => !c.is_some_and(is_alnum),
             Test::Special => c.is_some_and(|c| !c.is_ascii() && (nonspacing(c) || STRANGE.binary_search(&(c as u32)).is_ok())),
             Test::HexDigit => c.is_some_and(|c| c.is_ascii_hexdigit()),
             Test::Space => c.is_some_and(|c| c.is_whitespace()),

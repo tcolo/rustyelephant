@@ -237,7 +237,7 @@ impl Parser<'_> {
         let rest = &self.whole[self.at..];
         let Some(tail) = rest.get(2..).filter(|_| rest[..2].eq_ignore_ascii_case("or")) else { return false };
         // it shouldn't be a part of any word
-        if tail.chars().next().is_none_or(|c| matches!(c, '-' | '_') || c.is_alphanumeric()) {
+        if tail.chars().next().is_none_or(|c| matches!(c, '-' | '_') || crate::adt::ctype::is_alnum(c)) {
             return false;
         }
         // (the first character after it is not looked at)

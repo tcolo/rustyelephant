@@ -30,15 +30,21 @@ state-of-the-art well-known äpfel-büro O'Neil it's <b>bold</b> &amp; &nbsp; #t
 <a href=\"x\"> </a> <!-- no --> <script>x<y</script> ftp://a.b/c.d x*y a.b.c:80/z?q=1#f 192.168.1.1 v2.0.1 file.txt ./a/b ../x ~/z user@host 1,234 +7
 postgres indexes indices booking unbook footballklubber ashes class""".split()
 
+# (glibc counts the digits of other scripts as letters, as rustyelephant does.
+# PostgreSQL's own C.UTF-8, which run_checks.py takes elsewhere, does not)
+GLIBC = sys.platform == "linux"
+if GLIBC:
+    COMMON += ["٣كما", "ab٩", "९७", "１２x"]
+
 
 class Text:
     def __init__(self, rnd):
         self.rnd = rnd
         self.parts = {}
-        for f in glob.glob(STEMMERS + "/*_stemmer.rs"):
+        for f in sorted(glob.glob(STEMMERS + "/*_stemmer.rs")):
             s = open(f, encoding="utf-8").read()
             ends = [re.sub(r"\\u\{(\w+)\}", lambda m: chr(int(m[1], 16)), w) for w in re.findall(r'(?:Among\(|eq_s(?:_b)?\(&?)"([^"]*)"', s)]
-            ends = [w for w in ends if w and "\\" not in w and w.isprintable()] or ["a"]
+            ends = [w for w in ends if w and "\\" not in w and w.isprintable() and (GLIBC or not re.search("[^\\D0-9]", w))] or ["a"]
             self.parts[os.path.basename(f)[:-11]] = ends
         self.letters = {k: sorted({c for w in v for c in w if c.isalpha()}) or ["a"] for k, v in self.parts.items()}
         self.languages = [l for l in self.parts if l not in ("porter", "dutch_porter", "czech", "persian", "sesotho", "lovins")]
