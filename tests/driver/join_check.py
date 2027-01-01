@@ -56,6 +56,8 @@ def cond(ts, depth=0):
     u = R.choice(ts)
     c = R.choice("ab")
     d = R.choice("ab")
+    if R.random() < 0.05:
+        return R.choice(["false", "true", "1 > 2", "null", f"({t}.{c} > 2) is true", f"{t}.{c} + 1 is not null", f"({t}.{c} = {u}.{d}) is not true"])
     if r < 0.5:
         if len(ts) > 1:
             while u == t:
@@ -106,6 +108,11 @@ class G:
                 return f"(select a, b, c from {f} order by a, b, c limit 7) {al}", [al]
             if r < 0.28:
                 return f"(select i as a, i+1 as b, 'x'||i as c from generate_series(1,{R.randint(0,8)}) i) {al}", [al]
+            if r < 0.31:
+                # functions side by side
+                return f"rows from(generate_series(1,{R.randint(0,5)}), unnest(array[3,null,{R.randint(0,9)}]), unnest(array['x1','x2'])) {al}(a, b, c)", [al]
+            if r < 0.33:
+                return f"(select x.a, x.b, y.c from {f} x join {f} y on x.a=y.a where {R.choice(['false', 'x.b > 5', 'true'])}) {al}", [al]
             return f"{f} {al}", [al]
         k = R.randint(1, n - 1)
         l, a = s.item(k)
@@ -127,6 +134,9 @@ class G:
                 )
                 or "true"
             )
+        # (the ON of a join can come after those on its right side)
+        if len(b) > 1 and R.random() < 0.3:
+            r = r[1:-1]
         return f"({l} {j} {r} on {on})", ts
 
 

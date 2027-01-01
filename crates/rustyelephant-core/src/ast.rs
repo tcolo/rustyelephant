@@ -551,6 +551,15 @@ pub enum SelectItem {
     Expr { expr: Expr, alias: Option<String> },
 }
 
+/// Another function of ROWS FROM(...)
+#[derive(Debug, Clone, PartialEq)]
+pub struct FuncItem {
+    pub name: String,
+    pub args: Vec<Expr>,
+    pub col_defs: Vec<(String, TypeName, Loc)>,
+    pub loc: Loc,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum FromItem {
     Table { name: String, alias: Option<String>, col_aliases: Vec<String>, loc: Loc, only: bool },
@@ -561,7 +570,7 @@ pub enum FromItem {
     /// `alias`: (a JOIN b ...) AS x (c, d), and where; `using_alias`: USING (...) AS x
     Join { kind: JoinKind, left: Box<FromItem>, right: Box<FromItem>, on: Option<Expr>, using: Vec<String>, natural: Option<Loc>, alias: Option<(String, Vec<String>, Loc)>, using_alias: Option<String> },
     /// set-returning function in FROM: generate_series(1, 3) AS g(x)
-    Function { name: String, args: Vec<Expr>, alias: Option<String>, col_aliases: Vec<String>, col_defs: Vec<(String, TypeName, Loc)>, ordinality: bool, loc: Loc },
+    Function { name: String, args: Vec<Expr>, alias: Option<String>, col_aliases: Vec<String>, col_defs: Vec<(String, TypeName, Loc)>, ordinality: bool, loc: Loc, more: Vec<FuncItem> },
     JsonTable(Box<crate::sqljson::JsonTable>),
 }
 

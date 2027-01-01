@@ -1505,6 +1505,12 @@ impl Ctx {
         }
     }
 
+    /// get_from_clause_coldeflist()
+    fn column_defs<'n>(&mut self, names: impl Iterator<Item = &'n String>, defs: &[(String, crate::types::DataType)]) {
+        let list: Vec<String> = names.zip(defs).map(|(n, (_, t))| format!("{} {}", quote_identifier(n), t.name())).collect();
+        self.buf.push_str(&format!("({})", list.join(", ")));
+    }
+
     fn column_alias_list(&mut self, aliases: &[String]) {
         if aliases.is_empty() {
             return;
@@ -1547,11 +1553,41 @@ impl Ctx {
                 self.values_def(rows);
                 self.buf.push_str(&format!(") {}", quote_identifier(alias)));
             }
-            DFrom::Func { expr, alias, col_aliases, ordinality, lateral } => {
+            DFrom::Func { expr, alias, col_aliases, ordinality, lateral, defs, more } => {
                 if *lateral {
                     self.buf.push_str("LATERAL ");
                 }
-                self.rule_expr(expr, true);
+                // (get_from_clause_item(): ROWS FROM() is left out for one
+                // function, unless it has both a list and an ordinality)
+                let one = more.is_empty() && (defs.is_empty() || !*ordinality);
+                let unnest = |n: &Node| matches!(n, Node::FuncExpr { funcid, args, .. } if args.len() == 1 && crate::pgcat::proc_row(*funcid).is_some_and(|p| p.name == "unnest"));
+                if one {
+                    self.rule_expr(expr, true);
+                } else if defs.is_empty() && unnest(expr) && more.iter().all(|f| f.1.is_empty() && unnest(&f.0)) {
+                    self.buf.push_str("UNNEST(");
+                    for (i, f) in std::iter::once(expr).chain(more.iter().map(|f| &f.0)).enumerate() {
+                        if i > 0 {
+                            self.buf.push_str(", ");
+                        }
+                        if let Node::FuncExpr { args, .. } = f {
+                            self.rule_expr(&args[0], true);
+                        }
+                    }
+                    self.buf.push(')');
+                } else {
+                    self.buf.push_str("ROWS FROM(");
+                    for (i, (f, d)) in std::iter::once((expr, defs)).chain(more.iter().map(|f| (&f.0, &f.1))).enumerate() {
+                        if i > 0 {
+                            self.buf.push_str(", ");
+                        }
+                        self.rule_expr(f, true);
+                        if !d.is_empty() {
+                            self.buf.push_str(" AS ");
+                            self.column_defs(d.iter().map(|c| &c.0), d);
+                        }
+                    }
+                    self.buf.push(')');
+                }
                 if *ordinality {
                     self.buf.push_str(" WITH ORDINALITY");
                 }
@@ -1564,7 +1600,11 @@ impl Ctx {
                 if !refname.is_empty() {
                     self.buf.push_str(&format!(" {}", quote_identifier(&refname)));
                 }
-                self.column_alias_list(col_aliases);
+                if one && !defs.is_empty() {
+                    self.column_defs(col_aliases.iter(), defs);
+                } else {
+                    self.column_alias_list(col_aliases);
+                }
             }
             DFrom::Join { kind, left, right, quals, using, alias, using_alias } => {
                 use crate::ast::JoinKind as J;

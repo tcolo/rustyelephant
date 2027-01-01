@@ -91,6 +91,47 @@ pub fn optimize_query(q: Query, cat: &Catalog, s: &Settings) -> Query {
     query_for(q, cat, s, 0.0)
 }
 
+/// pull_up_constant_function(): what an immutable function gives for
+/// constants, in FROM, is a constant
+pub fn constant_functions(q: &mut Query, eval: &dyn Fn(&BExpr) -> crate::error::PgResult<Datum>) -> crate::error::PgResult<()> {
+    fn known(args: &[BExpr], width: usize) -> bool {
+        matches!(args, [BExpr::UserFn { call, args }] if width == 1 && call.func.volatile == 'i' && !call.func.retset && call.columns.is_none() && args.iter().all(|a| matches!(constant(a), BExpr::Const(_))))
+    }
+    fn any(p: &Plan) -> bool {
+        match p {
+            Plan::FunctionScan { args, ordinality: false, rel, .. } if known(args, rel.cols.len()) => return true,
+            Plan::LateralFunction { args, ordinality: false, width, .. } if known(args, *width) => return true,
+            _ => {}
+        }
+        p.inputs().into_iter().any(any)
+    }
+    if !any(&q.plan) {
+        return Ok(());
+    }
+    let error = std::cell::RefCell::new(None);
+    let value = |e: &BExpr| match eval(e) {
+        Ok(d) => Some(Plan::Project { input: Box::new(Plan::Result), exprs: vec![BExpr::Const(d)] }),
+        Err(e) => {
+            error.borrow_mut().get_or_insert(e);
+            None
+        }
+    };
+    fn go(p: &Plan, value: &dyn Fn(&BExpr) -> Option<Plan>) -> Option<Plan> {
+        match p {
+            Plan::FunctionScan { args, ordinality: false, rel, .. } if known(args, rel.cols.len()) => value(&args[0]),
+            Plan::LateralFunction { left, args, ordinality: false, qual, outer, width, .. } if known(args, *width) => {
+                let left_width = width_of(left)?;
+                let left = crate::rewrite::rewrite_plans(left, 0, &|_, _| None, &|p, _| go(p, value));
+                let join = if *outer { JoinType::Left } else { JoinType::Inner };
+                Some(Plan::NestLoop { join, left: Box::new(left), right: Box::new(value(&args[0])?), qual: qual.clone(), left_width, right_width: *width, method: Method::Auto })
+            }
+            _ => None,
+        }
+    }
+    q.plan = crate::rewrite::rewrite_plans(&q.plan, 0, &|_, _| None, &|p, _| go(p, &value));
+    error.into_inner().map_or(Ok(()), Err)
+}
+
 /// The same for a statement that only reads (CURSOR_OPT_PARALLEL_OK): there
 /// can be workers
 pub fn optimize_select(q: Query, cat: &Catalog, s: &Settings) -> Query {
@@ -2136,11 +2177,30 @@ fn move_quals(p: Plan) -> Plan {
     }
 }
 
+/// Does it compare rows byte by byte?
+pub(crate) fn by_image(e: &BExpr) -> bool {
+    let mut found = false;
+    e.visit(&mut |x| found |= matches!(x, BExpr::Cat { func: crate::syscat::CatFunc::RecordImage(_), .. }));
+    found
+}
+
 /// subquery_push_qual(): conditions on a query's output columns, moved
 /// down as far as its result stays the same; also those that cannot be
 fn push_into(p: Plan, quals: Vec<BExpr>) -> (Plan, Vec<BExpr>) {
     if quals.is_empty() {
         return (p, quals);
+    }
+    // expression_has_grouping_conflict(): these see a difference between
+    // rows that are one group
+    let groups = match &p {
+        Plan::Unique { .. } | Plan::DistinctOn { .. } | Plan::WindowAgg { .. } | Plan::Agg { .. } => true,
+        Plan::SetOp { op, all, .. } => *op != crate::ast::SetOp::Union || !all,
+        _ => false,
+    };
+    let (finer, quals): (Vec<BExpr>, Vec<BExpr>) = quals.into_iter().partition(|q| groups && by_image(q));
+    if !finer.is_empty() {
+        let (p, left) = push_into(p, quals);
+        return (p, left.into_iter().chain(finer).collect());
     }
     match p {
         Plan::Sort { input, keys, presorted, .. } => {

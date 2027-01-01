@@ -156,8 +156,8 @@ pub fn query_relations(q: &SelectStmt, out: &mut BTreeSet<String>) {
                 }
             }
             FromItem::JsonTable(t) => t.for_each_expr(&mut |e| walk_expr(e, ctes, out)),
-            FromItem::Function { args, .. } => {
-                for a in args {
+            FromItem::Function { args, more, .. } => {
+                for a in args.iter().chain(more.iter().flat_map(|f| &f.args)) {
                     walk_expr(a, ctes, out);
                 }
             }
@@ -218,7 +218,7 @@ pub fn query_uses_column(q: &SelectStmt, col: &str) -> bool {
             FromItem::Join { left, right, on, using, natural, .. } => {
                 natural.is_some() || using.iter().any(|u| u == col) || from(left, col) || from(right, col) || on.as_ref().is_some_and(|e| expr(e, col))
             }
-            FromItem::Function { args, .. } => args.iter().any(|a| expr(a, col)),
+            FromItem::Function { args, more, .. } => args.iter().chain(more.iter().flat_map(|f| &f.args)).any(|a| expr(a, col)),
             FromItem::JsonTable(t) => {
                 let mut hit = false;
                 t.for_each_expr(&mut |e| hit |= expr(e, col));

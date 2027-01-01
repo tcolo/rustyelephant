@@ -3806,6 +3806,8 @@ pub enum CatFunc {
     /// pg_get_triggerdef(oid[, pretty])
     GetTriggerDef,
     /// pg_table_size and friends: page counts are not visible here
+    /// record_image_eq() and the others: '=', 'n', '<', '>', 'l' and 'g'
+    RecordImage(char),
     /// of the relation ('r'), its indexes ('i') or all ('a')
     RelationSize(char),
     GinCleanPendingList,
@@ -4344,6 +4346,20 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
             }
             b(true)
         }
+        F::RecordImage(op) => match (&args[0], &args[1]) {
+            (Datum::Record(a), Datum::Record(c)) => {
+                let o = crate::adt::rowtypes::image_compare(a, c, matches!(op, '=' | 'n'))?;
+                b(match op {
+                    '=' => o.is_eq(),
+                    'n' => o.is_ne(),
+                    '<' => o.is_lt(),
+                    '>' => o.is_gt(),
+                    'l' => o.is_le(),
+                    _ => o.is_ge(),
+                })
+            }
+            _ => Datum::Null,
+        },
         F::RelationSize(which) => {
             let fork = args.get(1).map_or("main".to_string(), |d| d.to_text().unwrap_or_default());
             if args.iter().any(Datum::is_null) {
@@ -4515,6 +4531,9 @@ pub enum Srf {
     /// a function that returns one value, in FROM, by its pg_proc oid: the
     /// only argument is the call
     Scalar(u32),
+    /// several functions side by side, ROWS FROM(...): the arguments are,
+    /// for each, the number of its columns and the call (SrfCall or UserFn)
+    RowsFrom,
 }
 
 impl Srf {
@@ -4736,7 +4755,7 @@ pub fn srf_rows(f: Srf, args: &[Datum], ty: &DataType, ctx: &ExecCtx) -> PgResul
     }
     let mut out = Vec::new();
     match f {
-        Srf::PgGetSequenceData | Srf::Json(_) | Srf::User | Srf::System(_) | Srf::Scalar(_) => unreachable!("evaluated by the executor"),
+        Srf::PgGetSequenceData | Srf::Json(_) | Srf::User | Srf::System(_) | Srf::Scalar(_) | Srf::RowsFrom => unreachable!("evaluated by the executor"),
         Srf::InputErrorInfo => {
             let e = input_error(ctx.catalog, ctx.session, args)?.err();
             let text = |s: Option<String>| s.map_or(Datum::Null, Datum::Text);

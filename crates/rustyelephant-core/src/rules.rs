@@ -655,7 +655,10 @@ impl<'a> Subst<'a> {
         match f {
             FromItem::Table { .. } => {}
             FromItem::Subquery { query, .. } => self.select(query),
-            FromItem::Function { args, .. } => self.list(args),
+            FromItem::Function { args, more, .. } => {
+                self.list(args);
+                more.iter_mut().for_each(|f| self.list(&mut f.args));
+            }
             FromItem::JsonTable(t) => t.for_each_expr_mut(&mut |e| self.expr(e)),
             FromItem::Join { left, right, on, .. } => {
                 self.from(left);

@@ -101,7 +101,8 @@ pub enum DFrom {
     /// a relation; `alias` when the reference name differs from it
     Rel { name: String, cte: bool, only: bool, alias: Option<String>, col_aliases: Vec<String> },
     Sub { query: Box<DQuery>, alias: String, col_aliases: Vec<String>, lateral: bool },
-    Func { expr: Node, alias: Option<String>, col_aliases: Vec<String>, ordinality: bool, lateral: bool },
+    /// `defs`: the column definition list; `more`: ROWS FROM(...)
+    Func { expr: Node, alias: Option<String>, col_aliases: Vec<String>, ordinality: bool, lateral: bool, defs: Vec<Named>, more: Vec<(Node, Vec<Named>)> },
     Values { rows: Vec<Vec<Node>>, alias: String },
     Join { kind: JoinKind, left: Box<DFrom>, right: Box<DFrom>, quals: Option<Node>, using: Vec<String>, alias: Option<(String, Vec<String>)>, using_alias: Option<String> },
 }
@@ -202,6 +203,40 @@ impl<'c> Analyzer<'c> {
         Ok(r)
     }
 
+    /// A function of FROM: the call, its columns and their definitions
+    fn function_in_from(&mut self, name: &str, args: &[Expr], col_defs: &[(String, ast::TypeName, ast::Loc)], loc: ast::Loc, called: &str) -> PgResult<(Node, Vec<Named>, Vec<Named>)> {
+        use crate::adt::json::JsonSrf;
+        let call = Expr::Func { name: name.to_string(), args: args.to_vec(), star: false, distinct: false, filter: None, order_by: vec![], sql_syntax: false, within: false, loc };
+        let node = self.transform(&call)?;
+        let defs = col_defs.iter().map(|(n, t, _)| Ok((n.clone(), t.resolve()?))).collect::<PgResult<Vec<Named>>>()?;
+        if !defs.is_empty() {
+            return Ok((node, defs.clone(), defs));
+        }
+        let ty = DataType::from_oid(expr_type(&node)).unwrap_or(DataType::Unknown);
+        let user = match &node {
+            Node::FuncExpr { funcid, args, .. } => self.cat.functions.get(funcid).map(|f| (f.clone(), args.iter().map(|a| DataType::from_oid(expr_type(a)).unwrap_or(DataType::Unknown)).collect::<Vec<_>>())),
+            _ => None,
+        };
+        let user = match user {
+            Some((f, types)) => Some(crate::functions::Call::new(self.cat, f, types)?),
+            None => None,
+        };
+        let system = match &node {
+            Node::FuncExpr { funcid, .. } => crate::sysfuncs::columns(*funcid),
+            _ => None,
+        };
+        let cols: Vec<Named> = match (JsonSrf::from_src(name), ty) {
+            _ if user.as_ref().is_some_and(|c| c.columns.is_some()) => user.iter().flat_map(|c| c.columns.clone().unwrap_or_default()).collect(),
+            (_, t) if user.as_ref().is_some_and(|c| c.value_name().is_some()) => vec![(user.as_ref().and_then(|c| c.value_name()).unwrap_or_default().to_string(), t)],
+            (Some(JsonSrf::Each { jsonb, text }), _) => JsonSrf::each_desc(jsonb, text).into_iter().map(|(n, t)| (n.to_string(), t)).collect(),
+            (_, DataType::Record) if system.is_some() => system.unwrap_or_default().iter().map(|(n, t)| (n.to_string(), t.clone())).collect(),
+            (_, DataType::Record) => return Err(unsupported("a record-returning function in FROM")),
+            (Some(JsonSrf::ArrayElements { .. }), t) => vec![("value".into(), t)],
+            (_, t) => vec![(called.to_string(), t)],
+        };
+        Ok((node, cols, vec![]))
+    }
+
     fn any_from_item(&mut self, f: &FromItem, cols: &mut Vec<(String, String, DataType)>, rtes: &mut usize) -> PgResult<DFrom> {
         match f {
             FromItem::Table { name, alias, col_aliases, only, .. } => {
@@ -269,56 +304,35 @@ impl<'c> Analyzer<'c> {
                 let print = if t.col_aliases.is_empty() { vec![] } else { fcols.iter().map(|c| c.0.clone()).collect() };
                 let refname = t.refname().to_string();
                 cols.extend(fcols.into_iter().map(|(n, ty)| (refname.clone(), n, ty)));
-                Ok(DFrom::Func { expr: Node::Json(Box::new(crate::sqljson::JsonNode::Table(n))), alias: t.alias.clone(), col_aliases: print, ordinality: false, lateral })
+                Ok(DFrom::Func { expr: Node::Json(Box::new(crate::sqljson::JsonNode::Table(n))), alias: t.alias.clone(), col_aliases: print, ordinality: false, lateral, defs: vec![], more: vec![] })
             }
-            FromItem::Function { name, args, alias, col_aliases, col_defs, ordinality, loc } => {
-                use crate::adt::json::JsonSrf;
-                if !col_defs.is_empty() {
-                    return Err(unsupported("a column definition list"));
-                }
+            FromItem::Function { name, args, alias, col_aliases, col_defs, ordinality, loc, more } => {
                 *rtes += 1;
-                let call = Expr::Func { name: name.clone(), args: args.clone(), star: false, distinct: false, filter: None, order_by: vec![], sql_syntax: false, within: false, loc: *loc };
                 // it sees the FROM items before it, inside a join too
                 if let Some(l) = self.levels.last_mut() {
                     l.cols = cols.clone();
                 }
                 let refs = self.local_refs;
-                let node = self.transform(&call)?;
-                let lateral = self.local_refs > refs;
                 let refname = alias.clone().unwrap_or_else(|| crate::names::bare(name).to_string());
-                let ty = DataType::from_oid(expr_type(&node)).unwrap_or(DataType::Unknown);
-                let named = |i: usize, n: &str| col_aliases.get(i).cloned().unwrap_or_else(|| n.to_string());
-                let user = match &node {
-                    Node::FuncExpr { funcid, args, .. } => self.cat.functions.get(funcid).map(|f| (f.clone(), args.iter().map(|a| DataType::from_oid(expr_type(a)).unwrap_or(DataType::Unknown)).collect::<Vec<_>>())),
-                    _ => None,
-                };
-                let user = match user {
-                    Some((f, types)) => Some(crate::functions::Call::new(self.cat, f, types)?),
-                    None => None,
-                };
-                let system = match &node {
-                    Node::FuncExpr { funcid, .. } => crate::sysfuncs::columns(*funcid),
-                    _ => None,
-                };
-                let mut fcols: Vec<(String, DataType)> = match (JsonSrf::from_src(name), ty) {
-                    _ if user.as_ref().is_some_and(|c| c.columns.is_some()) => user.iter().flat_map(|c| c.columns.clone().unwrap_or_default()).enumerate().map(|(i, (n, t))| (named(i, &n), t)).collect(),
-                    (_, t) if user.as_ref().is_some_and(|c| c.value_name().is_some()) => vec![(named(0, user.as_ref().and_then(|c| c.value_name()).unwrap_or_default()), t)],
-                    (Some(JsonSrf::Each { jsonb, text }), _) => JsonSrf::each_desc(jsonb, text).into_iter().enumerate().map(|(i, (n, t))| (named(i, &n), t)).collect(),
-                    (_, DataType::Record) if system.is_some() => system.unwrap_or_default().iter().enumerate().map(|(i, (n, t))| (named(i, n), t.clone())).collect(),
-                    (_, DataType::Record) => return Err(unsupported("a record-returning function in FROM")),
-                    (Some(JsonSrf::ArrayElements { .. }), t) => vec![(named(0, "value"), t)],
-                    (_, t) => vec![(named(0, &refname), t)],
-                };
+                let (expr, mut fcols, defs) = self.function_in_from(name, args, col_defs, *loc, if more.is_empty() { &refname } else { crate::names::bare(name) })?;
+                let mut others = Vec::new();
+                for f in more {
+                    let (e, c, d) = self.function_in_from(&f.name, &f.args, &f.col_defs, f.loc, crate::names::bare(&f.name))?;
+                    fcols.extend(c);
+                    others.push((e, d));
+                }
+                let lateral = self.local_refs > refs;
                 if fcols.len() == 1 && !*ordinality {
                     self.scalars.push(refname.clone());
                 }
                 if *ordinality {
-                    fcols.push((named(fcols.len(), "ordinality"), DataType::Int8));
+                    fcols.push(("ordinality".into(), DataType::Int8));
                 }
+                fcols.iter_mut().zip(col_aliases).for_each(|(c, a)| c.0 = a.clone());
                 // a function's column names are always printed
                 let print: Vec<String> = fcols.iter().map(|c| c.0.clone()).collect();
                 cols.extend(fcols.into_iter().map(|(n, t)| (refname.clone(), n, t)));
-                Ok(DFrom::Func { expr: node, alias: Some(refname), col_aliases: print, ordinality: *ordinality, lateral })
+                Ok(DFrom::Func { expr, alias: Some(refname), col_aliases: print, ordinality: *ordinality, lateral, defs, more: others })
             }
             FromItem::Join { kind, left, right, on, using, natural, alias, using_alias } => {
                 *rtes += 1;

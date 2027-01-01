@@ -2713,6 +2713,21 @@ impl Explainer<'_> {
         {
             t.schema = Some(crate::pgcat::proc_schema(call.func.oid));
         }
+        if func == crate::syscat::Srf::RowsFrom {
+            let one = |this: &mut Self, e: &BExpr| match e {
+                BExpr::SrfCall { func: crate::syscat::Srf::Scalar(_), args } => this.expr(&args[0], cols, env),
+                BExpr::SrfCall { func, args } => {
+                    let args = args.iter().map(|a| this.expr(a, cols, env)).collect();
+                    Node::call(func.name(), args)
+                }
+                e => this.expr(e, cols, env),
+            };
+            ex.call = args.iter().skip(1).step_by(2).map(|e| one(self, e)).collect();
+            if self.verbose {
+                ex.props.push(("Function Call", Prop::Scan(ex.call.clone())));
+            }
+            return self.take_subs(ex);
+        }
         let args: Vec<Node> = args.iter().map(|a| self.expr(a, cols, env)).collect();
         // (the argument of one that returns no set is the call)
         if let [Node::Json(_)] = args.as_slice() {

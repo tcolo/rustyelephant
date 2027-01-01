@@ -6257,8 +6257,22 @@ impl<'a> Parser<'a> {
     }
 
     fn from_item_rule(&mut self) -> PgResult<FromItem> {
-        let mut left = self.from_primary()?;
+        let left = self.from_primary()?;
+        self.joins_after(left, false)
+    }
+
+    fn joins_follow(&self) -> bool {
+        ["join", "inner", "left", "right", "full", "cross", "natural"].iter().any(|k| self.is_kw(k))
+    }
+
+    /// The joins of `left` with what follows. (`inside`: up to the ON that
+    /// belongs to the join whose right side this is)
+    fn joins_after(&mut self, left: FromItem, inside: bool) -> PgResult<FromItem> {
+        let mut left = left;
         loop {
+            if inside && (self.is_kw("on") || self.is_kw("using")) {
+                break;
+            }
             let at = self.loc();
             let kind = if self.eat_kw("cross") {
                 self.expect_kw("join")?;
@@ -6310,7 +6324,11 @@ impl<'a> Parser<'a> {
             } else {
                 break;
             };
-            let right = self.from_primary()?;
+            let mut right = self.from_primary()?;
+            // (its ON comes after the joins that are written in between)
+            if kind != JoinKind::Cross && self.joins_follow() {
+                right = self.nested(|p| p.joins_after(right, true))?;
+            }
             let (mut on, mut using, mut using_alias) = (None, Vec::new(), None);
             if kind != JoinKind::Cross {
                 if self.eat_kw("on") {
@@ -6430,6 +6448,33 @@ impl<'a> Parser<'a> {
             self.next();
             return self.joined_table();
         }
+        if self.is_kw("rows") && self.is_kw_at(1, "from") && self.peek_at(2) == &Token::LParen {
+            // ROWS FROM '(' rowsfrom_list ')' opt_ordinality
+            let at = self.loc();
+            self.next();
+            self.next();
+            self.next();
+            let mut all = Vec::new();
+            loop {
+                let at = self.loc();
+                let name = self.qualified_name()?;
+                if self.peek() != &Token::LParen {
+                    return Err(self.syntax_error());
+                }
+                let args = self.func_args()?;
+                let mut defs = vec![];
+                if self.eat_kw("as") {
+                    self.expect(&Token::LParen)?;
+                    defs = self.column_defs()?;
+                }
+                all.extend(Self::func_items(name, args, defs, at));
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+            self.expect(&Token::RParen)?;
+            return self.func_table(all, at);
+        }
         if self.is_kw("json_table") && self.peek_at(1) == &Token::LParen {
             return self.json_table(lateral);
         }
@@ -6443,52 +6488,8 @@ impl<'a> Parser<'a> {
             return Err(self.syntax_error());
         }
         if self.peek() == &Token::LParen {
-            self.next();
-            let mut args = Vec::new();
-            if self.peek() != &Token::RParen {
-                args.push(self.expr()?);
-                while self.eat(&Token::Comma) {
-                    args.push(self.expr()?);
-                }
-            }
-            self.expect(&Token::RParen)?;
-            let ordinality = if self.is_kw("with") && self.is_kw_at(1, "ordinality") {
-                self.next();
-                self.next();
-                true
-            } else {
-                false
-            };
-            // func_alias_clause: AS (coldefs), [AS] alias (coldefs) or a
-            // plain alias clause
-            let alias = if self.is_kw("as") && self.peek_at(1) == &Token::LParen {
-                self.next();
-                None
-            } else {
-                self.opt_alias()?
-            };
-            let (mut col_aliases, mut col_defs) = (vec![], vec![]);
-            if self.peek() == &Token::LParen {
-                if alias.is_some() && matches!(self.peek_at(2), Token::Comma | Token::RParen) {
-                    col_aliases = self.opt_col_aliases()?;
-                } else {
-                    self.next();
-                    loop {
-                        let at = self.loc();
-                        let n = self.ident()?;
-                        col_defs.push((n, self.type_name()?, at));
-                        if !self.eat(&Token::Comma) {
-                            break;
-                        }
-                    }
-                    self.expect(&Token::RParen)?;
-                }
-            }
-            let name = match crate::names::explicit(&name) {
-                Some("pg_catalog") => crate::names::bare(&name).to_string(),
-                _ => crate::names::call_name(&name),
-            };
-            return Ok(FromItem::Function { name, args, alias, col_aliases, col_defs, ordinality, loc: at });
+            let args = self.func_args()?;
+            return self.func_table(Self::func_items(name, args, vec![], at.clone()), at);
         }
         let alias = self.opt_alias()?;
         let col_aliases = if alias.is_some() { self.opt_col_aliases()? } else { vec![] };
@@ -6500,6 +6501,97 @@ impl<'a> Parser<'a> {
             p.tables.push((next, item.clone()));
         }
         Ok(item)
+    }
+
+    fn func_args(&mut self) -> PgResult<Vec<Expr>> {
+        self.expect(&Token::LParen)?;
+        let mut args = Vec::new();
+        if self.peek() != &Token::RParen {
+            args.push(self.expr()?);
+            while self.eat(&Token::Comma) {
+                args.push(self.expr()?);
+            }
+        }
+        self.expect(&Token::RParen)?;
+        Ok(args)
+    }
+
+    /// TableFuncElementList ')'
+    fn column_defs(&mut self) -> PgResult<Vec<(String, TypeName, Loc)>> {
+        let mut defs = Vec::new();
+        loop {
+            let at = self.loc();
+            let n = self.ident()?;
+            defs.push((n, self.type_name()?, at));
+            if !self.eat(&Token::Comma) {
+                break;
+            }
+        }
+        self.expect(&Token::RParen)?;
+        Ok(defs)
+    }
+
+    /// A function of FROM. (transformRangeFunction(): unnest() of several
+    /// arrays is as many functions)
+    fn func_items(name: String, args: Vec<Expr>, col_defs: Vec<(String, TypeName, Loc)>, loc: Loc) -> Vec<crate::ast::FuncItem> {
+        let several = name == "unnest" && args.len() > 1 && col_defs.is_empty();
+        let name = match crate::names::explicit(&name) {
+            Some("pg_catalog") => crate::names::bare(&name).to_string(),
+            _ => crate::names::call_name(&name),
+        };
+        if several {
+            return args.into_iter().map(|a| crate::ast::FuncItem { name: name.clone(), args: vec![a], col_defs: vec![], loc: loc.clone() }).collect();
+        }
+        vec![crate::ast::FuncItem { name, args, col_defs, loc }]
+    }
+
+    /// func_table opt_ordinality func_alias_clause, after the functions
+    fn func_table(&mut self, all: Vec<crate::ast::FuncItem>, at: Loc) -> PgResult<FromItem> {
+        let ordinality = if self.is_kw("with") && self.is_kw_at(1, "ordinality") {
+            self.next();
+            self.next();
+            true
+        } else {
+            false
+        };
+        // func_alias_clause: AS (coldefs), [AS] alias (coldefs) or a
+        // plain alias clause
+        let alias = if self.is_kw("as") && self.peek_at(1) == &Token::LParen {
+            self.next();
+            None
+        } else {
+            self.opt_alias()?
+        };
+        let (mut col_aliases, mut col_defs) = (vec![], vec![]);
+        let defs_at = self.loc();
+        if self.peek() == &Token::LParen {
+            if alias.is_some() && matches!(self.peek_at(2), Token::Comma | Token::RParen) {
+                col_aliases = self.opt_col_aliases()?;
+            } else {
+                self.next();
+                col_defs = self.column_defs()?;
+            }
+        }
+        let mut all = all.into_iter();
+        let first = all.next().expect("one at least");
+        let more: Vec<crate::ast::FuncItem> = all.collect();
+        if !col_defs.is_empty() {
+            let at = col_defs.first().map_or(defs_at, |d| d.2.clone());
+            let fail = |m: &str, hint: &'static str| Err(errpos_loc(PgError::new(code::SYNTAX_ERROR, m.to_string()).with_hint(hint), at.clone()));
+            if !more.is_empty() {
+                return if more.iter().all(|f| f.name == "unnest") && first.name == "unnest" {
+                    fail("UNNEST() with multiple arguments cannot have a column definition list", "Use separate UNNEST() calls inside ROWS FROM(), and attach a column definition list to each one.")
+                } else {
+                    fail("ROWS FROM() with multiple functions cannot have a column definition list", "Put a separate column definition list for each function inside ROWS FROM().")
+                };
+            }
+            if ordinality {
+                return fail("WITH ORDINALITY cannot be used with a column definition list", "Put the column definition list inside ROWS FROM().");
+            }
+        } else {
+            col_defs = first.col_defs;
+        }
+        Ok(FromItem::Function { name: first.name, args: first.args, alias, col_aliases, col_defs, ordinality, loc: if more.is_empty() { first.loc } else { at }, more })
     }
 
     /// alias_clause column list: AS t(a, b, c)
@@ -6882,6 +6974,31 @@ impl<'a> Parser<'a> {
         if paren || matches!(e, Expr::ColumnRef(..) | Expr::Param(..)) { self.subscripts(e) } else { Ok(e) }
     }
 
+    /// Is what is in the next `n` parentheses, or in the last of them, an
+    /// arm of UNION, INTERSECT or EXCEPT (or has it ORDER BY or LIMIT)?
+    fn set_operation_after(&self, n: usize) -> bool {
+        let (mut depth, mut i) = (0usize, 0);
+        loop {
+            match self.peek_at(i) {
+                Token::LParen => depth += 1,
+                Token::RParen => {
+                    depth -= 1;
+                    if depth < n {
+                        if ["union", "intersect", "except", "order", "limit", "offset", "fetch"].iter().any(|k| self.is_kw_at(i + 1, k)) {
+                            return true;
+                        }
+                        if depth == 0 || self.peek_at(i + 1) != &Token::RParen {
+                            return false;
+                        }
+                    }
+                }
+                Token::Eof => return false,
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+
     fn primary(&mut self) -> PgResult<Expr> {
         let at = self.loc();
         let tok = self.peek().clone();
@@ -6911,6 +7028,17 @@ impl<'a> Parser<'a> {
             Token::LParen => {
                 self.next();
                 if self.is_kw("select") || self.is_kw("values") || self.is_kw("with") {
+                    let q = self.select_stmt()?;
+                    self.expect(&Token::RParen)?;
+                    return Ok(Expr::ScalarSubquery(Box::new(q), at));
+                }
+                // select_with_parens: a set operation whose first part is in
+                // parentheses itself
+                let mut n = 0;
+                while self.peek_at(n) == &Token::LParen {
+                    n += 1;
+                }
+                if n > 0 && ["select", "values", "with"].iter().any(|k| self.is_kw_at(n, k)) && self.set_operation_after(n) {
                     let q = self.select_stmt()?;
                     self.expect(&Token::RParen)?;
                     return Ok(Expr::ScalarSubquery(Box::new(q), at));
