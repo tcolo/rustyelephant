@@ -66,7 +66,7 @@ BIG = [
     ("doubling recursion", "with recursive t(n, s) as (select 1, 'x' union all select n + 1, s || s from t) select count(*) from t"),
     ("cross join", "select a.id from big a, big b order by b.v || a.id"),
     ("json_agg", "select length(json_agg(a.v)::text) from big a, generate_series(1, 100)"),
-    ("sort", "select * from (select a.v from big a, generate_series(1, 100) order by a.v || a.id) s limit 1"),
+    ("sort", "select count(v) from (select a.v from big a, generate_series(1, 100) g order by a.v || a.id || g offset 0) s"),
     ("group by", "select count(*) from (select g, count(*) from generate_series(1, 100000000) g group by g) s"),
     ("string_agg", "select length(string_agg(repeat('x', 1000), '')) from generate_series(1, 1000000)"),
     ("array_agg", "select cardinality(array_agg(a.v)) from big a, generate_series(1, 100)"),
@@ -76,7 +76,8 @@ BIG = [
 # malloc keeps more than what is counted
 LIMIT = SERVER * 1.4
 ON_DISK = ("infinite recursion", "cross join", "sort", "group by", "large values", "insert")
-run(k, "set temp_file_limit = '300MB'")
+# (of each process, and workers are some of their own)
+run(k, "set temp_file_limit = '100MB'")
 for name, q in BIG:
     peak = 0
     r = run(k, q)
