@@ -4970,7 +4970,7 @@ impl<'a> Parser<'a> {
         };
         let on_conflict = if self.is_kw("on") { Some(Box::new(self.on_conflict(&table)?)) } else { None };
         let returning = self.returning()?;
-        Ok(Statement::Insert(InsertStmt { with: None, table, table_loc, alias, columns, column_locs, indirection, source, on_conflict, returning, overriding }))
+        Ok(Statement::Insert(InsertStmt { with: None, table, table_loc, alias, columns, column_locs, indirection, source, on_conflict, returning, overriding, fills: false }))
     }
 
     /// '(' insert_column_list ')'
@@ -5338,7 +5338,7 @@ impl<'a> Parser<'a> {
                 self.expect_kw("values")?;
                 InsertSource::Values(vec![self.insert_row()?])
             };
-            MergeAction::Insert(InsertStmt { with: None, table, table_loc, alias: None, columns, column_locs, indirection, source, on_conflict: None, returning: Returning::default(), overriding })
+            MergeAction::Insert(InsertStmt { with: None, table, table_loc, alias: None, columns, column_locs, indirection, source, on_conflict: None, returning: Returning::default(), overriding, fills: false })
         } else {
             return Err(self.syntax_error());
         };

@@ -2552,8 +2552,9 @@ impl Explainer<'_> {
                         v
                     })
                 });
-                ex.split = aggs.iter().map(|a| a.split).find(|s| *s != Split::Column).unwrap_or_default();
+                ex.split = aggs.iter().map(|a| a.split).find(|s| *s != Split::Column).unwrap_or(how.split);
                 let first = match ex.split {
+                    _ if ex.pname == "Group" => "",
                     Split::Partial => "Partial ",
                     Split::Final => "Finalize ",
                     _ => "",

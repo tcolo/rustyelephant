@@ -2498,7 +2498,7 @@ impl<'a> Planner<'a> {
             let (mut cost, cols) = crate::explain::estimate(self.cat, self.s, &p, width);
             // (a virtual generated column is computed where it is read)
             if let Plan::Project { input, .. } = &p
-                && matches!(bare(input), Plan::SeqScan { rel, .. } | Plan::IndexScan { rel, .. } if rel.virt.is_some())
+                && matches!(bare(input), Plan::SeqScan { table, .. } | Plan::IndexScan { table, .. } if self.cat.scanned(table).is_some_and(|t| t.columns.iter().any(|c| c.generated == Some('v'))))
             {
                 cost = Cost { width: cost.width, ..crate::explain::estimate(self.cat, self.s, input, 0).0 };
             }
@@ -5371,6 +5371,7 @@ pub fn to_node(e: &BExpr, ty: &dyn Fn(usize) -> DataType) -> Node {
         BExpr::Arith { ty, left, right, .. } => Node::FuncExpr { funcid: 0, ret: ty.oid(), variadic: false, format: crate::nodes::CoercionForm::ExplicitCall, args: vec![n(left), n(right)] },
         BExpr::Neg { ty, expr } => Node::FuncExpr { funcid: 0, ret: ty.oid(), variadic: false, format: crate::nodes::CoercionForm::ExplicitCall, args: vec![n(expr)] },
         BExpr::Concat(a, b) => Node::FuncExpr { funcid: 0, ret: 25, variadic: false, format: crate::nodes::CoercionForm::ExplicitCall, args: vec![n(a), n(b)] },
+        BExpr::Func { func: ScalarFunc::Coalesce, args, ty: t } => Node::CoalesceExpr { ty: t.oid(), args: all(args) },
         BExpr::Func { args, ty: t, .. } | BExpr::Cat { args, ty: t, .. } | BExpr::JsonConv { args, ty: t, .. } | BExpr::SqlJson { args, ty: t, .. } => Node::FuncExpr { funcid: 0, ret: t.oid(), variadic: false, format: crate::nodes::CoercionForm::ExplicitCall, args: all(args) },
         BExpr::UserFn { args, .. } => Node::FuncExpr { funcid: pgcat::FIRST_NORMAL_OID, ret: 25, variadic: false, format: crate::nodes::CoercionForm::ExplicitCall, args: all(args) },
         BExpr::ArrayCons { items, elem } => Node::ArrayExpr { array_ty: pgcat::get_array_type(elem.oid()), elem_ty: elem.oid(), elements: all(items), multidims: false },

@@ -1682,7 +1682,7 @@ fn bind_body(cat: &Catalog, info: &SessionInfo, call: &Call, from: usize, valida
         let mut step = match &stmt {
             Statement::Select(s) if !modifying => {
                 let q = b.bind_select(s).map_err(|e| context(e, i))?;
-                Step::Query { query: crate::optimizer::optimize_query(q, cat, &ps), rights: (std::mem::take(&mut b.needs), std::mem::take(&mut b.called)), locks: crate::engine::writes(&stmt), result: None }
+                Step::Query { query: crate::optimizer::optimize_select(q, cat, &ps), rights: (std::mem::take(&mut b.needs), std::mem::take(&mut b.called)), locks: crate::engine::writes(&stmt), result: None }
             }
             Statement::Select(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) => {
                 b.modifying_with = modifying;

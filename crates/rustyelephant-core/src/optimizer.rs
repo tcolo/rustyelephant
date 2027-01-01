@@ -788,6 +788,14 @@ fn aggregate(input: Plan, group_keys: Vec<BExpr>, sets: Vec<Vec<usize>>, aggs: V
     best
 }
 
+/// (groups without aggregates do not show that they are only a part)
+fn marked_as(mut p: Plan, split: Split) -> Plan {
+    if let Plan::Agg { how, .. } = &mut p {
+        how.split = split;
+    }
+    p
+}
+
 /// create_partial_grouping_paths(), gather_grouping_paths(): each worker
 /// groups its rows, and the leader takes their groups together
 fn parallel_groups(input: &Plan, group_keys: &[BExpr], aggs: &[AggSpec], cat: &Catalog, s: &Settings, w: &Want) -> Vec<(Plan, Sorted)> {
@@ -802,13 +810,13 @@ fn parallel_groups(input: &Plan, group_keys: &[BExpr], aggs: &[AggSpec], cat: &C
     let states: Vec<AggSpec> = aggs.iter().map(|a| AggSpec { split: Split::Partial, result_type: crate::node_agg::state_type(&a.def), ..a.clone() }).collect();
     let part = |order: Vec<SortKey>| {
         let (p, there) = aggregate_all(input.clone(), group_keys.to_vec(), vec![], states.clone(), cat, s, &Want { partial: true, picks: w.picks.clone(), order, ..Want::default() });
-        (crate::parallel::planned(&p) > 0).then_some((p, there))
+        (crate::parallel::planned(&p) > 0).then_some((marked_as(p, Split::Partial), there))
     };
     let Some((p, there)) = part(vec![]) else { return vec![] };
     let keys: Vec<BExpr> = (0..n).map(BExpr::Column).collect();
     let finish = |p: Plan, disabled: u32| {
         let (p, sorted) = aggregate_all(p, keys.clone(), vec![], finals(aggs, n, true), cat, s, w);
-        (p, Sorted { disabled: sorted.disabled + disabled, ..sorted })
+        (marked_as(p, Split::Final), Sorted { disabled: sorted.disabled + disabled, ..sorted })
     };
     let mut out = vec![finish(gather(p, None), there.disabled)];
     if n > 0 {
@@ -886,6 +894,7 @@ fn partial(input: &Plan, group_keys: &[BExpr], aggs: &[AggSpec], cat: &Catalog, 
         let (p, exprs) = over(p, group_keys.iter().cloned().chain(states).collect());
         best = better(best, (Plan::Project { input: Box::new(p), exprs }, sorted), w, cat, s);
     }
+    best.0 = marked_as(best.0, Split::Partial);
     for p in partial_parts(input, group_keys, aggs, cat, s, w) {
         best = better(best, p, w, cat, s);
     }
@@ -921,7 +930,7 @@ fn by_partition(input: &Plan, group_keys: &[BExpr], aggs: &[AggSpec], cat: &Cata
         // (in the order of the keys, too)
         let order = columns_in_order(n, w);
         let sorted = partial_parts(input, group_keys, aggs, cat, s, &Want { picks: w.picks.clone(), order, ..Want::default() });
-        return sorted.into_iter().map(|p| finish(p.0)).collect();
+        return sorted.into_iter().map(|p| finish(p.0)).map(|(p, there)| (marked_as(p, Split::Final), there)).collect();
     }
     let of = |picks: &planner::Picks, w: &Want| {
         let picks = w.picks.iter().cloned().chain([picks.clone()]).collect();
@@ -1058,7 +1067,7 @@ fn aggregate_all(input: Plan, group_keys: Vec<BExpr>, sets: Vec<Vec<usize>>, agg
     let own = keys(&o.keys);
     let there: Vec<SortKey> = o.keys.iter().filter(|k| **k < by.len()).map(|k| by[*k].clone()).collect();
     let sorted = Sorted { disabled: o.disabled, ..order_there(&there, &|c| c < n && !own.contains(&c) && !surplus.contains(&c), w) };
-        let plan = make(o.plan, o.exprs, vec![], Grouping { sorted: true, by: Some(own.clone()) });
+        let plan = make(o.plan, o.exprs, vec![], Grouping { sorted: true, by: Some(own.clone()), split: Split::Simple });
         ((plan, sorted), own, o.keys.is_sorted())
     };
     let (mut a, own, plain) = sort(any);
@@ -1068,7 +1077,7 @@ fn aggregate_all(input: Plan, group_keys: Vec<BExpr>, sets: Vec<Vec<usize>>, agg
     }
     let Some((input, all, disabled)) = hashed else { return a };
     let plain: Vec<usize> = by.iter().map(column).filter(|c| own.contains(c)).collect();
-    let b = make(input, all, vec![], Grouping { sorted: false, by: Some(plain) });
+    let b = make(input, all, vec![], Grouping { sorted: false, by: Some(plain), split: Split::Simple });
     // (a key that is equal to another one is no key to sort by)
     let same = (0..w.order.len()).filter(|k| matches!(w.order[*k].expr, BExpr::Column(c) if c < n && !own.contains(&c) && !surplus.contains(&c))).collect();
     better(a, (b, Sorted { disabled: disabled + u32::from(!s.enable.hashagg), same, ..Default::default() }), w, cat, s)

@@ -653,6 +653,9 @@ pub struct Grouping {
     pub sorted: bool,
     /// the keys that matter, in that order (None: all, not planned)
     pub by: Option<Vec<usize>>,
+    /// of groups without aggregates: are they those of one worker or
+    /// partition, or what takes these together?
+    pub split: Split,
 }
 
 /// Memoize

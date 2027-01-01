@@ -600,6 +600,9 @@ pub struct InsertStmt {
     pub returning: Returning,
     /// OVERRIDING SYSTEM VALUE (Some(true)) / USER VALUE (Some(false))
     pub overriding: Option<bool>,
+    /// not written by anybody: CREATE TABLE AS and its relatives fill their
+    /// new table with it
+    pub fills: bool,
 }
 
 /// transaction_mode_item

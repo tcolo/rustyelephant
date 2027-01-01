@@ -173,7 +173,8 @@ impl Txn {
     /// write, and it has the locks that this one has now. None: its reads
     /// have to be noted
     pub fn reader(&self) -> Option<Txn> {
-        if matches!(self.serial.get(), Serial::Tracked(_)) {
+        // (nor has a worker any of its own)
+        if matches!(self.serial.get(), Serial::Tracked(_)) || self.is_reader() {
             return None;
         }
         let t = Txn::new(self.oxid.get(), self.snapshot.get(), self.pid);

@@ -1377,7 +1377,7 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
                 let cat2 = db.catalog(txn, info)?;
                 let mut query = query.clone();
                 let with = if modifying { query.with.take() } else { None };
-                let ins = InsertStmt { table: name.clone(), with, table_loc: crate::ast::Loc::NONE, alias: None, on_conflict: None, columns: vec![], column_locs: vec![], indirection: vec![], source: InsertSource::Select(query), returning: Default::default(), overriding: None };
+                let ins = InsertStmt { table: name.clone(), with, table_loc: crate::ast::Loc::NONE, alias: None, on_conflict: None, columns: vec![], column_locs: vec![], indirection: vec![], source: InsertSource::Select(query), returning: Default::default(), overriding: None, fills: true };
                 let r = Part { cat: &cat2, checked: true, ..part }.run_statement(txn, &Statement::Insert(ins), ri)?;
                 let n = r.tag.rsplit(' ').next().unwrap_or("0").to_string();
                 Ok(ExecResult::command(&format!("SELECT {n}")))
@@ -6739,6 +6739,8 @@ fn insert(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, i: &I
                     None => er,
                 })?);
             }
+            let ps = planner_settings(&info.settings);
+            let q = if i.fills { optimizer::optimize_select(q, cat, &ps) } else { optimizer::optimize_query(q, cat, &ps) };
             let src = TxnRows { storage, txn, catalog: cat };
             let ctx = ExecCtx::new(cat, &src, params, info);
             // (all rows, before the first one is written)

@@ -364,6 +364,6 @@ impl<'a> Planner<'a> {
         }
         let columns = keys.iter().chain(others).copied().chain(e.first..e.first + e.aggs.len()).collect();
         let group_keys = keys.iter().map(|c| at[*c].clone()).collect();
-        (Plan::Agg { input: Box::new(p), group_keys, sets: vec![], aggs, how: Grouping { sorted: sort.is_some(), by: None } }, columns)
+        (Plan::Agg { input: Box::new(p), group_keys, sets: vec![], aggs, how: Grouping { sorted: sort.is_some(), by: None, split: Split::Partial } }, columns)
     }
 }
