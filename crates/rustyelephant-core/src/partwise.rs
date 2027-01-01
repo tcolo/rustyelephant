@@ -1186,8 +1186,12 @@ impl<'a> Planner<'a> {
     /// columns `have`
     pub(super) fn sort_keys(&self, keys: &[Key], rels: Rels, have: &[usize]) -> Vec<SortKey> {
         let place = |c: usize| have.iter().position(|h| *h == c);
+        // (find_ec_member_matching_expr(): one that is in the target list. A
+        // join gives no others: what is equal may have been left out below)
+        let given = |c: usize| self.needed.get(c).is_none_or(|n| n & !rels != 0);
         let key = |k: &Key| {
-            let e = self.classes[k.class].members.iter().find(|m| m.1 != 0 && within(m.1, rels) && row_columns(&m.0).into_iter().all(|c| place(c).is_some())).expect("a member there");
+            let there = || self.classes[k.class].members.iter().filter(|m| m.1 != 0 && within(m.1, rels) && row_columns(&m.0).into_iter().all(|c| place(c).is_some()));
+            let e = there().find(|m| row_columns(&m.0).into_iter().all(given)).or_else(|| there().next()).expect("a member there");
             SortKey { expr: e.0.map_columns(&|c| place(c).expect("tested")), desc: k.desc, nulls_first: k.nulls_first }
         };
         keys.iter().map(key).collect()
