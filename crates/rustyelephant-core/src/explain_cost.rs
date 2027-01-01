@@ -570,7 +570,16 @@ impl<'a> Coster<'a> {
             "Sort" => conf.sort(input, limit),
             "Incremental Sort" => {
                 let first = prop(ex, "Presorted Key");
-                let n = self.est.num_groups(&first.into_iter().map(strip_below).collect::<Vec<_>>(), input.rows.max(2.0), &|_| 1.0);
+                // (the columns of a set operation belong to no relation)
+                let mut below = &ex.children[0];
+                while matches!(below.sname, "Unique" | "Aggregate" | "Limit" | "Gather" | "Gather Merge") {
+                    below = &below.children[0];
+                }
+                let n = if below.sname == "SetOp" || (below.members && !below.of_joins) {
+                    input.rows.max(2.0).min(crate::selfuncs::DEFAULT_NUM_DISTINCT)
+                } else {
+                    self.est.num_groups(&first.into_iter().map(strip_below).collect::<Vec<_>>(), input.rows.max(2.0), &|_| 1.0)
+                };
                 conf.incremental_sort(input, n, limit)
             }
             // (its keys are not asked of the scan below)

@@ -1296,6 +1296,7 @@ fn union(all: bool, left: Plan, right: Plan, by: SetBy, cat: &Catalog, s: &Setti
         _ => cheapest.into_iter().zip(parts).zip(&live).filter(|p| *p.1).map(|p| p.0).unzip(),
     };
     let disabled: u32 = cheapest.iter().map(|p| p.1.disabled).sum();
+    let shared = union_of_partial(&parts, by.width, cat, s, w);
     let mut chain = cheapest.into_iter().map(|p| p.0);
     let first = chain.next().expect("two at least");
     let n = parts.len();
@@ -1314,7 +1315,10 @@ fn union(all: bool, left: Plan, right: Plan, by: SetBy, cat: &Catalog, s: &Setti
         (Plan::Append(Box::new(p)), disabled, there, whole)
     };
     if all {
-        let plain = (chain(true), Sorted { disabled, ..Default::default() });
+        let mut plain = (chain(true), Sorted { disabled, ..Default::default() });
+        if let Some(p) = shared {
+            plain = cheaper(plain, p, &Want { limit: w.limit, ..Want::default() }, cat, s);
+        }
         if w.order.is_empty() || !w.order.iter().all(|k| matches!(k.expr, BExpr::Column(c) if c < by.width)) {
             return plain;
         }
@@ -1336,7 +1340,42 @@ fn union(all: bool, left: Plan, right: Plan, by: SetBy, cat: &Catalog, s: &Setti
     {
         sorted = cheaper(sorted, once(merge, there), w, cat, s);
     }
-    if by.hash { better(sorted, hashed, w, cat, s) } else { sorted }
+    let mut best = if by.hash { better(sorted, hashed, w, cat, s) } else { sorted };
+    if let Some((p, there)) = shared {
+        let keys: Vec<usize> = (0..by.width).collect();
+        let sort = Plan::Sort { input: Box::new(p.clone()), keys: order.clone(), presorted: 0, keep: None };
+        best = cheaper(best, once(sort, there.disabled + u32::from(!s.enable.sort)), w, cat, s);
+        if by.hash {
+            let disabled = there.disabled + u32::from(!s.enable.hashagg);
+            best = cheaper(best, (Plan::DistinctOn { input: Box::new(p), keys, sorted: false }, Sorted { disabled, ..Default::default() }), w, cat, s);
+        }
+    }
+    best
+}
+
+/// The partial paths of generate_union_paths(): each worker takes a part of
+/// the rows of all
+fn union_of_partial(parts: &[Plan], width: usize, cat: &Catalog, s: &Settings, w: &Want) -> Option<(Plan, Sorted)> {
+    if !s.parallel || w.partial {
+        return None;
+    }
+    // (SS_charge_for_initplans(): these belong to the plan that has them)
+    if parts.iter().any(crate::parallel::has_init_plans) {
+        return None;
+    }
+    let below = Want { partial: true, ..Want::default() };
+    let all: Vec<(Plan, Sorted)> = parts.iter().map(|p| partial_of(p.clone(), cat, s, &below)).collect::<Option<_>>()?;
+    let disabled = all.iter().map(|p| p.1.disabled).sum();
+    let mut workers = all.iter().map(|p| crate::parallel::planned(&p.0)).max()?;
+    if s.enable.parallel_append {
+        workers = workers.max(usize::BITS - all.len().leading_zeros()).min(s.config.workers);
+    }
+    let parts = all.into_iter().map(|p| AppendPart { plan: p.0, oid: 0, map: None, key: vec![] }).collect();
+    let joined = Joined { set: true, tables: vec![], columns: vec![], order: vec![], groups: false };
+    let rel = Rel { cols: vec![(String::new(), DataType::Text); width], ..Default::default() };
+    let parallel = if s.enable.parallel_append { workers } else { 0 };
+    let p = Append { parts, rel: std::sync::Arc::new(rel), tag: Tag::Oid, steps: vec![], removed: 0, joined: Some(Box::new(joined)), order: vec![], merge: false, within: false, arms: false, parallel, alone: 0, places: vec![] };
+    Some((gather(Plan::Append(Box::new(p)), None), Sorted { disabled, ..Default::default() }))
 }
 
 /// generate_nonunion_paths()

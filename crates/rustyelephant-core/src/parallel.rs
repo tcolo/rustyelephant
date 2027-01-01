@@ -305,22 +305,30 @@ fn worker(g: &Gather, r: Reader, here: &Here, known: &[(Arc<Query>, Vec<Row>)], 
 /// (ExecParallelCreate())
 fn init_plans(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<()> {
     let mut found = Vec::new();
-    fn walk<'p>(p: &'p Plan, out: &mut Vec<BExpr>) {
-        for e in p.exprs() {
-            e.transform(&mut |x| {
-                if let BExpr::SubLink { kind: SubLinkKind::Exists | SubLinkKind::Scalar | SubLinkKind::MinMax | SubLinkKind::Array, plan, .. } = x
-                    && !crate::analyze::is_correlated(plan)
-                {
-                    out.push(x.clone());
-                    return Some(BExpr::Const(Datum::Null));
-                }
-                None
-            });
-        }
-        p.inputs().into_iter().for_each(|p| walk(p, out));
-    }
-    walk(p, &mut found);
+    find_init_plans(p, &mut found);
     found.iter().try_for_each(|e| crate::exec::eval(e, &vec![], ctx, outer).map(drop))
+}
+
+fn find_init_plans(p: &Plan, out: &mut Vec<BExpr>) {
+    for e in p.exprs() {
+        e.transform(&mut |x| {
+            if let BExpr::SubLink { kind: SubLinkKind::Exists | SubLinkKind::Scalar | SubLinkKind::MinMax | SubLinkKind::Array, plan, .. } = x
+                && !crate::analyze::is_correlated(plan)
+            {
+                out.push(x.clone());
+                return Some(BExpr::Const(Datum::Null));
+            }
+            None
+        });
+    }
+    p.inputs().into_iter().for_each(|p| find_init_plans(p, out));
+}
+
+/// Is there a subquery that runs once, before the plan?
+pub fn has_init_plans(p: &Plan) -> bool {
+    let mut found = Vec::new();
+    find_init_plans(p, &mut found);
+    !found.is_empty()
 }
 
 /// ExecGather(), ExecGatherMerge()

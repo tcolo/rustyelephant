@@ -212,7 +212,7 @@ impl<'a> Planner<'a> {
             let states = self.leaves[leaf].offset..self.leaves[leaf].offset + self.leaves[leaf].width;
             self.tlists.insert(rels, info.keys.iter().chain(&info.others).copied().chain(states).collect());
         }
-        Rel { rels, rows: info.rows, paths: vec![], total: None, startup: None, parts: None, lateral: 0, grouped: None, info: Some(info), partial: vec![], safe: false }
+        Rel { rels, rows: info.rows, paths: vec![], total: None, startup: None, parts: None, lateral: 0, grouped: None, info: Some(info), partial: vec![], safe: false, parallel_only: false }
     }
 
     /// build_simple_grouped_rel()

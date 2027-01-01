@@ -979,13 +979,16 @@ struct Rel {
     /// partial_pathlist, the cheapest one first; and consider_parallel
     partial: Vec<Rc<Path>>,
     safe: bool,
+    /// for partial joins: the cheapest path of all is none that a worker
+    /// can run
+    parallel_only: bool,
 }
 
 impl Rel {
     /// mark_dummy_rel()
     fn dummy(rels: Rels) -> Rel {
         let p = Rc::new(Path { kind: Kind::Dummy(rels), cost: Cost::default(), disabled: 0, keys: vec![], ..Path::new() });
-        Rel { rels, rows: 0.0, paths: vec![p.clone()], total: Some(p.clone()), startup: Some(p), parts: None, lateral: 0, grouped: None, info: None, partial: vec![], safe: false }
+        Rel { rels, rows: 0.0, paths: vec![p.clone()], total: Some(p.clone()), startup: Some(p), parts: None, lateral: 0, grouped: None, info: None, partial: vec![], safe: false, parallel_only: false }
     }
 
     /// is_dummy_rel()
@@ -1384,9 +1387,9 @@ impl<'a> Planner<'a> {
             top
         } else if w.partial {
             let all = top.partial.clone();
-            Rc::new(Rel { rels: top.rels, rows: all[0].cost.rows, total: Some(all[0].clone()), startup: Some(all[0].clone()), paths: all, parts: None, lateral: 0, grouped: None, info: None, partial: vec![], safe: true })
+            Rc::new(Rel { rels: top.rels, rows: all[0].cost.rows, total: Some(all[0].clone()), startup: Some(all[0].clone()), paths: all, parts: None, lateral: 0, grouped: None, info: None, partial: vec![], safe: true, parallel_only: false })
         } else {
-            let mut new = Rel { rels: top.rels, rows: top.rows, paths: top.paths.clone(), total: None, startup: None, parts: None, lateral: 0, grouped: None, info: None, partial: top.partial.clone(), safe: true };
+            let mut new = Rel { rels: top.rels, rows: top.rows, paths: top.paths.clone(), total: None, startup: None, parts: None, lateral: 0, grouped: None, info: None, partial: top.partial.clone(), safe: true, parallel_only: false };
             self.gathers(&mut new);
             set_cheapest(&mut new);
             Rc::new(new)
@@ -2492,7 +2495,13 @@ impl<'a> Planner<'a> {
             let lateral = self.lateral[i] != 0;
             let p = if lateral { hide_marks(&p, true) } else { p };
             let p = optimizer::optimize_whole(p, self.cat, self.s, &Want { columns: read, ..Want::default() }).0;
-            let (cost, cols) = crate::explain::estimate(self.cat, self.s, &p, width);
+            let (mut cost, cols) = crate::explain::estimate(self.cat, self.s, &p, width);
+            // (a virtual generated column is computed where it is read)
+            if let Plan::Project { input, .. } = &p
+                && matches!(bare(input), Plan::SeqScan { rel, .. } | Plan::IndexScan { rel, .. } if rel.virt.is_some())
+            {
+                cost = Cost { width: cost.width, ..crate::explain::estimate(self.cat, self.s, input, 0).0 };
+            }
             self.est.rels[i] = RelInfo { tuples: cost.rows, rows: cost.rows, ..Default::default() };
             if let Plan::Append(a) = &self.leaves[i].plan
                 && a.tag == Tag::Oid
@@ -2532,7 +2541,7 @@ impl<'a> Planner<'a> {
             };
             let disabled = found.iter().flat_map(|a| &a.parts).filter(|p| used(&p.plan)).count() as u32;
             let cost = Cost { width: self.width(bit(i)), ..cost };
-            return Rel { rels: bit(i), rows: cost.rows, paths: vec![Rc::new(Path { kind: Kind::Whole(i), cost, disabled, safe, ..Path::new() })], total: None, startup: None, parts: None, lateral: self.lateral[i], grouped: None, info: None, partial: vec![], safe };
+            return Rel { rels: bit(i), rows: cost.rows, paths: vec![Rc::new(Path { kind: Kind::Whole(i), cost, disabled, safe, ..Path::new() })], total: None, startup: None, parts: None, lateral: self.lateral[i], grouped: None, info: None, partial: vec![], safe, parallel_only: false };
         };
         self.tables[i] = Some((t, offset));
         let (rows, pages, tuples, seen) = crate::statistics::estimate_size(self.cat, t, self.s.exact);
@@ -2581,7 +2590,7 @@ impl<'a> Planner<'a> {
         // set_rel_consider_parallel()
         let safe = self.parallel && !crate::names::in_temp(&t.name) && quals.iter().all(crate::parallel::is_safe);
         self.scans[i] = Some(TableLeaf { table: t, quals: clauses, local: quals, given, choices });
-        Rel { rels: bit(i), rows, paths: vec![], total: None, startup: None, parts: None, lateral: 0, grouped: None, info: None, partial: vec![], safe }
+        Rel { rels: bit(i), rows, paths: vec![], total: None, startup: None, parts: None, lateral: 0, grouped: None, info: None, partial: vec![], safe, parallel_only: false }
     }
 
     fn columns(&mut self, t: &Table, offset: usize, rel: usize) {
@@ -3633,7 +3642,7 @@ impl<'a> Planner<'a> {
                 found.len() - 1
             }
         };
-        let mut rel = std::mem::replace(&mut found[at], Rel { rels: 0, rows: 0.0, paths: vec![], total: None, startup: None, parts: None, lateral: 0, grouped: None, info: None, partial: vec![], safe: false });
+        let mut rel = std::mem::replace(&mut found[at], Rel { rels: 0, rows: 0.0, paths: vec![], total: None, startup: None, parts: None, lateral: 0, grouped: None, info: None, partial: vec![], safe: false, parallel_only: false });
         self.populate(&mut rel, a, &b, kind, join, &clauses);
         self.group_join(&mut rel, a, &b, kind, join, &clauses);
         found[at] = rel;
@@ -3651,7 +3660,7 @@ impl<'a> Planner<'a> {
         }
         let parts = if a.lateral | b.lateral == 0 { self.joined_parts(a, b, join, clauses) } else { None };
         let safe = a.safe && b.safe && clauses.iter().all(|c| crate::parallel::is_safe(&c.expr));
-        Rel { rels: both, rows, paths: vec![], total: None, startup: None, parts, lateral: self.lateral_of(both), grouped: None, info: None, partial: vec![], safe }
+        Rel { rels: both, rows, paths: vec![], total: None, startup: None, parts, lateral: self.lateral_of(both), grouped: None, info: None, partial: vec![], safe, parallel_only: false }
     }
 
     /// populate_joinrel_with_paths()
@@ -3733,7 +3742,7 @@ impl<'a> Planner<'a> {
             }
             v
         });
-        let mut u = Rel { rels: r.rels, rows, paths: vec![], total: None, startup: None, parts: None, lateral: r.lateral, grouped: None, info: None, partial: vec![], safe: r.safe };
+        let mut u = Rel { rels: r.rels, rows, paths: vec![], total: None, startup: None, parts: None, lateral: r.lateral, grouped: None, info: None, partial: vec![], safe: r.safe, parallel_only: false };
         for p in &r.paths {
             let n = self.presorted(&p.keys, &order);
             if n == 0 && !Rc::ptr_eq(p, &input) {
@@ -3831,13 +3840,15 @@ impl<'a> Planner<'a> {
             // partial paths of the outer side, with what a worker can run of
             // the inner one
             let of = |r: &Rel, paths: Vec<Rc<Path>>| {
-                let mut new = Rel { rels: r.rels, rows: r.rows, paths, total: None, startup: None, parts: None, lateral: 0, grouped: None, info: None, partial: r.partial.clone(), safe: true };
+                let mut new = Rel { rels: r.rels, rows: r.rows, paths, total: None, startup: None, parts: None, lateral: 0, grouped: None, info: None, partial: r.partial.clone(), safe: true, parallel_only: false };
                 set_cheapest(&mut new);
                 new
             };
             let first = outer.partial[0].clone();
             let o = Rel { total: Some(first.clone()), startup: Some(first), ..of(outer, outer.partial.clone()) };
-            let i = of(inner, inner.paths.iter().filter(|p| p.safe).cloned().collect());
+            let mut i = of(inner, inner.paths.iter().filter(|p| p.safe).cloned().collect());
+            // (consider_parallel_nestloop() takes the cheapest one or none)
+            i.parallel_only = inner.total.as_ref().is_some_and(|t| !t.safe);
             self.join_paths_of(rel, &Rc::new(o), &Rc::new(i), join, inside, once, clauses, true);
         }
     }
@@ -4008,8 +4019,10 @@ impl<'a> Planner<'a> {
                         _ => again,
                     };
                     let off = u32::from(!self.s.enable.nestloop);
-                    let cost = self.conf.nest_loop(o.cost, it.cost, again, all, matched, false, rows(o));
-                    new.push(make(How::Loop { keep: false }, cost, o.disabled + it.disabled + off, keys.clone(), o, &it));
+                    if !inner.parallel_only {
+                        let cost = self.conf.nest_loop(o.cost, it.cost, again, all, matched, false, rows(o));
+                        new.push(make(How::Loop { keep: false }, cost, o.disabled + it.disabled + off, keys.clone(), o, &it));
+                    }
                     // (with the first match all is done: a scan that starts
                     // early can win, though it would take longer)
                     let ways: &[Option<bool>] = if matches!(join, JoinType::Semi | JoinType::Anti) { &[Some(false), Some(true)] } else { &[None] };
@@ -4054,7 +4067,7 @@ impl<'a> Planner<'a> {
                     }
                     // ExecMaterializesOutput()
                     let kept_already = matches!(&it.kind, Kind::Whole(l) if matches!(bare(&self.leaves[*l].plan), Plan::FunctionScan { .. } | Plan::WorkTableScan { .. }) || with_query(&self.leaves[*l].plan));
-                    if self.s.enable.material && !kept_already {
+                    if self.s.enable.material && !kept_already && !inner.parallel_only {
                         let m = self.conf.material(it.cost);
                         let cost = self.conf.nest_loop(o.cost, m, self.conf.reread(m, self.conf.cpu_operator), all, matched, false, rows(o));
                         new.push(make(How::Loop { keep: true }, cost, o.disabled + it.disabled + off, keys.clone(), o, &it));

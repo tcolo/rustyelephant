@@ -3806,7 +3806,8 @@ pub enum CatFunc {
     /// pg_get_triggerdef(oid[, pretty])
     GetTriggerDef,
     /// pg_table_size and friends: page counts are not visible here
-    RelationSize,
+    /// of the relation ('r'), its indexes ('i') or all ('a')
+    RelationSize(char),
     GinCleanPendingList,
     SizePretty,
     QuoteIdent,
@@ -4343,7 +4344,18 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
             }
             b(true)
         }
-        F::RelationSize => Datum::Null,
+        F::RelationSize(which) => {
+            let fork = args.get(1).map_or("main".to_string(), |d| d.to_text().unwrap_or_default());
+            if args.iter().any(Datum::is_null) {
+                return Ok(Datum::Null);
+            }
+            if !matches!(fork.as_str(), "main" | "fsm" | "vm" | "init") {
+                // forkname_to_number()
+                return Err(PgError::new("22023", "invalid fork name").with_hint("Valid fork names are \"main\", \"fsm\", \"vm\", and \"init\"."));
+            }
+            let (table, indexes) = (which != 'i', which == 'i' || which == 'a');
+            crate::statistics::relation_size(cat, oid_arg(0), table && fork == "main", indexes).map_or(Datum::Null, Datum::Int8)
+        }
         // (there is no such list: entries go to their place at once)
         F::GinCleanPendingList => {
             let oid = oid_arg(0);

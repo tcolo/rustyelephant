@@ -520,7 +520,9 @@ impl Ex {
     /// `exact`: which columns the node above wants
     /// `part`: below an Append of joins, whose tables are partitions
     fn show_columns(&mut self, exact: Option<&[usize]>, small: bool, part: bool) {
-        let kept = matches!(self.sname, "Hash" | "Sort" | "Incremental Sort" | "Materialize" | "Memoize");
+        // (create_gather_plan(): CP_EXACT_TLIST)
+        let gather = matches!(self.sname, "Gather" | "Gather Merge");
+        let kept = gather || matches!(self.sname, "Hash" | "Sort" | "Incremental Sort" | "Materialize" | "Memoize");
         let passes = kept || matches!(self.sname, "Limit" | "LockRows");
         if passes && self.children.len() == 1 && self.children[0].output.len() == self.output.len() {
             self.children[0].show_columns(exact, small || kept, part);
@@ -538,7 +540,7 @@ impl Ex {
             for c in &mut self.children {
                 let joins = matches!(self.sname, "Hash Join" | "Merge Join" | "Nested Loop");
                 // (create_append_plan(): CP_EXACT_TLIST)
-                let exact = matches!(self.sname, "Append" | "Merge Append") && c.tlist.is_some();
+                let exact = gather || (matches!(self.sname, "Append" | "Merge Append") && c.tlist.is_some());
                 c.show_columns(if joins || exact { None } else { wants.as_deref() }, exact, part);
             }
         }
@@ -574,6 +576,8 @@ type Env = Vec<Rc<Vec<Node>>>;
 
 struct Explainer<'a> {
     cat: &'a Catalog,
+    /// only the costs are wanted
+    estimating: bool,
     reg: &'a Registry,
     params: &'a [Datum],
     param_types: &'a [Option<DataType>],
@@ -755,7 +759,7 @@ fn part_rel(p: &Plan) -> Option<&Arc<Rel>> {
 impl<'a> Explainer<'a> {
     fn new(cat: &'a Catalog, reg: &'a Registry, params: &'a [Datum], param_types: &'a [Option<DataType>], verbose: bool) -> Explainer<'a> {
         Explainer {
-            cat,
+            estimating: false, cat,
             reg,
             params,
             param_types,
@@ -941,6 +945,13 @@ impl Explainer<'_> {
                 }
                 _ => None,
             });
+        }
+        // (for the estimates, what it is made of is enough)
+        if self.estimating
+            && matches!(e, BExpr::Func { .. } | BExpr::Cat { .. } | BExpr::JsonConv { .. } | BExpr::SqlJson { .. } | BExpr::UserFn { .. } | BExpr::Arith { .. } | BExpr::Neg { .. } | BExpr::Concat(..) | BExpr::ArrayCons { .. } | BExpr::Case { .. } | BExpr::Domain { .. } | BExpr::Field { .. } | BExpr::RowIsNull { .. })
+        {
+            let n = crate::planner::to_node(e, &|i| cols.get(i).and_then(|c| DataType::from_oid(expr_type(c))).unwrap_or(DataType::Text));
+            return n.map(&mut |x| if let Node::Var { index, levels_up: 0, .. } = x { cols.get(*index).cloned() } else { None });
         }
         // built by the binder or the optimizer itself
         let mut sub = |x: &BExpr| self.expr(x, cols, env);
@@ -3645,6 +3656,7 @@ pub fn set_op_swaps(cat: &Catalog, s: &crate::optimizer::Settings, p: &Plan) -> 
 fn estimated(cat: &Catalog, s: &crate::optimizer::Settings, p: &Plan, width: usize) -> (Ex, Vec<(crate::selfuncs::ColInfo, DataType)>) {
     let reg = Registry::default();
     let mut e = Explainer::new(cat, &reg, &[], &[], false);
+    e.estimating = true;
     e.incsort = s.enable.incsort;
     e.number(p);
     e.name_relations(p);

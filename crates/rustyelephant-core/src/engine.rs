@@ -9999,6 +9999,21 @@ struct Part<'a> {
 type Dest = std::cell::RefCell<Box<dyn crate::dest::DestReceiver>>;
 
 impl Part<'_> {
+    /// UPDATE pg_class SET reltuples = ..., relpages = ...: a catalog is no
+    /// table here, but what the planner takes for the size of a table can be
+    /// set as in PostgreSQL
+    fn update_sizes(&self, txn: &Txn, u: &crate::ast::UpdateStmt, assigned: &[crate::statistics::Size], ri: &mut crate::ri::RiState) -> PgResult<ExecResult> {
+        if !self.cat.sec.is_superuser(self.info.me.role) {
+            return pg_err!(code::INSUFFICIENT_PRIVILEGE, "permission denied for table pg_class");
+        }
+        let Part { storage, .. } = *self;
+        let found = Part { client: None, keep: None, ..*self }.run(txn, &crate::statistics::sizes_query(u)?, ri)?;
+        for r in &found.rows {
+            crate::statistics::set_sizes(storage, txn, self.cat, assigned, r)?;
+        }
+        Ok(ExecResult::command(&format!("UPDATE {}", found.rows.len())))
+    }
+
     fn run(&self, txn: &Txn, stmt: &Statement, ri: &mut crate::ri::RiState) -> PgResult<ExecResult> {
         let Part { storage, cat, info, params, param_types, ps, checked, .. } = *self;
         match stmt {
@@ -10059,6 +10074,11 @@ impl Part<'_> {
     fn run_statement(&self, txn: &Txn, stmt: &Statement, ri: &mut crate::ri::RiState) -> PgResult<ExecResult> {
         if let Some(r) = notes(self.storage, txn, self.info, stmt) {
             return r;
+        }
+        if let Statement::Update(u) = stmt
+            && let Some(assigned) = crate::statistics::sizes_assigned(self.cat, u)
+        {
+            return self.update_sizes(txn, u, &assigned, ri);
         }
         if !self.rewritten {
             let with = crate::rules::rewrite_with(self.cat, self.info, stmt, self.param_types)?;
