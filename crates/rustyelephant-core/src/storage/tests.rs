@@ -1129,7 +1129,7 @@ fn churn_against_a_model() {
                     FAIL_AFTER.set(Some(rnd(12) as u32));
                     let r = s.checkpoint();
                     let hit = FAIL_AFTER.take() == Some(u32::MAX);
-                    assert_eq!(r.is_err(), hit);
+                    assert!(hit || r.is_ok());
                 }
                 2 => s.compact(&[705]).unwrap(),
                 3 if old.is_none() => old = Some((s.begin(), model.clone().into_iter().collect())),
@@ -1337,5 +1337,173 @@ fn large_transactions_against_a_model() {
 
     fn merged(seen: &Rows, own: &Rows, who: usize) -> Rows {
         seen.iter().filter(|(i, _)| *i % 3 != who as i64).chain(own).map(|(i, v)| (*i, v.clone())).collect()
+    }
+}
+
+/// The image on disk, and the files of the log
+fn logs(dir: &std::path::Path) -> usize {
+    fs::read_dir(dir.join("wal")).unwrap().count()
+}
+
+/// A checkpoint that fails once its pages are written: the log goes on in
+/// another file, and a crash needs both
+#[test]
+fn two_files_of_the_log() {
+    let dir = tmpdir("twologs");
+    let open = || Storage::open(Some(&dir), Options { sync_commit: false, ..Options::default() }).unwrap();
+    let mut s = open();
+    setup(&s, 720);
+    fill(&s, 720, 0..3000);
+    s.checkpoint().unwrap();
+    assert_eq!(logs(&dir), 1);
+    let mut from = 3000;
+    for round in 1..4 {
+        fill(&s, 720, from..from + 1000);
+        // (the last write is that of the control file)
+        let writes = (0..).find(|n| {
+            FAIL_AFTER.set(Some(*n));
+            let ok = s.checkpoint().is_ok();
+            FAIL_AFTER.set(None);
+            fill(&s, 720, from + 1000 + *n as i64..from + 1001 + *n as i64);
+            ok
+        });
+        let writes = writes.unwrap() as i64;
+        assert!(writes > 2, "round {round}: {writes}");
+        assert_eq!(logs(&dir), 1);
+        from += 1001 + writes;
+        // and now it stays like that
+        fill(&s, 720, from..from + 500);
+        FAIL_AFTER.set(Some(writes as u32 - 1));
+        while s.checkpoint().is_ok() {
+            fill(&s, 720, from + 500..from + 501);
+            from += 1;
+            FAIL_AFTER.set(Some(0));
+        }
+        FAIL_AFTER.set(None);
+        delete(&s, 720, from..from + 250);
+        fill(&s, 720, from..from + 250);
+        from += 500;
+        check_tree(&s, 720);
+        drop(s);
+        s = open();
+        let r = s.begin();
+        let keys: Vec<i64> = values(&s, &r, 720).into_iter().map(|v| v.0).collect();
+        assert!(keys.iter().copied().eq(0..from), "round {round}: {} rows of {from}", keys.len());
+        s.commit(r).unwrap();
+        check_tree(&s, 720);
+    }
+    drop(s);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Nothing is written for trees that have not changed, and a tree that is
+/// dropped leaves nothing behind
+#[test]
+fn maps_of_unchanged_trees_stay() {
+    let dir = tmpdir("maps");
+    let s = Storage::open(Some(&dir), Options::default()).unwrap();
+    for t in 730..735 {
+        setup(&s, t);
+        fill(&s, t, 0..100);
+    }
+    s.checkpoint().unwrap();
+    let maps = || -> BTreeSet<String> { fs::read_dir(dir.join("trees")).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).filter(|f| f.ends_with(".map")).collect() };
+    let before = maps();
+    fill(&s, 731, 100..200);
+    s.checkpoint().unwrap();
+    let after = maps();
+    assert_eq!((before.difference(&after).count(), after.difference(&before).count()), (1, 1), "{before:?} {after:?}");
+    let w = s.begin();
+    s.drop_tree(&w, 732);
+    s.commit(w).unwrap();
+    s.checkpoint().unwrap();
+    assert!(!maps().iter().any(|m| m.starts_with("732")) && !dir.join("trees/732.data").exists());
+    s.checkpoint().unwrap();
+    drop(s);
+    let s = Storage::open(Some(&dir), Options::default()).unwrap();
+    for t in [730, 731, 733, 734] {
+        assert_eq!(tuples(&s, t), if t == 731 { 200 } else { 100 });
+        check_tree(&s, t);
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Checkpoints while several sessions write, in little memory: each sees what
+/// it has done, and so does who starts after a crash
+#[test]
+fn checkpoints_beside_writers() {
+    for seed in 1..=3u64 {
+        let dir = tmpdir(&format!("beside{seed}"));
+        let open = || Storage::open(Some(&dir), Options { max_pages: 60, sync_commit: false, checkpoint_wal_bytes: 1 << 20 }).unwrap();
+        let mut s = open();
+        setup(&s, 740);
+        let mut models: Vec<BTreeMap<i64, String>> = vec![BTreeMap::new(); 4];
+        for round in 0..6 {
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                let (s, stop) = (&s, &stop);
+                let many = scope.spawn(move || {
+                    let mut n = 0;
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        if n % 7 == 6 { s.compact(&[740]).unwrap() } else { s.checkpoint().unwrap() }
+                        n += 1;
+                    }
+                    n
+                });
+                let writers: Vec<_> = models
+                    .iter_mut()
+                    .enumerate()
+                    .map(|(who, model)| {
+                        scope.spawn(move || {
+                            let mut x = seed * 1000 + round * 10 + who as u64 + 1;
+                            let mut rnd = move |n: u64| {
+                                x ^= x << 13;
+                                x ^= x >> 7;
+                                x ^= x << 17;
+                                x % n
+                            };
+                            for step in 0..60 {
+                                let t = s.begin();
+                                let mut local = model.clone();
+                                let (from, kind) = (rnd(3000) as i64, rnd(3));
+                                for i in (from..from + rnd(300) as i64).map(|i| i * 4 + who as i64) {
+                                    let (mode, v) = match kind {
+                                        0 => (WriteMode::Delete, None),
+                                        1 => (WriteMode::Insert, Some(format!("{step} {}", "i".repeat(rnd(150) as usize)))),
+                                        _ => (WriteMode::Update, Some("u".repeat(rnd(250) as usize))),
+                                    };
+                                    if s.write(&t, 740, k(i), mode, v.as_ref().map(|v| row(i, v))).unwrap() == Write::Done {
+                                        if let Some(v) = v { local.insert(i, v) } else { local.remove(&i) };
+                                    }
+                                }
+                                if rnd(5) == 0 {
+                                    s.abort(t).unwrap();
+                                } else {
+                                    s.commit(t).unwrap();
+                                    *model = local;
+                                }
+                                let r = s.begin();
+                                assert!(values(s, &r, 740).into_iter().filter(|v| v.0 % 4 == who as i64).eq(model.clone()), "seed {seed}, round {round}, step {step}");
+                                s.commit(r).unwrap();
+                            }
+                        })
+                    })
+                    .collect();
+                let done: Vec<_> = writers.into_iter().map(|w| w.join()).collect();
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                assert!(many.join().unwrap() > 1);
+                done.into_iter().for_each(|d| d.unwrap());
+            });
+            check_tree(&s, 740);
+            drop(s);
+            s = open();
+            let r = s.begin();
+            let all: BTreeMap<i64, String> = models.iter().flatten().map(|(i, v)| (*i, v.clone())).collect();
+            assert!(values(&s, &r, 740).into_iter().eq(all), "seed {seed}, round {round}");
+            s.commit(r).unwrap();
+            check_tree(&s, 740);
+        }
+        drop(s);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -11,7 +11,8 @@
 //!   the end of a file that is mostly free, and cut it off
 //! * copy-on-write checkpoints: modified pages (and their parents) are
 //!   written to free blocks; a new checkpoint becomes current by atomically
-//!   replacing the control file, so storage always holds a consistent image
+//!   replacing the control file, so storage always holds a consistent image.
+//!   Others go on meanwhile, but for a moment ([`Storage::checkpoint`])
 //!
 //! Differences from OrioleDB, for now: one engine-wide lock instead of
 //! lock-free page reads; checkpoint images contain committed versions only,
@@ -502,7 +503,12 @@ struct Inner {
     /// checkpoint's image still names them, so they go only once the next
     /// checkpoint is current
     dead_files: Vec<PathBuf>,
+    /// the current image, and the log's file: there are more than one from
+    /// the image on while a checkpoint is being written, or after it failed
     chkp: u64,
+    wal_no: u64,
+    /// which checkpoint has written the map of each tree of the image
+    maps: BTreeMap<TreeId, u64>,
     dir: Option<PathBuf>,
     opts: Options,
     commits_since_prune: u32,
@@ -588,6 +594,8 @@ pub struct Storage {
     /// [`Storage::look`]
     inner: RwLock<Inner>,
     cv: Signal,
+    /// who writes a checkpoint (locked before `inner`)
+    checkpointing: Mutex<()>,
     /// what size() found (locked after `inner`)
     sizes: Mutex<HashMap<TreeId, Known>>,
     /// the messages between sessions (locked after `inner`)
@@ -1169,6 +1177,8 @@ impl Storage {
             pending_drops: vec![],
             dead_files: vec![],
             chkp: 0,
+            wal_no: 0,
+            maps: BTreeMap::new(),
             dir: dir.map(|d| d.to_path_buf()),
             opts,
             commits_since_prune: 0,
@@ -1187,12 +1197,16 @@ impl Storage {
                     recover(&mut inner, d)?;
                 } else {
                     inner.bt.create_tree(CATALOG_TREE)?;
-                    checkpoint_locked(&mut inner)?;
                 }
             }
         }
+        let fresh = inner.chkp == 0;
         inner.first_oxid = inner.next_oxid.max(4);
-        Ok(Storage { inner: RwLock::new(inner), cv: Signal::default(), sizes: Default::default(), notifications: Default::default() })
+        let s = Storage { inner: RwLock::new(inner), cv: Signal::default(), checkpointing: Default::default(), sizes: Default::default(), notifications: Default::default() };
+        if fresh {
+            s.checkpoint()?;
+        }
+        Ok(s)
     }
 
     /// Have the storage alone. (Nobody may ask for it twice, or for this
@@ -1797,12 +1811,16 @@ impl Storage {
         g.trim();
         self.cv.notify_all();
         let wal_big = g.wal.as_ref().is_some_and(|w| w.size > g.opts.checkpoint_wal_bytes);
-        let too_many_pages = g.bt.page_count() > g.opts.max_pages + g.opts.max_pages / 4;
-        if wal_big || (too_many_pages && g.dir.is_some()) {
-            checkpoint_locked(&mut g)?;
-        }
         drop(g);
         self.purge_all();
+        // (unless somebody is at it. The commit is one, whatever comes of
+        // this)
+        if wal_big
+            && let Ok(_one) = self.checkpointing.try_lock()
+            && let Err(e) = self.checkpoint_alone(&[])
+        {
+            eprintln!("LOG:  checkpoint failed: {}", e.message);
+        }
         Ok(())
     }
 
@@ -1822,6 +1840,7 @@ impl Storage {
             loop {
                 crate::interrupt::check_for_interrupts()?;
                 let mut g = self.lock();
+                g.room()?;
                 if !g.bt.has_tree(tree) {
                     break;
                 }
@@ -1829,9 +1848,6 @@ impl Storage {
                 let Inner { bt, xacts, undo, .. } = &mut *g;
                 let v = Versions { xacts, undo };
                 from = bt.pack(tree, from.as_ref(), &|t| v.dead(t, horizon))?;
-                if g.bt.page_count() > g.opts.max_pages + g.opts.max_pages / 4 {
-                    checkpoint_locked(&mut g)?;
-                }
                 if from.is_none() {
                     break;
                 }
@@ -1843,10 +1859,9 @@ impl Storage {
         let size = |g: &Inner| trees.iter().filter_map(|t| g.bt.trees.get(t)).map(|t| t.file.nblocks as u64).sum::<u64>();
         loop {
             crate::interrupt::check_for_interrupts()?;
-            let mut g = self.lock();
-            let before = size(&g);
-            checkpoint_moving(&mut g, trees)?;
-            if size(&g) >= before {
+            let before = size(&self.share());
+            self.checkpoint_of(trees)?;
+            if size(&self.share()) >= before {
                 return Ok(());
             }
         }
@@ -2841,11 +2856,142 @@ impl Storage {
         Ok(r)
     }
 
+    /// Write what has changed since the last checkpoint. Others wait for a
+    /// moment only: most pages are written before that, step by step, and
+    /// brought to the disk after it. Whatever is committed meanwhile goes to
+    /// another file of the log, and until the new image is there, recovery
+    /// begins with the old one and reads both
     pub fn checkpoint(&self) -> PgResult<()> {
+        self.checkpoint_of(&[])
+    }
+
+    /// The same; of the trees in `compact`, blocks at the end of the files
+    /// move to free ones before them
+    fn checkpoint_of(&self, compact: &[TreeId]) -> PgResult<()> {
+        let _one = self.checkpointing.lock().unwrap_or_else(|p| {
+            self.checkpointing.clear_poison();
+            p.into_inner()
+        });
+        self.checkpoint_alone(compact)
+    }
+
+    /// (who calls it has `checkpointing`)
+    fn checkpoint_alone(&self, compact: &[TreeId]) -> PgResult<()> {
+        let Some(dir) = self.share().dir.clone() else { return Ok(()) };
+        CHECKPOINTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.purge_all();
+        let above = self.share().bt.trees.values().filter_map(|t| Some((t.id, first_to_move(&t.file, compact.contains(&t.id))?))).collect();
+        let new = self.share().wal_no + 1;
+        self.write_ahead(new as u32, &above)?;
+
+        // the next file of the log
+        let mut wal = WalWriter::open(&wal_path(&dir, new), 0, 0)?;
+        wal.sync = self.share().opts.sync_commit;
+        wal.flush(true)?;
+        if let Ok(d) = fs::File::open(dir.join("wal")) {
+            let _ = d.sync_all();
+        }
+        // (so that little of the old one is left to sync below)
+        let old = self.lock().end_of_log();
+        if let Ok(Some((file, end))) = old {
+            let synced = self.share().synced.clone();
+            let _ = synced.wait(&file, end);
+        }
+
         let mut g = self.lock();
-        checkpoint_locked(&mut g)
+        // What is in the old file has to be on disk before there is anything
+        // in the new one. If it does not get there, the image has to replace
+        // it, and nobody can do anything before that
+        let alone = g.end_of_log().and_then(|l| l.map(|(file, end)| g.synced.clone().wait(&file, end)).transpose());
+        let alone = match alone {
+            Ok(end) => {
+                g.finish_commits(end.unwrap_or(0));
+                false
+            }
+            // (their sessions take them back)
+            Err(_) => {
+                let list = std::mem::take(&mut g.committing);
+                g.lost.extend(list.into_iter().map(|c| c.oxid));
+                true
+            }
+        };
+        let mut plan = g.plan(&dir, new, &above)?;
+        let r = if alone {
+            let r = plan.write();
+            if r.is_ok() {
+                g.next_log(new, wal);
+            }
+            r
+        } else {
+            g.next_log(new, wal);
+            drop(g);
+            self.cv.notify_all();
+            let r = plan.write();
+            g = self.lock();
+            r
+        };
+        g.end_plan(plan, r.is_ok());
+        r?;
+        let _ = g.room();
+        Ok(())
+    }
+
+    /// Write changed leaves, a few at a time, so that few are left for the
+    /// moment when nobody else can do anything. They are as in a checkpoint
+    /// that failed: their blocks are known, but no image on disk has them
+    fn write_ahead(&self, ckpt: u32, above: &HashMap<TreeId, BlockNo>) -> PgResult<()> {
+        // trees with pages that are on their way to the disk, and how many
+        let (mut touched, mut unsynced) = (BTreeSet::new(), 0);
+        // (what changes meanwhile is for the next round)
+        for _ in 0..3 {
+            let mut ids: Vec<TreeId> = self.share().bt.trees.keys().copied().collect();
+            ids.sort_unstable();
+            let (mut i, mut from, mut written) = (0, None, 0);
+            while i < ids.len() {
+                let start = std::time::Instant::now();
+                let n = written;
+                {
+                    let mut g = self.lock();
+                    let _ = g.room();
+                    while i < ids.len() && start.elapsed() < STEP {
+                        let before = written;
+                        from = write_leaves(&mut g, ids[i], from, ckpt, above.get(&ids[i]).copied(), start + STEP, &mut written)?;
+                        if written > before {
+                            touched.insert(ids[i]);
+                        }
+                        i += from.is_none() as usize;
+                    }
+                }
+                if written > n {
+                    // (who waits for the lock gets it)
+                    std::thread::sleep(PAUSE);
+                }
+                // all of it at once would hold up the log on the same disk
+                // (checkpoint_flush_after)
+                unsynced += written - n;
+                if unsynced >= FLUSH_AFTER {
+                    let files: Vec<_> = {
+                        let g = self.share();
+                        touched.iter().filter_map(|t| g.bt.trees.get(t)?.file.file.clone()).collect()
+                    };
+                    files.iter().try_for_each(|f| f.sync_data()).map_err(io_err)?;
+                    touched.clear();
+                    unsynced = 0;
+                }
+            }
+            if written < 256 {
+                break;
+            }
+        }
+        Ok(())
     }
 }
+
+/// How long write_ahead() has the storage at a time, and leaves it then
+const STEP: std::time::Duration = std::time::Duration::from_millis(1);
+const PAUSE: std::time::Duration = std::time::Duration::from_micros(300);
+/// So many pages go to the disk together
+const FLUSH_AFTER: usize = 256;
 
 // ----------------------------------------------------------------------
 // Copy-on-write checkpoint
@@ -2905,10 +3051,18 @@ pub(crate) fn check_crc(b: &[u8]) -> Option<&[u8]> {
 /// subtree). Unchanged pages keep their block; changed ones go to free
 /// blocks. Returns the page's block in the new image.
 /// Blocks from `above` on move to free ones before it.
-fn write_page(g: &mut Inner, tree: TreeId, pid: PageId, ckpt: u32, horizon: Csn, evict: bool, above: Option<BlockNo>) -> PgResult<BlockNo> {
+fn write_page(g: &mut Inner, tree: TreeId, pid: PageId, ckpt: u32, horizon: Csn, above: Option<BlockNo>) -> PgResult<BlockNo> {
     let moves = |b: BlockNo| above.is_some_and(|a| b >= a);
     let is_leaf = matches!(g.bt.body(pid), Body::Leaf(_));
     if is_leaf {
+        let p = g.bt.page(pid);
+        if let Some(b) = p.block
+            && !p.dirty
+            && !moves(b)
+            && p.pending.iter().all(|x| g.xstate(*x) == XState::InProgress)
+        {
+            return Ok(b);
+        }
         // freeze tuples visible to everyone and drop dead ones (page-level cleanup)
         let mut pending = vec![];
         let states: Vec<XState> = match g.bt.body(pid) {
@@ -2933,11 +3087,8 @@ fn write_page(g: &mut Inner, tree: TreeId, pid: PageId, ckpt: u32, horizon: Csn,
             }
             *items = keep;
         }
-        let (dirty, block) = {
-            let p = g.bt.page(pid);
-            (p.dirty || p.pending.iter().any(|x| g.xstate(*x) != XState::InProgress), p.block)
-        };
-        if dirty || block.is_none_or(moves) {
+        {
+            let block = g.bt.page(pid).block;
             // the image holds the latest committed version of every row
             let rows: Vec<(Key, Row)> = match g.bt.body(pid) {
                 Body::Leaf(items) => items.iter().filter_map(|t| g.read_version(t, (0, 0), g.last_csn).map(|r| (t.key.clone(), r))).collect(),
@@ -2948,7 +3099,7 @@ fn write_page(g: &mut Inner, tree: TreeId, pid: PageId, ckpt: u32, horizon: Csn,
             let img = btree::serialize_leaf(&refs, ckpt);
             let b = g.bt.write_new(tree, &img)?;
             if let Some(old) = block {
-                g.bt.trees.get_mut(&tree).unwrap().file.released.push(old);
+                g.bt.trees.get_mut(&tree).unwrap().file.release(old);
             }
             let p = g.bt.page_mut(pid);
             p.block = Some(b);
@@ -2956,74 +3107,25 @@ fn write_page(g: &mut Inner, tree: TreeId, pid: PageId, ckpt: u32, horizon: Csn,
             p.pending = pending;
             return Ok(b);
         }
-        return Ok(block.unwrap());
     }
 
-    let (level, children): (u16, Vec<Downlink>) = match g.bt.body(pid) {
-        Body::Inner { level, children, .. } => (*level, children.clone()),
+    let n = match g.bt.body(pid) {
+        Body::Inner { children, .. } => children.len(),
         _ => unreachable!(),
     };
-    let mut blocks = Vec::with_capacity(children.len());
-    let mut changed = false;
-    for (i, mut dl) in children.into_iter().enumerate() {
-        // (what is below an inner page may have to move)
-        let mut visited = false;
-        if let Downlink::Swap(s) = dl {
-            // (its image may still be right; if not, it comes back, and goes
-            // again)
-            match g.bt.swapped_block(s, &|x| g.xstate(x) == XState::InProgress).filter(|b| !moves(*b)) {
-                Some(b) => {
-                    blocks.push(b);
-                    continue;
-                }
-                None => visited = true,
-            }
-        }
-        if visited || (above.is_some() && level > 1 && matches!(dl, Downlink::Disk(_))) {
-            dl = Downlink::Mem(g.bt.child(tree, pid, i)?);
-        }
-        match dl {
-            Downlink::Disk(b) if moves(b) => {
-                let b = g.bt.move_block(tree, b)?;
-                if let Body::Inner { children, .. } = g.bt.body_mut(pid) {
-                    children[i] = Downlink::Disk(b);
-                }
-                // (should this checkpoint fail: the image of this page has
-                // the block that goes)
-                g.bt.page_mut(pid).dirty = true;
-                blocks.push(b);
-            }
-            Downlink::Disk(b) => blocks.push(b),
-            Downlink::Swap(_) => unreachable!("seen above"),
-            Downlink::Mem(c) => {
-                let before = g.bt.page(c).block;
-                let b = write_page(g, tree, c, ckpt, horizon, evict, above)?;
-                if before != Some(b) {
-                    changed = true;
-                    g.bt.page_mut(pid).dirty = true;
-                }
-                blocks.push(b);
-                if (evict || visited) && evictable(g, c) {
-                    g.bt.evict_child(pid, i, b);
-                } else if visited {
-                    // (if that fails, it stays)
-                    let _ = g.bt.swap_out(pid, i);
-                }
-            }
-        }
-    }
+    let blocks = (0..n).map(|i| write_child(g, tree, pid, i, ckpt, horizon, above)).collect::<PgResult<Vec<BlockNo>>>()?;
     let (dirty, block) = {
         let p = g.bt.page(pid);
         (p.dirty, p.block)
     };
-    if dirty || changed || block.is_none_or(moves) {
+    if dirty || block.is_none_or(moves) {
         let img = match g.bt.body(pid) {
             Body::Inner { level, keys, .. } => btree::serialize_inner(*level, keys, &blocks, ckpt),
             _ => unreachable!(),
         };
         let b = g.bt.write_new(tree, &img)?;
         if let Some(old) = block {
-            g.bt.trees.get_mut(&tree).unwrap().file.released.push(old);
+            g.bt.trees.get_mut(&tree).unwrap().file.release(old);
         }
         let p = g.bt.page_mut(pid);
         p.block = Some(b);
@@ -3031,6 +3133,108 @@ fn write_page(g: &mut Inner, tree: TreeId, pid: PageId, ckpt: u32, horizon: Csn,
         return Ok(b);
     }
     Ok(block.unwrap())
+}
+
+/// The same for child `i` of an inner page. If it gets another block, the
+/// inner page has changed, too: it is written later, or by the next
+/// checkpoint if this one fails
+fn write_child(g: &mut Inner, tree: TreeId, pid: PageId, i: usize, ckpt: u32, horizon: Csn, above: Option<BlockNo>) -> PgResult<BlockNo> {
+    let moves = |b: BlockNo| above.is_some_and(|a| b >= a);
+    let (level, mut dl) = match g.bt.body(pid) {
+        Body::Inner { level, children, .. } => (*level, children[i]),
+        _ => unreachable!(),
+    };
+    let mut visited = false;
+    if let Downlink::Swap(s) = dl {
+        // (its image may still be right; if not, it comes back, and goes
+        // again)
+        match g.bt.swapped_block(s, &|x| g.xstate(x) == XState::InProgress).filter(|b| !moves(*b)) {
+            Some(b) => return Ok(b),
+            None => visited = true,
+        }
+    }
+    // (what is below an inner page may have to move)
+    if visited || (above.is_some() && level > 1 && matches!(dl, Downlink::Disk(_))) {
+        dl = Downlink::Mem(g.bt.child(tree, pid, i)?);
+    }
+    match dl {
+        Downlink::Disk(b) if moves(b) => {
+            let b = g.bt.move_block(tree, b)?;
+            let p = g.bt.page_mut(pid);
+            p.dirty = true;
+            if let Body::Inner { children, .. } = &mut p.body {
+                children[i] = Downlink::Disk(b);
+            }
+            Ok(b)
+        }
+        Downlink::Disk(b) => Ok(b),
+        Downlink::Swap(_) => unreachable!("seen above"),
+        Downlink::Mem(c) => {
+            let before = g.bt.page(c).block;
+            let b = write_page(g, tree, c, ckpt, horizon, above)?;
+            if before != Some(b) {
+                g.bt.page_mut(pid).dirty = true;
+            }
+            if visited && evictable(g, c) {
+                g.bt.evict_child(pid, i, b);
+            } else if visited {
+                // (if that fails, it stays)
+                let _ = g.bt.swap_out(pid, i);
+            }
+            Ok(b)
+        }
+    }
+}
+
+/// Write changed leaves of a tree from a key on, until some time; `written`
+/// counts them. Returns where to go on
+fn write_leaves(g: &mut Inner, tree: TreeId, mut from: Option<Key>, ckpt: u32, above: Option<BlockNo>, until: std::time::Instant, written: &mut usize) -> PgResult<Option<Key>> {
+    let horizon = g.horizon();
+    loop {
+        // (it may be gone meanwhile)
+        let Some(root) = g.bt.trees.get(&tree).map(|t| t.root) else { return Ok(None) };
+        let mut pid = match root {
+            Downlink::Disk(_) if above.is_none() => return Ok(None),
+            _ => g.bt.root_page(tree)?,
+        };
+        let mut path = vec![];
+        // the lowest inner page on the way to the key, if it is in memory
+        let (first, n) = loop {
+            let (level, idx, dl, n) = match g.bt.body(pid) {
+                // (a tree of one page is for the end)
+                Body::Leaf(_) => return Ok(None),
+                Body::Inner { level, keys, children } => {
+                    let idx = from.as_ref().map_or(0, |f| keys.partition_point(|k| codec::cmp_keys(k, f).is_le()));
+                    (*level, idx, children[idx], children.len())
+                }
+            };
+            if level == 1 {
+                break (idx, n);
+            }
+            path.push((pid, idx));
+            match dl {
+                Downlink::Mem(c) => pid = c,
+                Downlink::Disk(_) if above.is_none() => break (0, 0),
+                _ => pid = g.bt.child(tree, pid, idx)?,
+            }
+        };
+        for i in first..n {
+            let count = |g: &Inner| g.bt.trees[&tree].file.allocated.len() + g.bt.trees[&tree].file.free.len();
+            let before = (g.bt.page(pid).dirty, count(g));
+            let old = if let Body::Inner { children, .. } = g.bt.body(pid) { children[i] } else { unreachable!() };
+            let was = if let Downlink::Mem(c) = old { g.bt.page(c).block } else { None };
+            let b = write_child(g, tree, pid, i, ckpt, horizon, above)?;
+            *written += (if matches!(old, Downlink::Mem(_)) { was != Some(b) } else { before != (g.bt.page(pid).dirty, count(g)) }) as usize;
+            if i + 1 < n && std::time::Instant::now() >= until {
+                let Body::Inner { keys, .. } = g.bt.body(pid) else { unreachable!() };
+                return Ok(Some(keys[i].clone()));
+            }
+        }
+        from = g.bt.bounds(&path).1;
+        if from.is_none() || std::time::Instant::now() >= until {
+            return Ok(from);
+        }
+    }
 }
 
 fn evictable(g: &Inner, pid: PageId) -> bool {
@@ -3045,10 +3249,6 @@ fn evictable(g: &Inner, pid: PageId) -> bool {
 }
 
 static CHECKPOINTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-fn checkpoint_locked(g: &mut Inner) -> PgResult<()> {
-    checkpoint_moving(g, &[])
-}
 
 /// So many blocks move in one checkpoint at most
 const MOVES: usize = 4096;
@@ -3067,137 +3267,219 @@ fn first_to_move(f: &btree::TreeFile, all: bool) -> Option<BlockNo> {
     (keep < f.nblocks).then_some(keep.max(most))
 }
 
-/// A checkpoint; of the trees in `compact`, blocks at the end of the files
-/// move to free ones before them
-fn checkpoint_moving(g: &mut Inner, compact: &[TreeId]) -> PgResult<()> {
-    let Some(dir) = g.dir.clone() else { return Ok(()) };
-    // what is in the log so far has to be in the checkpoint: the log goes
-    if let Some((file, end)) = g.committing.back().map(|c| c.end).and_then(|e| Some((g.wal.as_ref()?.file(), e))) {
-        match g.synced.clone().wait(&file, end) {
-            Ok(end) => g.finish_commits(end),
-            // their sessions take them back
-            Err(_) => {
-                let list = std::mem::take(&mut g.committing);
-                g.lost.extend(list.into_iter().map(|c| c.oxid));
+/// An image that is not on disk yet: what has to be written for it when its
+/// pages are in the files of the trees
+struct Plan {
+    dir: PathBuf,
+    /// its number
+    new: u64,
+    control: Vec<u8>,
+    trees: Vec<TreePlan>,
+    /// the maps of the trees of this image, and of the one before
+    maps: BTreeMap<TreeId, u64>,
+    old_maps: BTreeMap<TreeId, u64>,
+    /// the first file of the log that the one before needs
+    old: u64,
+    /// files of trees that no image has any more
+    dropped: Vec<PathBuf>,
+}
+
+/// A tree that has changed: what its TreeFile had, and will have. Nobody else
+/// needs any of this before the next checkpoint
+struct TreePlan {
+    id: TreeId,
+    root: BlockNo,
+    file: Option<Arc<fs::File>>,
+    nblocks: u32,
+    used: BTreeSet<BlockNo>,
+    free: Vec<BlockNo>,
+    allocated: BTreeSet<BlockNo>,
+    released: Vec<BlockNo>,
+}
+
+impl Plan {
+    /// Without the storage: bring all to the disk, and make the image the
+    /// current one
+    fn write(&mut self) -> PgResult<()> {
+        let mut after = Vec::with_capacity(self.trees.len());
+        for t in &self.trees {
+            if let Some(f) = &t.file {
+                f.sync_data().map_err(io_err)?;
+            }
+            let mut used = t.used.clone();
+            used.extend(t.allocated.iter().copied());
+            for b in &t.released {
+                used.remove(b);
+            }
+            let nblocks = used.last().map_or(0, |b| b + 1);
+            let mut m = Vec::new();
+            codec::put_u32(&mut m, MAP_MAGIC);
+            codec::put_u32(&mut m, t.root);
+            codec::put_u32(&mut m, nblocks);
+            codec::put_u32(&mut m, used.len() as u32);
+            for b in &used {
+                codec::put_u32(&mut m, *b);
+            }
+            #[cfg(test)]
+            may_write()?;
+            write_durable(&map_path(&self.dir, t.id, self.new), &with_crc(m))?;
+            after.push((nblocks, used));
+        }
+        #[cfg(test)]
+        may_write()?;
+        // the control file switch makes the checkpoint current
+        write_durable(&self.dir.join("control"), &self.control)?;
+
+        // the old image's blocks are free from now on
+        for (t, (nblocks, used)) in self.trees.iter_mut().zip(after) {
+            if nblocks < t.nblocks
+                && let Some(f) = &t.file
+            {
+                // (if that fails, it is done at the next start)
+                let _ = f.set_len(nblocks as u64 * btree::BLCKSZ as u64);
+            }
+            t.free = (0..nblocks).filter(|b| !used.contains(b)).rev().collect();
+            (t.nblocks, t.used) = (nblocks, used);
+        }
+        for (id, no) in self.old_maps.iter().filter(|(id, no)| self.maps.get(id) != Some(no)) {
+            let _ = fs::remove_file(map_path(&self.dir, *id, *no));
+        }
+        for no in self.old..self.new {
+            let _ = fs::remove_file(wal_path(&self.dir, no));
+        }
+        for p in self.dropped.drain(..) {
+            let _ = fs::remove_file(p);
+        }
+        Ok(())
+    }
+}
+
+impl Inner {
+    /// Write out what the log has so far; its file, and where it ends
+    fn end_of_log(&mut self) -> PgResult<Option<(Arc<fs::File>, u64)>> {
+        let Inner { wal: Some(w), synced, .. } = self else { return Ok(None) };
+        w.flush(false)?;
+        w.written(synced);
+        Ok(Some((w.file(), w.end())))
+    }
+
+    /// The log goes on in another file
+    fn next_log(&mut self, no: u64, mut w: WalWriter) {
+        let start = self.wal.as_ref().map_or(0, WalWriter::end);
+        w.begin_at(start);
+        self.wal = Some(w);
+        self.wal_no = no;
+        self.synced.begin(start);
+    }
+
+    /// The image of this moment: write the pages that write_ahead() has not
+    /// written, and note the rest
+    fn plan(&mut self, dir: &Path, new: u64, above: &HashMap<TreeId, BlockNo>) -> PgResult<Plan> {
+        let horizon = self.horizon();
+        // reclaim dropped trees nobody can see any more
+        let mut dropped = std::mem::take(&mut self.dead_files);
+        for (t, c) in std::mem::take(&mut self.pending_drops) {
+            if c <= horizon {
+                dropped.extend(self.drop_trees(t).into_iter().map(|(_, p)| p));
+            } else {
+                self.pending_drops.push((t, c));
             }
         }
-    }
-    CHECKPOINTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let new = g.chkp + 1;
-    while g.purge(usize::MAX) {}
-    let horizon = g.horizon();
-    let evict = g.bt.page_count() > g.opts.max_pages;
+        let mut ids: Vec<TreeId> = self.bt.trees.keys().copied().collect();
+        ids.sort_unstable();
+        let mut roots = Vec::with_capacity(ids.len());
+        for &id in &ids {
+            let above = above.get(&id).copied();
+            let root = match self.bt.trees[&id].root {
+                Downlink::Disk(b) if above.is_none() => Ok(b),
+                _ => self.bt.root_page(id).and_then(|pid| write_page(self, id, pid, new as u32, horizon, above)),
+            };
+            match root {
+                Ok(b) => roots.push(b),
+                Err(e) => {
+                    self.dead_files = dropped;
+                    return Err(e);
+                }
+            }
+        }
+        // (nothing fails from here on)
+        let (mut maps, mut trees) = (BTreeMap::new(), Vec::new());
+        for (&id, &root) in ids.iter().zip(&roots) {
+            let f = &mut self.bt.trees.get_mut(&id).expect("tree").file;
+            let same = f.root == Some(root) && f.allocated.is_empty() && f.released.is_empty();
+            if let Some(no) = self.maps.get(&id).filter(|_| same) {
+                maps.insert(id, *no);
+                continue;
+            }
+            maps.insert(id, new);
+            trees.push(TreePlan {
+                id,
+                root,
+                file: f.file.clone(),
+                nblocks: f.nblocks,
+                used: std::mem::take(&mut f.used),
+                free: std::mem::take(&mut f.free),
+                allocated: std::mem::take(&mut f.allocated),
+                released: std::mem::take(&mut f.released),
+            });
+        }
 
-    // reclaim dropped trees nobody can see any more
-    let mut dropped_files = Vec::new();
-    let drops = std::mem::take(&mut g.pending_drops);
-    for (t, c) in drops {
-        if c <= horizon {
-            dropped_files.extend(g.drop_trees(t).into_iter().map(|(_, p)| p));
+        let mut c = Vec::new();
+        codec::put_u32(&mut c, CONTROL_MAGIC);
+        codec::put_u64(&mut c, new);
+        codec::put_u64(&mut c, self.last_csn);
+        codec::put_u64(&mut c, self.next_oxid);
+        codec::put_u32(&mut c, self.next_oid);
+        codec::put_u32(&mut c, self.seqs.len() as u32);
+        for ((t, col), v) in &self.seqs {
+            codec::put_u32(&mut c, *t);
+            codec::put_u16(&mut c, *col);
+            codec::put_u64(&mut c, *v as u64);
+        }
+        codec::put_u32(&mut c, ids.len() as u32);
+        for id in &ids {
+            codec::put_u32(&mut c, *id);
+        }
+        // sequence objects (absent in control files of older versions)
+        codec::put_u32(&mut c, self.seq_state.len() as u32);
+        for ((t, col), v) in &self.seq_state {
+            codec::put_u32(&mut c, *t);
+            codec::put_u16(&mut c, *col);
+            codec::put_u64(&mut c, v.last as u64);
+            codec::put_u64(&mut c, v.log_cnt as u64);
+            c.push(v.called as u8);
+        }
+        // which checkpoint wrote the map of each tree (absent in older ones,
+        // too: then it is this one)
+        codec::put_u32(&mut c, ids.len() as u32);
+        for id in &ids {
+            codec::put_u64(&mut c, maps[id]);
+        }
+        Ok(Plan { dir: dir.to_path_buf(), new, control: with_crc(c), trees, maps, old_maps: self.maps.clone(), old: self.chkp, dropped })
+    }
+
+    /// The image is there, or it could not be written: then the next
+    /// checkpoint does it, and the log is needed from the old image on
+    fn end_plan(&mut self, plan: Plan, done: bool) {
+        for t in plan.trees {
+            let Some(f) = self.bt.trees.get_mut(&t.id).map(|x| &mut x.file) else { continue };
+            (f.used, f.free, f.nblocks) = (t.used, t.free, t.nblocks);
+            if done {
+                f.root = Some(t.root);
+            } else {
+                f.allocated = t.allocated;
+                for b in std::mem::replace(&mut f.released, t.released) {
+                    f.release(b);
+                }
+            }
+        }
+        if done {
+            self.chkp = plan.new;
+            self.maps = plan.maps;
         } else {
-            g.pending_drops.push((t, c));
+            self.dead_files.extend(plan.dropped);
         }
     }
-
-    let mut ids: Vec<TreeId> = g.bt.trees.keys().copied().collect();
-    ids.sort();
-    let mut maps = Vec::new();
-    for &id in &ids {
-        {
-            let f = &mut g.bt.trees.get_mut(&id).unwrap().file;
-            let failed: BTreeSet<BlockNo> = f.allocated.iter().copied().collect();
-            f.free = (0..f.nblocks).filter(|b| !f.used.contains(b) && !failed.contains(b)).rev().collect();
-        }
-        let above = first_to_move(&g.bt.trees[&id].file, compact.contains(&id));
-        let root = match g.bt.trees[&id].root {
-            Downlink::Disk(b) if above.is_none() => b,
-            _ => {
-                let pid = g.bt.root_page(id)?;
-                write_page(g, id, pid, new as u32, horizon, evict, above)?
-            }
-        };
-        let f = &g.bt.trees[&id].file;
-        if let Some(file) = &f.file {
-            file.sync_data().map_err(io_err)?;
-        }
-        let mut used: BTreeSet<BlockNo> = f.used.clone();
-        used.extend(f.allocated.iter().copied());
-        for b in &f.released {
-            used.remove(b);
-        }
-        let nblocks = used.last().map_or(0, |b| b + 1);
-        let mut m = Vec::new();
-        codec::put_u32(&mut m, MAP_MAGIC);
-        codec::put_u32(&mut m, root);
-        codec::put_u32(&mut m, nblocks);
-        codec::put_u32(&mut m, used.len() as u32);
-        for b in &used {
-            codec::put_u32(&mut m, *b);
-        }
-        write_durable(&map_path(&dir, id, new), &with_crc(m))?;
-        maps.push((id, used));
-    }
-
-    // fresh WAL for the new checkpoint
-    let new_wal = wal_path(&dir, new);
-    let start = g.wal.as_ref().map_or(0, WalWriter::end);
-    let mut writer = WalWriter::open(&new_wal, 0, start)?;
-    writer.sync = g.opts.sync_commit;
-    writer.flush(true)?;
-
-    // the control file switch makes the checkpoint current
-    let mut c = Vec::new();
-    codec::put_u32(&mut c, CONTROL_MAGIC);
-    codec::put_u64(&mut c, new);
-    codec::put_u64(&mut c, g.last_csn);
-    codec::put_u64(&mut c, g.next_oxid);
-    codec::put_u32(&mut c, g.next_oid);
-    codec::put_u32(&mut c, g.seqs.len() as u32);
-    for ((t, col), v) in &g.seqs {
-        codec::put_u32(&mut c, *t);
-        codec::put_u16(&mut c, *col);
-        codec::put_u64(&mut c, *v as u64);
-    }
-    codec::put_u32(&mut c, ids.len() as u32);
-    for id in &ids {
-        codec::put_u32(&mut c, *id);
-    }
-    // sequence objects (absent in control files of older versions)
-    codec::put_u32(&mut c, g.seq_state.len() as u32);
-    for ((t, col), v) in &g.seq_state {
-        codec::put_u32(&mut c, *t);
-        codec::put_u16(&mut c, *col);
-        codec::put_u64(&mut c, v.last as u64);
-        codec::put_u64(&mut c, v.log_cnt as u64);
-        c.push(v.called as u8);
-    }
-    write_durable(&dir.join("control"), &with_crc(c))?;
-
-    // old image's exclusive blocks are free from now on
-    for (id, used) in maps {
-        let f = &mut g.bt.trees.get_mut(&id).unwrap().file;
-        let nblocks = used.last().map_or(0, |b| b + 1);
-        if nblocks < f.nblocks {
-            // (if that fails, it is done at the next start)
-            if let Some(file) = &f.file {
-                let _ = file.set_len(nblocks as u64 * btree::BLCKSZ as u64);
-            }
-            f.nblocks = nblocks;
-        }
-        f.used = used;
-        f.free.clear();
-        f.allocated.clear();
-        f.released.clear();
-        let _ = fs::remove_file(map_path(&dir, id, g.chkp));
-    }
-    let _ = fs::remove_file(wal_path(&dir, g.chkp));
-    for p in dropped_files.into_iter().chain(std::mem::take(&mut g.dead_files)) {
-        let _ = fs::remove_file(p);
-    }
-    g.chkp = new;
-    g.wal = Some(writer);
-    g.synced.begin(start);
-    Ok(())
 }
 
 // ----------------------------------------------------------------------
@@ -3237,14 +3519,19 @@ fn recover(g: &mut Inner, dir: &Path) -> PgResult<()> {
             g.seq_state.insert(k, v);
         }
     }
+    let mut map_no = vec![chkp; ids.len()];
+    if let Some(n) = r.u32() {
+        map_no = (0..n).map(|_| r.u64()).collect::<Option<_>>().filter(|m: &Vec<u64>| m.len() == ids.len()).ok_or_else(|| bad("control file"))?;
+    }
     g.chkp = chkp;
     g.last_csn = csn;
     g.next_oxid = oxid;
     g.next_oid = oid;
     g.seqs = seqs;
 
-    for id in ids {
-        let m = fs::read(map_path(dir, id, chkp)).map_err(io_err)?;
+    for (id, no) in ids.into_iter().zip(map_no) {
+        g.maps.insert(id, no);
+        let m = fs::read(map_path(dir, id, no)).map_err(io_err)?;
         let body = check_crc(&m).ok_or_else(|| bad("map file"))?;
         let mut r = Reader::new(body);
         let parsed = (|| {
@@ -3264,12 +3551,29 @@ fn recover(g: &mut Inner, dir: &Path) -> PgResult<()> {
     }
 
     // redo committed work after the checkpoint
-    let path = wal_path(dir, chkp);
-    let end = wal::valid_end(&path)?;
+    // (a checkpoint that did not get to its end has begun another file of the
+    // log. What is before it was on disk by then)
+    let mut logs = vec![(wal_path(dir, chkp), 0)];
+    while wal_path(dir, chkp + logs.len() as u64).exists() {
+        logs.push((wal_path(dir, chkp + logs.len() as u64), 0));
+    }
+    for log in &mut logs {
+        log.1 = wal::valid_end(&log.0)?;
+    }
+    for (i, (path, end)) in logs.iter().enumerate() {
+        let torn = fs::metadata(path).is_ok_and(|m| m.len() > *end);
+        if torn && logs[i + 1..].iter().any(|l| l.1 > 0) {
+            return Err(PgError::new("XX001", format!("invalid record at {end} in {}", path.display())));
+        }
+        if torn && i + 1 < logs.len() {
+            let f = fs::OpenOptions::new().write(true).open(path).map_err(io_err)?;
+            f.set_len(*end).and_then(|()| f.sync_all()).map_err(io_err)?;
+        }
+    }
     // (what a transaction does to a tree after it has dropped it does not
     // matter any more)
     let mut gone: BTreeSet<TreeId> = BTreeSet::new();
-    wal::replay(&path, end, &mut |rec| {
+    let mut redo = |rec: WalRecord| {
         if let WalRecord::Commit { csn, .. } = &rec {
             g.last_csn = g.last_csn.max(*csn);
         }
@@ -3294,10 +3598,8 @@ fn recover(g: &mut Inner, dir: &Path) -> PgResult<()> {
                             // the checkpoint image may still list the tree:
                             // a crash before the next checkpoint must find
                             // its file and map again
-                            for (t, p) in g.drop_trees(tree) {
-                                g.dead_files.push(p);
-                                g.dead_files.push(map_path(dir, t, chkp));
-                            }
+                            let gone = g.drop_trees(tree);
+                            g.dead_files.extend(gone.into_iter().map(|(_, p)| p));
                         }
                         WalOp::Put { tree, .. } | WalOp::Delete { tree, .. } if gone.contains(&tree) => {}
                         WalOp::Put { tree, .. } | WalOp::Delete { tree, .. } if tree & toast::TOAST == 0 && !g.bt.has_tree(tree) => {
@@ -3336,9 +3638,14 @@ fn recover(g: &mut Inner, dir: &Path) -> PgResult<()> {
             }
         }
         Ok(())
-    })?;
+    };
+    for (path, end) in &logs {
+        wal::replay(path, *end, &mut redo)?;
+    }
     while g.purge(usize::MAX) {}
-    let mut w = WalWriter::open(&path, end, 0)?;
+    let (path, end) = logs.last().expect("there is one");
+    g.wal_no = chkp + logs.len() as u64 - 1;
+    let mut w = WalWriter::open(path, *end, 0)?;
     w.sync = g.opts.sync_commit;
     g.synced.begin(w.end());
     g.wal = Some(w);

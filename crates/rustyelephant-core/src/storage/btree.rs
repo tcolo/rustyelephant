@@ -30,6 +30,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
 pub const BLCKSZ: usize = 8192;
@@ -161,7 +162,9 @@ impl Page {
 #[derive(Debug, Default)]
 pub struct TreeFile {
     pub path: Option<PathBuf>,
-    pub file: Option<File>,
+    pub file: Option<Arc<File>>,
+    /// the root in the latest checkpoint image
+    pub root: Option<BlockNo>,
     /// file length in blocks, as recorded by the latest checkpoint map
     pub nblocks: u32,
     /// blocks referenced by the latest checkpoint image
@@ -171,9 +174,21 @@ pub struct TreeFile {
     pub released: Vec<BlockNo>,
     /// blocks written by the running checkpoint, and by those before it that
     /// failed: pages refer to them already
-    pub allocated: Vec<BlockNo>,
+    pub allocated: BTreeSet<BlockNo>,
     /// free blocks usable by the running checkpoint
     pub free: Vec<BlockNo>,
+}
+
+impl TreeFile {
+    /// The next image does not need this block. One that no image on disk
+    /// has can be used again at once
+    pub fn release(&mut self, b: BlockNo) {
+        if self.allocated.remove(&b) {
+            self.free.push(b);
+        } else {
+            self.released.push(b);
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -732,7 +747,7 @@ impl Btrees {
             let path = Self::tree_path(dir, id);
             let f = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path).map_err(io_err)?;
             file.path = Some(path);
-            file.file = Some(f);
+            file.file = Some(Arc::new(f));
         }
         self.trees.insert(id, Tree { id, root: Downlink::Mem(root), file });
         Ok(())
@@ -749,11 +764,13 @@ impl Btrees {
         if f.metadata().map_err(io_err)?.len() > size {
             f.set_len(size).map_err(io_err)?;
         }
+        let image = root;
         let root = match root {
             Some(b) => Downlink::Disk(b),
             None => Downlink::Mem(self.alloc_page(Page::new(Body::Leaf(vec![]), None))),
         };
-        let file = TreeFile { path: Some(path), file: Some(f), nblocks, used, ..Default::default() };
+        let free = (0..nblocks).filter(|b| !used.contains(b)).rev().collect();
+        let file = TreeFile { path: Some(path), file: Some(Arc::new(f)), root: image, nblocks, used, free, ..Default::default() };
         self.trees.insert(id, Tree { id, root, file });
         Ok(())
     }
@@ -1064,7 +1081,9 @@ impl Btrees {
     /// A page goes, and with the next checkpoint its block
     fn discard(&mut self, tree: TreeId, pid: PageId) -> Body {
         let block = self.page(pid).block;
-        self.trees.get_mut(&tree).expect("tree").file.released.extend(block);
+        if let Some(b) = block {
+            self.trees.get_mut(&tree).expect("tree").file.release(b);
+        }
         let body = std::mem::replace(&mut self.page_mut(pid).body, Body::Leaf(vec![]));
         self.free_page(pid);
         body
@@ -1242,7 +1261,7 @@ impl Btrees {
             return Err(corrupt(&format!("tree {tree} block {block}")));
         }
         let b = self.write_new(tree, &buf)?;
-        self.trees.get_mut(&tree).expect("tree").file.released.push(block);
+        self.trees.get_mut(&tree).expect("tree").file.release(block);
         Ok(b)
     }
 
@@ -1337,7 +1356,7 @@ impl Btrees {
                 b
             }
         };
-        f.allocated.push(b);
+        f.allocated.insert(b);
         b
     }
 
@@ -1350,7 +1369,7 @@ impl Btrees {
         let r = self.write_block(tree, b, data);
         if let Err(e) = r {
             // (nothing refers to it)
-            self.trees.get_mut(&tree).expect("tree").file.allocated.pop();
+            self.trees.get_mut(&tree).expect("tree").file.release(b);
             return Err(e);
         }
         Ok(b)

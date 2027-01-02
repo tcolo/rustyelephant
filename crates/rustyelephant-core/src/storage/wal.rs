@@ -471,7 +471,8 @@ impl Synced {
         }
     }
 
-    /// The log before `at` is not needed any more: there is a checkpoint
+    /// The log before `at` is on disk, or not needed any more: there is a
+    /// checkpoint. A new file begins
     pub fn begin(&self, at: u64) {
         let mut s = self.lock();
         (s.written, s.done, s.failed) = (at, at, None);
@@ -486,6 +487,11 @@ impl WalWriter {
         file.set_len(valid_end).map_err(io_err)?;
         file.seek(SeekFrom::Start(valid_end)).map_err(io_err)?;
         Ok(WalWriter { file: Arc::new(file), pending: Vec::new(), size: valid_end, start, sync: true })
+    }
+
+    /// It goes on where another file of the log ends
+    pub fn begin_at(&mut self, start: u64) {
+        self.start = start;
     }
 
     /// The end of the log (GetXLogInsertRecPtr())
