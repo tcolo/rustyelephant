@@ -21,6 +21,7 @@
 #[path = "explain_cost.rs"]
 mod cost;
 
+use crate::observe::Seen;
 use crate::ast::SetOp;
 use crate::catalog::Catalog;
 use crate::error::{PgError, PgResult, code};
@@ -229,6 +230,11 @@ impl Instr {
     }
 }
 
+/// Where the ModifyTable over a plan counts
+fn modify_key(p: &Plan) -> usize {
+    node_key(p) + 4
+}
+
 pub fn node_key(p: &Plan) -> usize {
     p as *const Plan as usize
 }
@@ -362,6 +368,7 @@ enum Prop {
     /// the keys of each grouping set
     Sets(Vec<(&'static str, Vec<Node>)>),
     Text(String),
+    Number(u64),
     List(Vec<String>),
     /// the partitions that a statement changes
     Targets(&'static str, Vec<Target>),
@@ -1464,7 +1471,7 @@ impl Explainer<'_> {
     }
 
     /// ModifyTable over the plan that finds its rows
-    fn modify(&mut self, m: &Modify, target: Target, mut child: Ex, q: &Query) -> Ex {
+    fn modify(&mut self, m: &Modify, target: Target, mut child: Ex, q: &Query, seen: Option<&Seen>, text: bool) -> Ex {
         let mut props = Vec::new();
         if m.computed && matches!(&q.plan, Plan::Append(a) if a.parts.len() > 1) && !partitions(&q.plan) {
             child = Ex { children: vec![child], ..Ex::new("Result", &q.plan) };
@@ -1497,7 +1504,22 @@ impl Explainer<'_> {
                 if let Some(f) = &c.filter {
                     let quals = self.quals(f, &nodes, &vec![]);
                     props.push(("Conflict Filter", Prop::Upper(quals)));
+                    if let Some(s) = seen.filter(|s| s.filtered > 0 || !text) {
+                        props.push(("Rows Removed by Conflict Filter", Prop::Number(s.filtered)));
+                    }
                 }
+            }
+            if let Some(s) = seen {
+                props.push(("Tuples Inserted", Prop::Number(s.sourced().saturating_sub(s.conflicts))));
+                props.push(("Conflicting Tuples", Prop::Number(s.conflicts)));
+            }
+        }
+        if let Some(s) = seen.filter(|_| m.operation == "Merge") {
+            let counts = [("inserted", "Tuples Inserted", s.inserted), ("updated", "Tuples Updated", s.updated), ("deleted", "Tuples Deleted", s.deleted), ("skipped", "Tuples Skipped", s.total - s.inserted - s.updated - s.deleted)];
+            if !text {
+                props.extend(counts.map(|c| (c.1, Prop::Number(c.2))));
+            } else if s.total > 0 {
+                props.push(("Tuples", Prop::Text(counts.iter().filter(|c| c.2 > 0).map(|c| format!("{}={}", c.0, c.2)).collect::<Vec<_>>().join(" "))));
             }
         }
         let subqueries = |e: &BExpr| {
@@ -1514,7 +1536,10 @@ impl Explainer<'_> {
             child.more = m.sets.iter().map(|e| self.expr(e, &cols, &vec![])).collect();
             extra.clear();
         }
-        let mut ex = Ex { props, pname: m.operation.into(), sname: "ModifyTable", operation: Some(m.operation), target: Some(target), children: vec![child], extra, into: m.into.clone(), returning: m.returning, ..Default::default() };
+        // SS_attach_initplans(): all of them are with the topmost node. (A
+        // query of INSERT can be one of its own)
+        let before = if m.operation != "Insert" || child.sname == "Result" { std::mem::take(&mut child.before) } else { vec![] };
+        let mut ex = Ex { before, props, pname: m.operation.into(), sname: "ModifyTable", operation: Some(m.operation), target: Some(target), children: vec![child], extra, into: m.into.clone(), returning: m.returning, key: modify_key(&q.plan), ..Default::default() };
         self.take_subs(&mut ex);
         ex
     }
@@ -1622,7 +1647,7 @@ impl Explainer<'_> {
             }
         }
         if let Plan::Values { rows, .. } = p {
-            ex.count = Some(rows.len() as f64);
+            ex.count = Some(crate::observe::estimate(&rel.name).filter(|_| rel.cte).unwrap_or(rows.len() as f64));
         }
         Shown { ex, out, pending: None, trimmed: false }
     }
@@ -2030,6 +2055,11 @@ impl Explainer<'_> {
                 let base = self.vars.len();
                 self.vars.push((String::new(), "tableoid".into()));
                 out.push(Node::Var { index: base, levels_up: 0, ty: DataType::Oid });
+                // (the rows of a statement that changes them have their keys)
+                if a.tag == crate::plan::Tag::Key {
+                    self.vars.push((String::new(), "ctid".into()));
+                    out.push(Node::Var { index: base + 1, levels_up: 0, ty: DataType::Int8 });
+                }
                 let mut ex = Ex { children: parts, projects: false, parallel: a.parallel, alone: a.alone, ..Ex::new(append_name(a), p) };
                 ex.columns(&columns);
                 ex.table = Some(a.rel.name.clone());
@@ -3427,6 +3457,7 @@ impl Printer<'_> {
                 }
                 Prop::Text(s) if *label == "Single Copy" => self.w.raw(label, s),
                 Prop::Text(s) => self.w.text(label, s),
+                Prop::Number(n) => self.w.raw(label, &n.to_string()),
                 Prop::List(l) => self.w.list(label, l),
                 Prop::Targets(what, l) => {
                     let text = self.o.format == Format::Text;
@@ -3678,6 +3709,9 @@ pub struct Statement<'a> {
     /// ANALYZE: the counts and the time it took
     pub run: Option<(&'a Instrumentation, Duration)>,
     pub settings: &'a crate::optimizer::Settings,
+    /// what the statements did that change something, and the triggers
+    pub seen: &'a [Seen],
+    pub triggers: &'a [crate::observe::Fired],
 }
 
 /// What a plan of a query's FROM list would cost, and what is known of its
@@ -3739,14 +3773,20 @@ pub fn explain(cat: &Catalog, reg: &Registry, o: Options, st: &Statement) -> Vec
     let mut top = e.query(st.query, &vec![]);
     top.ex.output = top.out;
     let mut ex = top.ex;
+    // (the counts of the ModifyTable nodes)
+    let ran = |name: Option<&str>, q: &Query| {
+        let s = st.seen.iter().find(|s| s.name.as_deref() == name)?;
+        st.run.iter().for_each(|r| r.0.add(modify_key(&q.plan), Instr { loops: 1, rows: s.returned, startup: s.took, total: s.took, ..Default::default() }));
+        Some(s)
+    };
     if let (Some(m), Some(target)) = (&st.modify, target) {
-        ex = e.modify(m, target, ex, st.query);
+        ex = e.modify(m, target, ex, st.query, ran(None, st.query), o.format == Format::Text);
     }
     let mut before = Vec::new();
     for ((name, q, m), target) in st.ctes.iter().zip(targets) {
         let mut s = e.query(q, &vec![]);
         s.ex.output = s.out;
-        before.push(("InitPlan", format!("CTE {name}"), e.modify(m, target, s.ex, q)));
+        before.push(("InitPlan", format!("CTE {name}"), e.modify(m, target, s.ex, q, ran(Some(name), q), o.format == Format::Text)));
     }
     ex.before.splice(0..0, before);
     if o.costs {
@@ -3777,10 +3817,31 @@ pub fn explain(cat: &Catalog, reg: &Registry, o: Options, st: &Statement) -> Vec
         p.w.property("Planning Time", &ms(st.planning), "ms", true);
     }
     if let Some((_, took)) = st.run {
-        if o.format != Format::Text {
-            p.w.open("Triggers", Some("Triggers"), false);
-            p.w.close("Triggers", false);
+        // ExplainPrintTriggers()
+        p.w.open("Triggers", Some("Triggers"), false);
+        let several = !st.ctes.is_empty() || st.triggers.iter().any(|t| st.modify.as_ref().is_none_or(|m| crate::names::bare(&m.table) != t.rel)) || st.modify.as_ref().is_some_and(|m| m.family || cat.tables.get(&m.table).is_some_and(|t| t.partitioned()));
+        let mut triggers: Vec<(usize, &crate::observe::Fired)> = st.triggers.iter().map(|t| (st.triggers.iter().position(|x| x.rel == t.rel).unwrap_or(0), t)).collect();
+        triggers.sort_by(|a, b| (a.0, &a.1.name).cmp(&(b.0, &b.1.name)));
+        for (_, t) in triggers {
+            p.w.open("Trigger", None, true);
+            if o.format == Format::Text {
+                let name = if o.verbose || t.constraint.is_none() { format!(" {}", t.name) } else { String::new() };
+                let constraint = t.constraint.as_ref().map_or(String::new(), |c| format!(" for constraint {c}"));
+                let on = if several { format!(" on {}", t.rel) } else { String::new() };
+                let time = if o.timing { format!("time={} ", ms(t.took)) } else { String::new() };
+                p.w.buf.push_str(&format!("Trigger{name}{constraint}{on}: {time}calls={}\n", t.calls));
+            } else {
+                p.w.text("Trigger Name", &t.name);
+                t.constraint.iter().for_each(|c| p.w.text("Constraint Name", c));
+                p.w.text("Relation", &t.rel);
+                if o.timing {
+                    p.w.property("Time", &ms(t.took), "ms", true);
+                }
+                p.w.raw("Calls", &t.calls.to_string());
+            }
+            p.w.close("Trigger", true);
         }
+        p.w.close("Triggers", false);
         if o.summary {
             p.w.property("Execution Time", &ms(took), "ms", true);
         }

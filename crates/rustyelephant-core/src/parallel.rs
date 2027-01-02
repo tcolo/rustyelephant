@@ -261,6 +261,18 @@ impl Outbox {
     }
 }
 
+/// The others do not wait for one that has failed inside
+struct Failing<'a>(&'a Shared, &'a [Interrupt]);
+
+impl Drop for Failing<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.stop.store(true, SeqCst);
+            self.1.iter().for_each(Interrupt::cancel);
+        }
+    }
+}
+
 /// What a worker leaves behind
 struct Left {
     nodes: HashMap<usize, Instr>,
@@ -270,6 +282,7 @@ struct Left {
 #[allow(clippy::too_many_arguments)]
 fn worker(g: &Gather, r: Reader, here: &Here, known: &[(Arc<Query>, Vec<Row>)], ctx: (&[Datum], &crate::analyze::SessionInfo, Option<bool>, Option<(usize, usize)>), outer: Option<&Outer>, shared: &Arc<Shared>, interrupt: &Interrupt, to: SyncSender<Batch>) -> Left {
     crate::stack::set_stack_base();
+    let _failing = Failing(shared, &[]);
     interrupt.enter();
     here.enter();
     let _memory = crate::memory::begin_statement();
@@ -383,6 +396,7 @@ pub(crate) fn gather(p: &Plan, g: &Gather, ctx: &ExecCtx, outer: Option<&Outer>,
             drop(to);
             from.push(rx);
         }
+        let _failing = Failing(&shared, &stops);
         let before = ctx.share(Some(shared.clone()));
         ctx.bound.set(bound);
         let mut all = Inbox { from, heads: vec![] };

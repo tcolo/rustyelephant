@@ -5048,6 +5048,7 @@ mod tests {
     fn sample() -> Catalog {
         let mut cat = Catalog::new();
         let tb = Table {
+            tablespace: 0,
             name: "customers".into(),
             oid: 16390,
             columns: vec![

@@ -504,6 +504,9 @@ impl<'a> Decider<'a> {
     /// A row that passed its table's constraints
     pub(crate) fn row(&mut self, txn: &Txn, row: Row) -> PgResult<()> {
         let hit = self.find(txn, &row)?;
+        if hit.is_some() {
+            crate::observe::note(|s| s.conflicts += 1);
+        }
         let c = self.conflict;
         let t = self.table();
         let src = TxnRows::new(self.storage, txn, self.cat);
@@ -546,6 +549,7 @@ impl<'a> Decider<'a> {
         if let Some(q) = &c.qual
             && !crate::exec::holds(q, &both, &ctx, None)?
         {
+            crate::observe::note(|s| s.filtered += 1);
             // (a row that is left as it is stays locked nevertheless)
             return if c.action == ConflictAction::Update { self.lock_existing(txn, &key) } else { Ok(()) };
         }

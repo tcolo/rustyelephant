@@ -700,6 +700,20 @@ impl Walk for Btrees {
     }
 }
 
+/// _bt_findsplitloc(): a place near `at` to split a page of `n` items, where
+/// both parts fit. `size`: of the items from one to another. (An item takes
+/// less than half of a page, and the page was not full before the last one
+/// came or grew, so there is such a place)
+fn fitting(mut at: usize, n: usize, size: impl Fn(usize, usize) -> usize) -> usize {
+    while at > 1 && size(0, at) > PAGE_USABLE {
+        at -= 1;
+    }
+    while at + 1 < n && size(at, n) > PAGE_USABLE {
+        at += 1;
+    }
+    at
+}
+
 impl Btrees {
     pub fn new(dir: Option<PathBuf>) -> Self {
         Btrees { dir, ..Default::default() }
@@ -915,6 +929,7 @@ impl Btrees {
 
     /// Re-check page fill after a tuple grew in place; compacts or splits.
     pub fn refit(&mut self, tree: TreeId, key: &[crate::types::Datum], is_dead: &dyn Fn(&LeafTuple) -> bool) -> PgResult<()> {
+        self.append = None;
         let (path, leaf) = self.descend(tree, key)?;
         if self.page(leaf).size() <= PAGE_USABLE {
             return Ok(());
@@ -1267,6 +1282,7 @@ impl Btrees {
     }
 
     /// Split an overfull page and propagate separators upward.
+    /// (`append` is that of the insert before)
     fn split(&mut self, tree: TreeId, mut path: Vec<(PageId, usize)>, mut pid: PageId) -> PgResult<()> {
         let append = std::mem::take(&mut self.append);
         loop {
@@ -1276,22 +1292,26 @@ impl Btrees {
                 match &mut p.body {
                     Body::Leaf(items) => {
                         // split by size, so both halves fit
-                        let total: usize = items.iter().map(|t| t.size()).sum();
+                        let total: usize = items.iter().map(LeafTuple::taken).sum();
                         let most = append.map_or(total / 2, |share| (total as f64 * share) as usize);
                         let mut acc = 0;
                         let mut at = items.len() / 2;
                         for (i, t) in items.iter().enumerate() {
-                            acc += t.size();
+                            acc += t.taken();
                             if acc >= most {
                                 at = (i + 1).clamp(1, items.len() - 1);
                                 break;
                             }
                         }
+                        let at = fitting(at, items.len(), |a, b| items[a..b].iter().map(LeafTuple::taken).sum());
                         let right = items.split_off(at);
                         (right[0].key.clone(), Body::Leaf(right))
                     }
                     Body::Inner { level, keys, children } => {
                         let mid = if append.is_some() { (keys.len() * 9 / 10).min(keys.len().saturating_sub(2)) } else { keys.len() / 2 };
+                        // (key `mid` goes up)
+                        let size = |a: usize, b: usize| 4 * (b - a + 1) + keys[a..b].iter().map(|k| codec::encoded_len(k)).sum::<usize>();
+                        let mid = fitting(mid, keys.len() - 1, |a, b| if a == 0 { size(0, b) } else { size(a + 1, keys.len()) });
                         let right_keys = keys.split_off(mid + 1);
                         let sep = keys.pop().unwrap();
                         let right_children = children.split_off(mid + 1);
@@ -1501,6 +1521,44 @@ mod tests {
 
     fn tup(k: i64, pad: usize) -> LeafTuple {
         LeafTuple::new(vec![Datum::Int8(k)], TupleHdr::frozen(), vec![Datum::Int8(k), Datum::Text("x".repeat(pad))])
+    }
+
+    /// Large and small rows, and rows that grow right after one came at the
+    /// end: no page may have more than fits
+    #[test]
+    fn splits_of_large_rows() {
+        let mut bt = Btrees::new(None);
+        bt.create_tree(1).unwrap();
+        let text = |k: i64, pad: usize| vec![Datum::Text(format!("{k:08}{}", "k".repeat(pad)))];
+        let mut x: i64 = 4711;
+        let mut next = |n: i64| {
+            x = (x * 1103515245 + 12345) % 2147483648;
+            x / 65536 % n
+        };
+        let mut keys = vec![];
+        for i in 0..6000 {
+            let at = if next(3) == 0 { next(1_000_000) } else { 1_000_000 + i };
+            let key = text(at, if next(20) == 0 { next(2000) as usize } else { 5 });
+            if bt.get(1, &key).unwrap().is_none() {
+                let pad = if next(4) == 0 { next(1900) as usize } else { next(60) as usize };
+                bt.insert(1, LeafTuple::new(key.clone(), TupleHdr::frozen(), vec![Datum::Text("x".repeat(pad))]), &|_| false).unwrap();
+                keys.push(key);
+            }
+            let key = keys[next(keys.len() as i64) as usize].clone();
+            let l = bt.locate(1, &key).unwrap();
+            let t = LeafTuple::new(key.clone(), TupleHdr::frozen(), vec![Datum::Text("y".repeat(next(2000) as usize))]);
+            bt.replace(l.leaf, l.pos.unwrap(), t);
+            if bt.overfull(l.leaf) {
+                bt.refit(1, &key, &|_| false).unwrap();
+            }
+        }
+        for p in bt.pages.iter().flatten() {
+            assert_eq!(p.size(), p.count());
+            assert!(p.size() <= PAGE_USABLE, "{}", p.size());
+        }
+        let mut n = 0;
+        bt.for_each(1, &mut |_| n += 1).unwrap();
+        assert_eq!(n, keys.len());
     }
 
     #[test]

@@ -7269,7 +7269,7 @@ impl<'a> Parser<'a> {
                     Ok(Expr::Between { expr: Box::new(left), low: Box::new(low), high: Box::new(high), negated, symmetric, loc: at })
                 } else if self.eat_kw("in") {
                     self.expect(&Token::LParen)?;
-                    if self.is_kw("select") || self.is_kw("values") || self.is_kw("with") {
+                    if self.is_kw("select") || self.is_kw("values") || self.is_kw("with") || (self.is_kw("table") && matches!(self.peek_at(1), Token::Word(_) | Token::QuotedIdent(_))) {
                         let q = self.select_stmt()?;
                         self.expect(&Token::RParen)?;
                         return Ok(Expr::InSubquery { expr: Box::new(left), query: Box::new(q), negated, loc: at });
@@ -7322,7 +7322,7 @@ impl<'a> Parser<'a> {
             let all = self.is_kw("all");
             self.next();
             self.expect(&Token::LParen)?;
-            if self.is_kw("select") || self.is_kw("values") || self.is_kw("with") {
+            if self.is_kw("select") || self.is_kw("values") || self.is_kw("with") || (self.is_kw("table") && matches!(self.peek_at(1), Token::Word(_) | Token::QuotedIdent(_))) {
                 let q = self.select_stmt()?;
                 self.expect(&Token::RParen)?;
                 return Ok(Expr::AnyAllSubquery { op, left: Box::new(left), query: Box::new(q), all, loc: at });
@@ -7499,7 +7499,7 @@ impl<'a> Parser<'a> {
             }
             Token::LParen => {
                 self.next();
-                if self.is_kw("select") || self.is_kw("values") || self.is_kw("with") {
+                if self.is_kw("select") || self.is_kw("values") || self.is_kw("with") || (self.is_kw("table") && matches!(self.peek_at(1), Token::Word(_) | Token::QuotedIdent(_))) {
                     let q = self.select_stmt()?;
                     self.expect(&Token::RParen)?;
                     return Ok(Expr::ScalarSubquery(Box::new(q), at));

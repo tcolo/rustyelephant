@@ -840,6 +840,7 @@ impl<'a> Firing<'a> {
 
     /// ExecCallTriggerFunc()
     pub fn call(&self, t: &Trigger, op: Op, old: Option<&Row>, new: Option<&Row>, changed: &Changed) -> PgResult<Option<Row>> {
+        let _counted = crate::observe::fire(crate::names::bare(&self.table), &t.def.name, t.def.constraint.then_some(t.def.name.as_str()), 1);
         if t.func == SUPPRESS_REDUNDANT_UPDATES {
             let wrong = if op != Op::Update {
                 "on update"

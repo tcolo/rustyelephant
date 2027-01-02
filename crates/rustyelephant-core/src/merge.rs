@@ -223,7 +223,7 @@ pub(crate) fn plan<'c>(b: &mut Binder, cat: &'c Catalog, info: &SessionInfo, m: 
         return pg_err!(code::FEATURE_NOT_SUPPORTED, "MERGE into a view with INSTEAD OF triggers is not implemented yet");
     }
     let alias = match rel {
-        TargetRel::Table(t) => m.alias.clone().unwrap_or(t.name.clone()),
+        TargetRel::Table(t) => m.alias.clone().unwrap_or(crate::names::bare(&t.name).to_string()),
         TargetRel::View(_) => target.alias.clone(),
     };
     let (scan, key) = engine::keyed_scan(&target, alias);
@@ -339,8 +339,14 @@ pub(crate) fn merge(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionI
     };
     {
         let src = TxnRows::new(storage, txn, cat);
-        let ctx = ExecCtx::new(cat, &src, params, info);
-        for row in exec_query(&p.query, &ctx, None)? {
+        let instr = crate::observe::instr();
+        let mut ctx = ExecCtx::new(cat, &src, params, info);
+        ctx.instr = instr.as_deref();
+        let q = crate::observe::plan(&p.query, &ctx);
+        let rows = exec_query(&q, &ctx, None)?;
+        crate::observe::ran(&q.plan);
+        for row in rows {
+            crate::observe::note(|s| s.total += 1);
             crate::interrupt::check_for_interrupts()?;
             let key: Vec<Datum> = match t.pk_columns() {
                 Some(cols) => cols.iter().map(|&i| row[i].clone()).collect(),
@@ -416,6 +422,7 @@ pub(crate) fn merge(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionI
                 }
             };
             let (what, mut out, old, new, action) = returned;
+            counted(action);
             if p.returning.is_some() {
                 out.extend(source.iter().cloned());
                 out.push(Datum::Text(action.into()));
@@ -493,7 +500,9 @@ fn merge_family(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo,
     let n = t.columns.len();
     let fam = Family::new(storage, txn, cat, info, t, updated);
     let src = TxnRows::new(storage, txn, cat);
-    let ctx = ExecCtx::new(cat, &src, params, info);
+    let instr = crate::observe::instr();
+    let mut ctx = ExecCtx::new(cat, &src, params, info);
+    ctx.instr = instr.as_deref();
     if !cat.publications.is_empty() {
         let has = |op: Op| ops.contains(&op);
         let tables = crate::explain::target_tables(&p.query.plan, m.alias.as_deref().unwrap_or(&t.name), &|e| crate::exec::eval(e, &vec![], &ctx, None).ok());
@@ -519,7 +528,11 @@ fn merge_family(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo,
     let mut updates: Vec<Change> = Vec::new();
     let mut inserts = Vec::new();
     let mut count = 0;
-    for row in exec_query(&p.query, &ctx, None)? {
+    let q = crate::observe::plan(&p.query, &ctx);
+    let rows = exec_query(&q, &ctx, None)?;
+    crate::observe::ran(&q.plan);
+    for row in rows {
+        crate::observe::note(|s| s.total += 1);
         crate::interrupt::check_for_interrupts()?;
         let place = crate::family::place(&row[n], &row[n + 1]);
         let kind = if place.is_none() {
@@ -587,6 +600,7 @@ fn merge_family(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo,
             }
         };
         count += 1;
+        counted(action);
         if p.returning.is_some() {
             let mut out = shown;
             out.extend(source.iter().cloned());
@@ -624,6 +638,15 @@ fn merge_family(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo,
         out.rows = rows?.into_iter().chain(at_once).collect();
     }
     Ok(out)
+}
+
+/// mt_merge_inserted and its relatives
+fn counted(action: &str) {
+    crate::observe::note(|s| match action {
+        "INSERT" => s.inserted += 1,
+        "UPDATE" => s.updated += 1,
+        _ => s.deleted += 1,
+    });
 }
 
 /// An entry of `Todo`

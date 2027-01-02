@@ -2137,6 +2137,8 @@ pub(crate) fn writes(s: &Statement) -> Option<&'static str> {
         Statement::Update(_) => "UPDATE",
         Statement::Delete(_) => "DELETE",
         Statement::Merge(_) => "MERGE",
+        // (one that runs its statement)
+        Statement::Explain { options, stmt } if crate::explain::options(options).is_ok_and(|o| o.analyze) => return writes(stmt),
         Statement::Select(s) if crate::ast::modifying(&s.with).is_some() => "SELECT",
         Statement::Select(s) if s.set_op.is_none() && !s.locking.is_empty() => match s.locking[0].strength {
             LockStrength::Update => "SELECT FOR UPDATE",
@@ -2713,6 +2715,11 @@ impl RowSource for TxnRows<'_> {
 
     fn scan_piece(&self, table: &str, range: &KeyRange, n: usize, keep: Option<&[bool]>) -> PgResult<(Vec<Row>, Option<Vec<Datum>>)> {
         let t = self.catalog.scanned(table).ok_or_else(|| self.catalog.missing(table))?;
+        if table.starts_with(crate::catalog::KEYED) {
+            let (rows, next) = self.storage.scan_some(self.txn, t.oid, range, false, n, keep)?;
+            crate::stats::count(t.oid, |c| c.returned += rows.len() as i64);
+            return Ok((rows.into_iter().map(|r| keyed(table, r)).collect(), next));
+        }
         let (rows, next) = self.storage.scan_piece(self.txn, t.oid, range, n, keep)?;
         crate::stats::count(t.oid, |c| c.returned += rows.len() as i64);
         Ok((rows, next))
@@ -2730,7 +2737,7 @@ impl RowSource for TxnRows<'_> {
         let t = self.catalog.scanned(table).ok_or_else(|| self.catalog.missing(table))?;
         let mut rows = Vec::with_capacity(keys.len());
         for k in keys {
-            rows.extend(self.storage.get_some(self.txn, t.oid, k, keep)?);
+            rows.extend(self.storage.get_some(self.txn, t.oid, k, keep)?.map(|r| keyed(table, (k.clone(), r))));
         }
         Ok(rows)
     }
@@ -4755,7 +4762,7 @@ impl Session {
             }
             Statement::Login => crate::event_trigger::on_login(&db, txn, &info).map(|()| ExecResult::command("login")),
             Statement::Vacuum { vacuum, full, analyze, skip_locked, rels, only } => vacuum_stmt(storage, txn, &cat, &info, *vacuum, *full, *analyze, *skip_locked, rels, only),
-            Statement::Explain { options, stmt } => explain_stmt(storage, txn, &cat, &info, options, stmt, params, param_types, &ps),
+            Statement::Explain { options, stmt } => explain_stmt(&db, txn, &cat, &info, options, stmt, params, param_types, &ps, &mut self.ri),
             Statement::Select(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) => part.run_statement(txn, stmt, &mut self.ri),
             Statement::Copy(st) => {
                 let o = crate::copy::process_options(&st.options, st.is_from)?;
@@ -6051,11 +6058,11 @@ fn vacuum_stmt(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
 #[allow(clippy::too_many_arguments)]
 /// ExplainQuery(): one plan for each of the statements that rules make
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn explain_stmt(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, options: &[ExplainOption], stmt: &Statement, params: &[Datum], param_types: &[Option<DataType>], ps: &Settings) -> PgResult<ExecResult> {
+pub(crate) fn explain_stmt(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, options: &[ExplainOption], stmt: &Statement, params: &[Datum], param_types: &[Option<DataType>], ps: &Settings, ri: &mut crate::ri::RiState) -> PgResult<ExecResult> {
     let with = crate::rules::rewrite_with(cat, info, stmt, param_types)?;
     let stmt = with.as_ref().unwrap_or(stmt);
     let Some(products) = crate::rules::rewrite(cat, info, stmt, param_types)? else {
-        return explain_one(storage, txn, cat, info, options, stmt, params, param_types, ps);
+        return explain_one(db, txn, cat, info, options, stmt, params, param_types, ps, ri);
     };
     let format = crate::explain::options(options)?.format;
     let mut out: Option<ExecResult> = None;
@@ -6071,7 +6078,7 @@ pub(crate) fn explain_stmt(storage: &Storage, txn: &Txn, cat: &Catalog, info: &S
                 };
                 explain_result(vec![s.into()], format)
             }
-            _ => explain_one(storage, txn, cat, info, options, &p.stmt, params, param_types, ps)?,
+            _ => explain_one(db, txn, cat, info, options, &p.stmt, params, param_types, ps, ri)?,
         };
         match &mut out {
             None => out = Some(r),
@@ -6092,13 +6099,14 @@ pub(crate) fn explain_stmt(storage: &Storage, txn: &Txn, cat: &Catalog, info: &S
                 o.rows.append(&mut r.rows);
             }
         }
-        storage.next_statement(txn);
+        db.storage.next_statement(txn);
     }
     Ok(out.unwrap_or_else(|| explain_result(vec!["Query rewrites to nothing".into()], format)))
 }
 
 #[allow(clippy::too_many_arguments)]
-fn explain_one(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, options: &[ExplainOption], stmt: &Statement, params: &[Datum], param_types: &[Option<DataType>], ps: &Settings) -> PgResult<ExecResult> {
+fn explain_one(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, options: &[ExplainOption], stmt: &Statement, params: &[Datum], param_types: &[Option<DataType>], ps: &Settings, ri: &mut crate::ri::RiState) -> PgResult<ExecResult> {
+    let storage = &db.storage;
     use crate::explain::{Instrumentation, Registry};
     // (the estimates are shown: tables are measured as they are now)
     let ps = &Settings { exact: true, ..ps.clone() };
@@ -6129,6 +6137,7 @@ fn explain_one(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
     check_rights(cat, info, &main, param_types)?;
     let with = main.with().filter(|w| !matches!(main, Statement::Select(_)) || w.modifying().is_some()).cloned();
     let mut ctes = Vec::new();
+    let estimates = crate::observe::estimates();
     if let Some(w) = with {
         b.modifying_with = true;
         b.push_with(&w)?;
@@ -6144,6 +6153,7 @@ fn explain_one(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
                 let ctx = ExecCtx::new(cat, &src, params, info);
                 plan_statement(b, cat, info, s, ps, &|e| eval(e, &vec![], &ctx, None))
             })?;
+            estimates.add(&c.name, crate::explain::estimate(cat, ps, &q.plan, 0).0.rows);
             ctes.push((c.name.clone(), q, m.expect("INSERT, UPDATE or DELETE")));
         }
         if let Some(w) = main.with_mut() {
@@ -6167,10 +6177,26 @@ fn explain_one(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
     let reg = b.explain.take().expect("set above");
     let instr = Instrumentation::new(o.timing);
     let mut run = None;
-    if o.analyze {
-        if modify.is_some() || !ctes.is_empty() || made.is_some() {
-            return pg_err!(code::FEATURE_NOT_SUPPORTED, "EXPLAIN ANALYZE is only implemented for queries");
+    let (mut seen, mut triggers, mut notices) = (vec![], vec![], vec![]);
+    if o.analyze && (modify.is_some() || !ctes.is_empty() || made.is_some()) {
+        // (the statement runs as ever, and makes its own plans: see
+        // observe.rs)
+        let start = std::time::Instant::now();
+        let (r, s, t) = crate::observe::watch(o.timing, || match made {
+            Some(_) => command(db, txn, cat, info, stmt, params, param_types, ri).expect("a command that defines something"),
+            None => Part { storage, cat, info, params, param_types, ps, checked: true, client: None, rewritten: true, keep: None }.run_statement(txn, stmt, ri),
+        });
+        notices = r?.notices;
+        (seen, triggers) = (s, t);
+        for s in &seen {
+            let query = match &s.name {
+                None => Some(&q),
+                Some(n) => ctes.iter().find(|c| c.0 == *n).map(|c| &c.1),
+            };
+            query.into_iter().for_each(|q| crate::observe::fill(&instr, &q.plan, s));
         }
+        run = Some((&instr, start.elapsed()));
+    } else if o.analyze {
         let src = TxnRows { storage, txn, catalog: cat };
         let mut ctx = ExecCtx::new(cat, &src, params, info);
         ctx.instr = Some(&instr);
@@ -6178,8 +6204,8 @@ fn explain_one(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
         crate::exec::run_discard(&q, &ctx)?;
         run = Some((&instr, start.elapsed()));
     }
-    let lines = crate::explain::explain(cat, &reg, o, &crate::explain::Statement { query: &q, modify, ctes: &ctes, params: if ps.generic { &[] } else { params }, param_types, planning, run, settings: ps });
-    Ok(explain_result(lines, o.format))
+    let lines = crate::explain::explain(cat, &reg, o, &crate::explain::Statement { query: &q, modify, ctes: &ctes, params: if ps.generic { &[] } else { params }, param_types, planning, run, settings: ps, seen: &seen, triggers: &triggers });
+    Ok(ExecResult { notices, ..explain_result(lines, o.format) })
 }
 
 /// The plan of a query, or the one that finds the rows of INSERT, UPDATE
@@ -7330,14 +7356,24 @@ fn insert(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, i: &I
 
     // Build the source rows as (target index -> value or DEFAULT)
     let source = match &i.source {
-        InsertSource::DefaultValues => Source::Given(vec![vec![]].into_iter()),
+        InsertSource::DefaultValues => {
+            crate::observe::note(|s| s.one_node(1));
+            Source::Given(vec![vec![]].into_iter())
+        }
         InsertSource::Values(rows) => {
             let mut b = dml_binder(cat, info, param_types, &i.with)?;
             b.push_empty_scope("VALUES");
             let src = TxnRows { storage, txn, catalog: cat };
-            let ctx = ExecCtx::new(cat, &src, params, info);
+            let instr = crate::observe::instr();
+            let mut ctx = ExecCtx::new(cat, &src, params, info);
+            ctx.instr = instr.as_deref();
             let mut out = Vec::new();
+            // (the plan that EXPLAIN shows)
+            let mut lists: Vec<Vec<BExpr>> = Vec::new();
             for row in rows {
+                if instr.is_some() {
+                    lists.push(vec![]);
+                }
                 if row.len() > targets.len() {
                     return Err(too_many_expressions(&row[targets.len()]));
                 }
@@ -7354,8 +7390,14 @@ fn insert(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, i: &I
                     let (name, want) = rel.column(ci);
                     let x = b.coerce_assign(x, &ty, name, want).map_err(|er| crate::analyze::assign_errpos(er, e))?;
                     vals.push(Some(eval(&x, &vec![], &ctx, None)?));
+                    lists.last_mut().into_iter().for_each(|l| l.push(x.clone()));
                 }
                 out.push(vals);
+            }
+            if let Some(i) = &instr {
+                let p = crate::plan::Plan::ValuesScan { rows: lists };
+                i.add(crate::explain::node_key(&p), crate::explain::Instr { loops: 1, rows: out.len() as u64, ..Default::default() });
+                crate::observe::ran(&p);
             }
             Source::Given(out.into_iter())
         }
@@ -7370,10 +7412,13 @@ fn insert(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, i: &I
                     None => er,
                 })?);
             }
-            let ps = planner_settings(&info.settings);
+            let ps = Settings { exact: crate::observe::on(), ..planner_settings(&info.settings) };
             let q = if i.fills { optimizer::optimize_select(q, cat, &ps) } else { optimizer::optimize_query(q, cat, &ps) };
             let src = TxnRows { storage, txn, catalog: cat };
-            let ctx = ExecCtx::new(cat, &src, params, info);
+            let instr = crate::observe::instr();
+            let mut ctx = ExecCtx::new(cat, &src, params, info);
+            ctx.instr = instr.as_deref();
+            let q = crate::observe::plan(&q, &ctx);
             // (all rows, before the first one is written)
             let mut out = crate::spill::Store::new(ctx.memory().0);
             crate::exec::for_each_row(&q, &ctx, &mut |r| {
@@ -7383,6 +7428,7 @@ fn insert(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, i: &I
                 }
                 out.push(vals)
             })?;
+            crate::observe::ran(&q.plan);
             Source::Query(out.into_reader()?)
         }
     };
@@ -7956,11 +8002,16 @@ fn find_rows(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, re
     let t = target.table;
     let (q, list_width) = join_plan(&mut b, cat, target, t.name.clone(), from, w, ps)?;
     let src = TxnRows { storage, txn, catalog: cat };
-    let ctx = ExecCtx::new(cat, &src, params, info);
+    let instr = crate::observe::instr();
+    let mut ctx = ExecCtx::new(cat, &src, params, info);
+    ctx.instr = instr.as_deref();
+    let q = crate::observe::plan(&q, &ctx);
     let mut found = Found { rows: vec![], list: vec![], list_width };
     // a row that joins several times is changed once, with the first match
     let mut seen = BTreeSet::new();
-    for mut row in exec_query(&q, &ctx, None)? {
+    let rows = exec_query(&q, &ctx, None)?;
+    crate::observe::ran(&q.plan);
+    for mut row in rows {
         let list = row.split_off(row.len() - list_width);
         let key = match t.pk_columns() {
             Some(cols) => cols.iter().map(|&i| row[i].clone()).collect(),
@@ -7983,13 +8034,18 @@ fn family_rows(update: bool, storage: &Storage, txn: &Txn, cat: &Catalog, info: 
     let n = target.table.columns.len();
     let (q, list_width) = family_plan(&mut b, cat, rel, target, alias, target.table.name.clone(), from, w, ps)?;
     let src = TxnRows { storage, txn, catalog: cat };
-    let ctx = ExecCtx::new(cat, &src, params, info);
+    let instr = crate::observe::instr();
+    let mut ctx = ExecCtx::new(cat, &src, params, info);
+    ctx.instr = instr.as_deref();
+    let q = crate::observe::plan(&q, &ctx);
     if !cat.publications.is_empty() && !target.instead {
         crate::explain::target_tables(&q.plan, &target.table.name, &|e| eval(e, &vec![], &ctx, None).ok()).into_iter().filter_map(|o| cat.table_by_oid(o)).try_for_each(|t| crate::publication::check_identity(cat, t, update))?;
     }
     let mut out = Vec::new();
     let mut seen: BTreeSet<(u32, KeyVec)> = BTreeSet::new();
-    for mut row in exec_query(&q, &ctx, None)? {
+    let rows = exec_query(&q, &ctx, None)?;
+    crate::observe::ran(&q.plan);
+    for mut row in rows {
         let list = row.split_off(n + 2);
         let Some(p) = crate::family::place(&row[n], &row[n + 1]) else { continue };
         row.truncate(n);
@@ -8050,6 +8106,21 @@ fn keys_stay(t: &Table, updated: &[usize]) -> bool {
 /// larger ones in pieces
 const AT_ONCE: usize = 100;
 
+/// What each_match() does, as a plan
+fn scan_plan(cat: &Catalog, t: &Table, qual: Option<&BExpr>, ps: &Settings) -> crate::plan::Plan {
+    use crate::plan::{Plan, Rel};
+    let cols = crate::conflict::columns(t);
+    let rel = Arc::new(Rel { alias: t.name.clone(), name: t.name.clone(), system: false, cte: false, cols, barrier: false, pulled: 0, virt: None, keep: None, tlist: None, rule: false, parallel: 0, current: None });
+    let scan = match qual.and_then(|q| optimizer::best_index(cat, t, q, ps)) {
+        Some(ch) => Plan::IndexScan { table: t.name.clone(), index: ch.index, ranges: ch.ranges, rel, order: ch.order, only: false, tree: ch.tree },
+        None => Plan::SeqScan { table: t.name.clone(), rel },
+    };
+    match qual {
+        Some(q) => Plan::Filter { input: Box::new(scan), qual: q.clone() },
+        None => scan,
+    }
+}
+
 /// Rows of the table matching WHERE, with their tree keys, one after the
 /// other. With `lock`, each is locked before it is handed on, in its latest
 /// version if that still matches
@@ -8070,8 +8141,10 @@ fn each_match(
     each: &mut dyn FnMut(Vec<Datum>, Row) -> PgResult<()>,
 ) -> PgResult<()> {
     let t = target.table;
+    let instr = crate::observe::instr();
     let all = |f: &mut dyn FnMut(Vec<Datum>, Row) -> PgResult<()>| -> PgResult<()> {
         if let Some(r) = &target.rows {
+            crate::observe::note(|s| s.one_node(r.len() as u64));
             return r.iter().cloned().try_for_each(|(k, r)| f(k, r));
         }
         if storage.leaves(t.oid).1 <= AT_ONCE {
@@ -8106,10 +8179,39 @@ fn each_match(
         };
         r.map_or(Ok(()), |r| each(k, r))
     };
-    let Some(q) = target_qual(b, rel, target, alias, w)? else { return all(&mut |k, r| found(k, r, &|_| Ok(true))) };
-    let q = optimizer::scan_qual(q, cat, ps);
     let src = TxnRows { storage, txn, catalog: cat };
-    let ctx = ExecCtx::new(cat, &src, params, info);
+    let mut ctx = ExecCtx::new(cat, &src, params, info);
+    ctx.instr = instr.as_deref();
+    let Some(q) = target_qual(b, rel, target, alias, w)? else {
+        if instr.is_some() && target.rows.is_none() {
+            return crate::cursors::each_with_key(scan_plan(cat, t, None, ps), &ctx, &mut |k, r| found(k, r, &|_| Ok(true)));
+        }
+        return all(&mut |k, r| found(k, r, &|_| Ok(true)));
+    };
+    let q = optimizer::scan_qual(q, cat, ps);
+    if instr.is_some() && target.rows.is_none() {
+        // EXPLAIN ANALYZE: as a plan, which counts
+        let mut plan = scan_plan(cat, t, Some(&q), ps);
+        let n = t.columns.len();
+        let mut reads = false;
+        q.visit(&mut |x| reads |= matches!(x, BExpr::Ctid));
+        if reads && let crate::plan::Plan::Filter { input, qual } = &mut plan {
+            let at = match t.pk_columns().as_deref() {
+                Some([k, ..]) => *k,
+                _ => {
+                    if let crate::plan::Plan::SeqScan { table, .. } | crate::plan::Plan::IndexScan { table, .. } = &mut **input {
+                        table.insert(0, crate::catalog::KEYED);
+                    }
+                    n
+                }
+            };
+            *qual = key_column(qual, at);
+        }
+        return crate::cursors::each_with_key(plan, &ctx, &mut |k, mut r| {
+            r.truncate(n);
+            found(k, r, &|r| crate::exec::holds(&q, r, &ctx, None))
+        });
+    }
     // UPDATE/DELETE ... WHERE <indexed columns>: visit only the matching key ranges
     let choice = optimizer::best_index(cat, t, &q, ps);
     let mut fits = |k: Vec<Datum>, r: Row| -> PgResult<()> {
@@ -11178,6 +11280,15 @@ impl Part<'_> {
     }
 
     fn run(&self, txn: &Txn, stmt: &Statement, ri: &mut crate::ri::RiState) -> PgResult<ExecResult> {
+        let _watched = crate::observe::begin();
+        let r = self.perform(txn, stmt, ri);
+        if let Ok(r) = &r {
+            crate::observe::note(|s| s.returned = if r.columns.is_some() { r.rows.len() as u64 } else { 0 });
+        }
+        r
+    }
+
+    fn perform(&self, txn: &Txn, stmt: &Statement, ri: &mut crate::ri::RiState) -> PgResult<ExecResult> {
         let Part { storage, cat, info, params, param_types, ps, checked, .. } = *self;
         match stmt {
             Statement::Insert(i) => insert(storage, txn, cat, info, i, params, param_types, ri).map_err(|e| crate::aclcat::censor(cat, info, e, &i.columns)),
@@ -11214,9 +11325,13 @@ impl Part<'_> {
     fn query(&self, txn: &Txn, q: &Query) -> PgResult<ExecResult> {
         let Part { storage, cat, info, params, client, .. } = *self;
         let src = TxnRows { storage, txn, catalog: cat };
-        let ctx = ExecCtx::new(cat, &src, params, info);
+        let instr = crate::observe::instr();
+        let mut ctx = ExecCtx::new(cat, &src, params, info);
+        ctx.instr = instr.as_deref();
         let Some(client) = client else {
-            let rows = exec_query(q, &ctx, None)?;
+            let q = crate::observe::plan(q, &ctx);
+            let rows = exec_query(&q, &ctx, None)?;
+            crate::observe::ran(&q.plan);
             let tag = format!("SELECT {}", rows.len());
             return Ok(ExecResult { columns: Some(q.columns.clone()), rows, ..ExecResult::command(tag) });
         };
@@ -11279,6 +11394,7 @@ impl Part<'_> {
             b.modifying_with = true;
             b
         };
+        let watched = crate::observe::is_next();
         // errors of any part come before the first change
         let mut all = binder();
         describe_statement(&mut all, stmt)?;
@@ -11287,7 +11403,7 @@ impl Part<'_> {
         }
         let mut b = binder();
         b.push_with(with)?;
-        let mut parts = Parts { with: with.clone(), refs: with.ctes.iter().map(crate::parse_cte::cte_references).collect(), done: vec![false; with.ctes.len()], first };
+        let mut parts = Parts { with: with.clone(), refs: with.ctes.iter().map(crate::parse_cte::cte_references).collect(), done: vec![false; with.ctes.len()], first, watched };
         for (c, r) in parts.with.ctes.iter_mut().zip(b.cte_results()) {
             c.result = r;
         }
@@ -11376,6 +11492,9 @@ impl Part<'_> {
         if let Some(w) = main.with_mut() {
             *w = Some(parts.with.clone());
         }
+        if parts.watched {
+            crate::observe::next(None);
+        }
         let r = self.run(txn, &main, ri)?;
         for k in (0..n).rev().filter(|&k| parts.with.ctes[k].dml.is_some()).collect::<Vec<_>>() {
             self.run_part(txn, k, parts, ri)?;
@@ -11407,6 +11526,9 @@ impl Part<'_> {
             parts.with.ctes[k].result = Some(crate::ast::CteResult { columns: Some(columns), rows: Some(Arc::new(r.rows)) });
             return Ok(());
         }
+        if parts.watched {
+            crate::observe::next(Some(&parts.with.ctes[k].name));
+        }
         let r = self.run(txn, &stmt, ri)?;
         if let Some(c) = &mut parts.with.ctes[k].result {
             c.rows = Some(Arc::new(r.rows));
@@ -11423,6 +11545,8 @@ struct Parts {
     done: Vec<bool>,
     /// the columns of the queries that change nothing, but run once, too
     first: Vec<Option<Vec<OutputColumn>>>,
+    /// by EXPLAIN ANALYZE
+    watched: bool,
 }
 
 impl Parts {
