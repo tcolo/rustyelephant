@@ -81,8 +81,8 @@ pub const CHECKPOINT: u32 = 4544;
 pub const READ_SERVER_FILES: u32 = 4569;
 pub const WRITE_SERVER_FILES: u32 = 4570;
 pub const EXECUTE_SERVER_PROGRAM: u32 = 4571;
-const READ_ALL_DATA: u32 = 6181;
-const WRITE_ALL_DATA: u32 = 6182;
+pub const READ_ALL_DATA: u32 = 6181;
+pub const WRITE_ALL_DATA: u32 = 6182;
 pub const PG_MAINTAIN: u32 = 6337;
 const PG_MONITOR: u32 = 3373;
 
@@ -839,6 +839,7 @@ impl Security {
             Kind::Function => 'f',
             Kind::Type => 'T',
             Kind::Schema => 'n',
+            Kind::LargeObject => 'L',
             _ => return Ok(None),
         };
         let find = |s: u32| self.defaults.iter().find(|d| d.role == owner && d.schema == s && d.kind == letter).map(|d| &d.acl);
@@ -1064,8 +1065,12 @@ pub fn check(cat: &Catalog, info: &SessionInfo, needs: &[Need], called: &BTreeSe
         }
     }
     if !sec.is_superuser(info.me.role) {
-        for f in called.iter().filter_map(|o| cat.functions.get(o)) {
-            check_function(cat, info, f)?;
+        for o in called {
+            match cat.functions.get(o) {
+                Some(f) => check_function(cat, info, f)?,
+                None if sec.allows(Kind::Function, CLASS_PROC, *o, info.me.role, EXECUTE) => {}
+                None => return Err(denied(Kind::Function, crate::pgcat::proc_row(*o).map_or("?", |p| p.name))),
+            }
         }
     }
     Ok(())

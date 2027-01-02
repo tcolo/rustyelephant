@@ -641,6 +641,10 @@ impl<'a> Parser<'a> {
                         CommentOn::Role(self.role_id()?)
                     } else if self.eat_kw("schema") {
                         CommentOn::Schema(self.ident()?)
+                    } else if self.is_kw("large") && self.is_kw_at(1, "object") {
+                        self.next();
+                        self.next();
+                        CommentOn::LargeObject(self.large_object()?)
                     } else if let Some(class) = self.text_search()? {
                         CommentOn::TextSearch(class, self.qualified_name()?)
                     } else if let Some(class) = self.op_object() {
@@ -6007,6 +6011,8 @@ impl<'a> Parser<'a> {
                 out.push(o("null", CopyArg::Str(self.sconst()?)));
             } else if self.eat_kw("csv") {
                 out.push(o("format", CopyArg::Str("csv".into())));
+            } else if self.eat_kw("json") {
+                out.push(o("format", CopyArg::Str("json".into())));
             } else if self.eat_kw("json") {
                 out.push(o("format", CopyArg::Str("json".into())));
             } else if self.eat_kw("header") {

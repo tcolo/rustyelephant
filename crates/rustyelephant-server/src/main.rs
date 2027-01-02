@@ -3,6 +3,7 @@
 //! like one backend process per connection in PostgreSQL.
 
 mod connection;
+mod fastpath;
 mod hba;
 
 use connection::Connection;

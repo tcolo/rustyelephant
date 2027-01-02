@@ -206,10 +206,31 @@ async fn converse(socket: TcpStream, addr: SocketAddr, backend: &Arc<Backend>) {
     loop {
         // ReadCommand()
         let msg = loop {
+            // (pgwire does not know this message)
+            if input.first() == Some(&b'F') && matches!(client.state(), PgWireConnectionState::ReadyForQuery) {
+                match function_call(&mut input) {
+                    Ok(Some(call)) => {
+                        c.busy.store(input.is_empty(), SeqCst);
+                        let done = tokio::select! {
+                            biased;
+                            r = crate::fastpath::handle(&mut client, backend, &c, call) => r,
+                            _ = &mut over => return farewell(&c.out.socket),
+                        };
+                        c.busy.store(false, SeqCst);
+                        if done.is_err() || c.out.send(false).is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(()) => return,
+                }
+            } else {
             match client.codec_mut().decode(&mut input) {
                 Ok(Some(m)) => break m,
                 Ok(None) => {}
                 Err(_) => return,
+            }
             }
             if c.out.send(false).is_err() {
                 return;
@@ -284,6 +305,20 @@ async fn converse(socket: TcpStream, addr: SocketAddr, backend: &Arc<Backend>) {
             return;
         }
     }
+}
+
+/// The body of a FunctionCall, once all of it is there
+fn function_call(input: &mut BytesMut) -> Result<Option<BytesMut>, ()> {
+    let Some(len) = input.get(1..5).map(|l| i32::from_be_bytes(l.try_into().expect("four bytes"))) else { return Ok(None) };
+    // PQ_LARGE_MESSAGE_LIMIT
+    let len = usize::try_from(len).ok().filter(|l| (4..0x3fff_ffff).contains(l)).ok_or(())?;
+    if input.len() < len + 1 {
+        input.reserve(len + 1 - input.len());
+        return Ok(None);
+    }
+    let mut m = input.split_to(len + 1);
+    m.advance(5);
+    Ok(Some(m))
 }
 
 /// The messages of NOTIFY for a client that waits (HandleNotifyInterrupt()

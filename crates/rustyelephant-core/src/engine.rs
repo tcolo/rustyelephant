@@ -379,6 +379,10 @@ impl Database {
             if crate::foreign::load(&mut cat.foreign, &kind, &r) {
                 continue;
             }
+            if kind == "lo_comment" {
+                cat.large_comments.insert(oid, sql.clone());
+                continue;
+            }
             if kind == "publication" {
                 match crate::publication::Publication::load(&r) {
                     Some(p) => cat.publications.push(p),
@@ -3291,6 +3295,39 @@ impl Session {
     }
 
     /// Run `f` with the session's transaction, or a short read-only one.
+    /// HandleFunctionRequest(): call a function by its oid. `args` makes the
+    /// arguments, once their types are known
+    pub fn call_function(&mut self, oid: u32, args: impl FnOnce(&[DataType]) -> PgResult<Vec<Datum>>) -> PgResult<ExecResult> {
+        if self.txn.as_ref().is_some_and(|t| t.failed && !t.implicit) {
+            return pg_err!(code::IN_FAILED_SQL_TRANSACTION, "current transaction is aborted, commands ignored until end of transaction block");
+        }
+        // fetch_fp_info()
+        let (name, types) = self.with_read_txn(|db, txn, info| {
+            let cat = db.catalog(txn, info)?;
+            let p = crate::pgcat::proc_row(oid).ok_or_else(|| PgError::new(code::UNDEFINED_FUNCTION, format!("function with OID {oid} does not exist")))?;
+            let (schema, name) = match cat.functions.get(&oid) {
+                Some(f) => (names::schema_of(&f.name).to_string(), names::bare(&f.name).to_string()),
+                None => ("pg_catalog".to_string(), p.name.to_string()),
+            };
+            if p.kind != 'f' || p.retset {
+                return pg_err!(code::FEATURE_NOT_SUPPORTED, "cannot call function \"{name}\" via fastpath interface");
+            }
+            let types = p.args.iter().map(|a| DataType::from_oid(*a).unwrap_or(DataType::Unknown)).collect::<Vec<_>>();
+            Ok((format!("\"{}\".\"{}\"", schema.replace('"', "\"\""), name.replace('"', "\"\"")), types))
+        })?;
+        let args = args(&types)?;
+        let list: Vec<String> = (1..=args.len()).map(|i| format!("${i}")).collect();
+        let stmt = Session::parse_one(&format!("SELECT {name}({})", list.join(", ")))?.expect("one statement");
+        self.begin_query(&Arc::from("<FASTPATH> function call"), None);
+        let hints: Vec<Option<DataType>> = types.into_iter().map(Some).collect();
+        let r = self.execute_stmt(&stmt, &args, &hints);
+        self.end_query();
+        if r.is_err() {
+            self.fail();
+        }
+        r
+    }
+
     fn with_read_txn<T>(&mut self, f: impl FnOnce(&Database, &Txn, &SessionInfo) -> PgResult<T>) -> PgResult<T> {
         if let Some(t) = &mut self.txn {
             Self::fresh_snapshot(&self.db.storage, t);
@@ -3930,7 +3967,7 @@ impl Session {
                     self.ri.deferred.truncate(len);
                 }
                 self.ri.marks.truncate(i + 1);
-                storage.rollback_to(&t.txn, m)?;
+                storage.rollback_subxact(&t.txn, m)?;
                 self.info.counted.lock().unwrap_or_else(|e| e.into_inner()).undo_to(&t.savepoints[i].counted);
                 t.failed = false;
                 // AtSubAbort_Portals()
@@ -4453,19 +4490,20 @@ impl Session {
                                 return pg_err!(code::FEATURE_NOT_SUPPORTED, "COPY query must have a RETURNING clause");
                             }
                             let r = Part { client: None, ..part }.run_statement(txn, s, &mut self.ri)?;
-                            (r.columns.unwrap_or_default().into_iter().map(|c| c.name).collect(), crate::copy::CopySource::Rows(r.rows), None)
+                            (r.columns.unwrap_or_default().into_iter().map(|c| (c.name, c.ty)).collect(), crate::copy::CopySource::Rows(r.rows), None)
                         }
                         Some(q) if crate::ast::modifying(&q.with).is_some() => {
                             let r = Part { client: None, ..part }.run_statement(txn, &Statement::Select(q.clone()), &mut self.ri)?;
-                            (r.columns.unwrap_or_default().into_iter().map(|c| c.name).collect(), crate::copy::CopySource::Rows(r.rows), None)
+                            (r.columns.unwrap_or_default().into_iter().map(|c| (c.name, c.ty)).collect(), crate::copy::CopySource::Rows(r.rows), None)
                         }
                         _ => crate::copy::copy_to_source(storage, txn, &cat, &info, st, &ps)?,
                     };
+                    let (names, types): (Vec<String>, Vec<DataType>) = names.into_iter().unzip();
                     let t = st.table.as_ref().and_then(|n| cat.tables.get(n));
                     let cols = cols.unwrap_or_else(|| (0..names.len()).collect());
                     let fq = crate::copy::force_quote_flags(&o, t, &names, &cols)?;
-                    let columns = names.len();
-                    let lines = crate::copy::CopyOut::new(o, names, fq)?;
+                    let lines = crate::copy::CopyOut::new(o, names, types, fq)?;
+                    let columns = lines.width();
                     let header = lines.header()?;
                     let mut n = 0u64;
                     // COPY TO a file writes it as the rows come
@@ -4478,7 +4516,8 @@ impl Session {
                         rows.each(storage, txn, &cat, &info, params, &mut |r| {
                             n += 1;
                             f(lines.line(&r)?)
-                        })
+                        })?;
+                        lines.footer().into_iter().try_for_each(&mut *f)
                     };
                     let Some(f) = &st.filename else {
                         let mut r = ExecResult::command("COPY");
@@ -9838,7 +9877,7 @@ fn comment_on(storage: &Storage, txn: &Txn, cat: &Catalog, on: &crate::ast::Comm
         return Ok(ExecResult::command("COMMENT"));
     }
     let (t, target) = match on {
-        O::Role(_) => unreachable!("roles.rs does it"),
+        O::Role(_) | crate::ast::CommentOn::LargeObject(_) => unreachable!("roles.rs does it"),
         O::Type(_) | O::Domain(_) | O::DomainConstraint(..) => unreachable!("typecmds.rs does these"),
         O::View(_) | O::Function(..) | O::Trigger(..) | O::Rule(..) | O::Policy(..) | O::Statistics(_) | O::Publication(_) | O::Subscription(_) => unreachable!(),
         O::ForeignTable(n) => {

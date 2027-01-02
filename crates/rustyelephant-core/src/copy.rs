@@ -64,6 +64,8 @@ pub struct Options {
     pub on_error: OnError,
     pub verbose: bool,
     pub reject_limit: i64,
+    /// the rows of JSON as the elements of one array
+    pub force_array: bool,
     /// LATIN1 file encoding (else UTF8)
     pub latin1: bool,
 }
@@ -398,6 +400,7 @@ pub fn process_options(opts: &[CopyOption], is_from: bool) -> PgResult<Options> 
         on_error,
         verbose: verbosity.unwrap_or(false),
         reject_limit: reject_limit.unwrap_or(0),
+        force_array: force_array.unwrap_or(false),
         latin1: encoding.unwrap_or(false),
     })
 }
@@ -577,22 +580,33 @@ pub struct CopyOut {
     options: Options,
     names: Vec<String>,
     force_quote: Vec<bool>,
+    /// of each column, for JSON
+    types: Vec<crate::types::DataType>,
+    /// json_row_delim_needed: there was a row before
+    more: std::cell::Cell<bool>,
 }
 
 impl CopyOut {
-    pub fn new(options: Options, names: Vec<String>, force_quote: Vec<bool>) -> PgResult<CopyOut> {
+    pub fn new(options: Options, names: Vec<String>, types: Vec<crate::types::DataType>, force_quote: Vec<bool>) -> PgResult<CopyOut> {
         if options.format == Format::Binary {
             return pg_err!(code::FEATURE_NOT_SUPPORTED, "COPY BINARY is not implemented yet");
         }
-        if options.format == Format::Json {
-            return pg_err!(code::FEATURE_NOT_SUPPORTED, "COPY FORMAT JSON is not implemented yet");
-        }
-        Ok(CopyOut { options, names, force_quote })
+        Ok(CopyOut { options, names, force_quote, types, more: Default::default() })
     }
 
-    /// The line with the names of the columns
+    /// How many columns the client is told of: a line of JSON is one value
+    /// (SendCopyBegin())
+    pub fn width(&self) -> usize {
+        if self.options.format == Format::Json { 1 } else { self.names.len() }
+    }
+
+    /// The line with the names of the columns, or that starts the array of
+    /// JSON (CopyToTextLikeStart())
     pub fn header(&self) -> PgResult<Option<Vec<u8>>> {
         let o = &self.options;
+        if o.force_array {
+            return Ok(Some(b"[\n".to_vec()));
+        }
         if o.header != Header::True {
             return Ok(None);
         }
@@ -611,9 +625,37 @@ impl CopyOut {
         encode_out(o, line).map(Some)
     }
 
+    /// CopyToJsonEnd()
+    pub fn footer(&self) -> Option<Vec<u8>> {
+        self.options.force_array.then(|| b"]\n".to_vec())
+    }
+
+    /// CopyToJsonOneRow()
+    fn json(&self, r: &Row) -> PgResult<Vec<u8>> {
+        use crate::adt::json::{escape_json, to_json};
+        let mut line = String::new();
+        if self.options.force_array {
+            line.push(if self.more.replace(true) { ',' } else { ' ' });
+        }
+        line.push('{');
+        for (k, ((d, n), ty)) in r.iter().zip(&self.names).zip(&self.types).enumerate() {
+            if k > 0 {
+                line.push(',');
+            }
+            escape_json(&mut line, n);
+            line.push(':');
+            to_json(&mut line, d, ty, false)?;
+        }
+        line.push_str("}\n");
+        encode_out(&self.options, line.into_bytes())
+    }
+
     /// CopyOneRowTo()
     pub fn line(&self, r: &Row) -> PgResult<Vec<u8>> {
         let o = &self.options;
+        if o.format == Format::Json {
+            return self.json(r);
+        }
         let mut line = Vec::new();
         for (k, d) in r.iter().enumerate() {
             if k > 0 {
@@ -686,13 +728,13 @@ pub fn copy_to_source(
     info: &SessionInfo,
     st: &CopyStmt,
     ps: &crate::optimizer::Settings,
-) -> PgResult<(Vec<String>, CopySource, Option<Vec<usize>>)> {
+) -> PgResult<(Vec<(String, crate::types::DataType)>, CopySource, Option<Vec<usize>>)> {
     if let Some(q) = &st.query {
         let mut b = Binder::new(cat, info, &[]);
         let q = b.bind_select(q)?;
         b.check_rights()?;
         let q = crate::optimizer::optimize_query(q, cat, ps);
-        let names = q.columns.iter().map(|c| c.name.clone()).collect();
+        let names = q.columns.iter().map(|c| (c.name.clone(), c.ty.clone())).collect();
         return Ok((names, CopySource::Query(q), None));
     }
     let name = st.table.as_ref().unwrap();
@@ -720,7 +762,7 @@ pub fn copy_to_source(
         let (names, rows, _) = copy_to_source(storage, txn, cat, info, &CopyStmt { table: None, query: Some(Box::new(q)), ..st.clone() }, ps)?;
         return Ok((names, rows, Some(cols)));
     }
-    let names = cols.iter().map(|&c| t.columns[c].name.clone()).collect();
+    let names = cols.iter().map(|&c| (t.columns[c].name.clone(), t.columns[c].ty.clone())).collect();
     Ok((names, CopySource::Table(t.oid, cols.clone()), Some(cols)))
 }
 

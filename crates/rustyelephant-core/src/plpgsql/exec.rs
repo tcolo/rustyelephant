@@ -615,7 +615,7 @@ impl<'a> Exec<'a> {
 
     /// Undo what was done since then
     fn undo(&self, b: Before) -> PgResult<()> {
-        self.storage.rollback_to(self.txn, b.mark)?;
+        self.storage.rollback_subxact(self.txn, b.mark)?;
         self.storage.undo_session_locks(self.txn);
         lock(&self.shared.ri).deferred.truncate(b.deferred);
         lock(&self.info.set_config).truncate(b.set);
@@ -1730,7 +1730,7 @@ impl<'a> Exec<'a> {
         if self.control.is_none() && e.sqlstate == code::UNIQUE_VIOLATION && !e.is_raised() && self.txn.read_committed() && self.storage.met_newer(self.txn) {
             return Err(PgError::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update"));
         }
-        self.storage.rollback_to(self.txn, mark)?;
+        self.storage.rollback_subxact(self.txn, mark)?;
         lock(&self.shared.ri).deferred.truncate(deferred);
         if self.shared.generation.load(Ordering::Relaxed) != generation {
             self.cat = CatRef::Owned(self.db.catalog(self.txn, &self.info)?);

@@ -47,6 +47,10 @@ use wal::{OpLog, Synced, WalOp, WalRecord, WalWriter};
 
 /// Tree holding the system catalog (table definitions).
 pub const CATALOG_TREE: TreeId = 1;
+/// The trees of large objects: a row for each, and their pages (large.rs).
+/// They have the oids of pg_largeobject_metadata and pg_largeobject
+pub const LARGE_OBJECTS: TreeId = 2995;
+pub const LARGE_PAGES: TreeId = 2613;
 /// First OID handed out to user objects (FirstNormalObjectId).
 /// None: a row stays as it is; else the rules for its large values, if they
 /// are not the usual ones
@@ -244,6 +248,8 @@ struct Done {
     row_locks: Vec<LockTag>,
     /// LISTEN, NOTIFY and UNLISTEN
     notes: crate::notify::Pending,
+    /// the large objects that it has open
+    large: crate::large::Open,
 }
 
 impl Txn {
@@ -294,6 +300,11 @@ impl Txn {
 
     pub fn snapshot(&self) -> Csn {
         self.snapshot.get()
+    }
+
+    /// The large objects that the transaction has open
+    pub fn large<T>(&self, f: impl FnOnce(&mut crate::large::Open) -> T) -> T {
+        f(&mut self.done.borrow_mut().large)
     }
 
     pub fn set_read_committed(&self, yes: bool) {
@@ -361,6 +372,7 @@ pub struct Mark {
     locks: usize,
     row_locks: usize,
     notes: usize,
+    large: usize,
 }
 
 /// The statement that calls a function, while that runs one of its own
@@ -1184,6 +1196,14 @@ impl Storage {
                 }
             }
         }
+        // (a directory that an older version made has no large objects)
+        let missing: Vec<TreeId> = [LARGE_OBJECTS, LARGE_PAGES].into_iter().filter(|t| !inner.bt.has_tree(*t)).collect();
+        if !missing.is_empty() {
+            missing.into_iter().try_for_each(|t| inner.bt.create_tree(t))?;
+            if dir.is_some() {
+                checkpoint_locked(&mut inner)?;
+            }
+        }
         inner.first_oxid = inner.next_oxid.max(4);
         Ok(Storage { inner: RwLock::new(inner), cv: Signal::default(), sizes: Default::default(), notifications: Default::default() })
     }
@@ -1305,7 +1325,9 @@ impl Storage {
         let mut g = self.lock();
         txn.snapshot.set(g.last_csn);
         txn.met_newer.set(false);
-        g.active.insert(txn.oxid(), txn.snapshot.get());
+        // (what is open for reading goes on with its own)
+        let oldest = txn.done.borrow().large.oldest().map_or(txn.snapshot.get(), |c| c.min(txn.snapshot.get()));
+        g.active.insert(txn.oxid(), oldest);
     }
 
     /// GetSerializableTransactionSnapshot(): the first snapshot of a
@@ -1399,6 +1421,23 @@ impl Storage {
         txn.snapshot.set(now);
         let r = f();
         txn.snapshot.set(before);
+        r
+    }
+
+    /// The snapshot of the running statement, and from where on it does not
+    /// see the transaction's own changes (GetActiveSnapshot())
+    pub fn active_snapshot(&self, txn: &Txn) -> (u64, u64) {
+        (txn.snapshot.get(), txn.hide.get().min(txn.started.get()))
+    }
+
+    /// Look with such a snapshot; None: at everything that is committed now,
+    /// and that the transaction itself has done
+    pub fn as_of<T>(&self, txn: &Txn, at: Option<(u64, u64)>, f: impl FnOnce() -> PgResult<T>) -> PgResult<T> {
+        let (csn, hide) = at.unwrap_or_else(|| (self.share().last_csn, UndoLoc::MAX));
+        let before = (txn.snapshot.replace(csn), txn.hide.replace(hide));
+        let r = f();
+        txn.snapshot.set(before.0);
+        txn.hide.set(before.1);
         r
     }
 
@@ -1537,8 +1576,8 @@ impl Storage {
     }
 
     pub fn mark(&self, txn: &Txn) -> Mark {
-        let d = txn.done.borrow();
-        Mark { wrote: d.wrote.len(), undo: d.undo.len(), ops: d.ops.len(), created: d.created.len(), dropped: d.dropped.len(), locks: d.locks.len(), row_locks: d.row_locks.len(), notes: d.notes.len() }
+        let mut d = txn.done.borrow_mut();
+        Mark { large: d.large.mark(), wrote: d.wrote.len(), undo: d.undo.len(), ops: d.ops.len(), created: d.created.len(), dropped: d.dropped.len(), locks: d.locks.len(), row_locks: d.row_locks.len(), notes: d.notes.len() }
     }
 
     /// Undo everything done after `m` (statement-level rollback).
@@ -1554,6 +1593,7 @@ impl Storage {
         }
         txn.done.borrow_mut().ops.truncate(m.ops);
         txn.done.borrow_mut().notes.truncate(m.notes);
+        txn.done.borrow_mut().large.rollback_to(m.large);
         txn.done.borrow_mut().dropped.truncate(m.dropped);
         g.release_row_locks(txn, m.row_locks);
         g.release_locks(txn, m.locks);
@@ -1562,6 +1602,16 @@ impl Storage {
             txn.done.borrow_mut().wrote.retain(|t| still.contains(t));
         }
         self.cv.notify_all();
+        Ok(())
+    }
+
+    /// The same for a subtransaction (AtEOSubXact_LargeObject()): large
+    /// objects that it opened are closed, but where it has read others to
+    /// stays
+    pub fn rollback_subxact(&self, txn: &Txn, m: Mark) -> PgResult<()> {
+        let now = txn.done.borrow().large.now();
+        self.rollback_to(txn, m)?;
+        txn.done.borrow_mut().large.keep(now);
         Ok(())
     }
 

@@ -1192,7 +1192,7 @@ pub fn statement(cat: &Catalog, info: &SessionInfo, s: &mut Statement) -> PgResu
             CommentOn::Operator(_) | CommentOn::OpObject { .. } | CommentOn::Statistics(_) | CommentOn::Publication(_) | CommentOn::Subscription(_) | CommentOn::TextSearch(..) => {}
             CommentOn::Cast(a, b) => [a, b].into_iter().for_each(|t| type_name(cat, path, t)),
             CommentOn::Type(t) | CommentOn::Domain(t) | CommentOn::DomainConstraint(_, t) => type_name(cat, path, t),
-            CommentOn::Schema(_) | CommentOn::Role(_) => {}
+            CommentOn::Schema(_) | CommentOn::Role(_) | CommentOn::LargeObject(_) => {}
         },
         _ => {}
     }

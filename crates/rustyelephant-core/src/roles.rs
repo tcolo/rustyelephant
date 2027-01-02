@@ -51,11 +51,11 @@ fn unopt(s: &str) -> Option<String> {
     s.strip_prefix('=').map(str::to_string)
 }
 
-fn save_acl(a: &Acl) -> String {
+pub(crate) fn save_acl(a: &Acl) -> String {
     a.iter().map(|i| format!("{}/{}/{}", i.grantee, i.grantor, i.privs)).collect::<Vec<_>>().join(" ")
 }
 
-fn load_acl(s: &str) -> Option<Acl> {
+pub(crate) fn load_acl(s: &str) -> Option<Acl> {
     s.split_whitespace()
         .map(|i| {
             let mut p = i.split('/');
@@ -122,6 +122,9 @@ fn remove_member(storage: &Storage, txn: &Txn, m: &Member) -> PgResult<()> {
 
 /// The rights of an object: no row where they are the default
 fn write_rights(storage: &Storage, txn: &Txn, sec: &Security, class: u32, oid: u32, r: &Rights) -> PgResult<()> {
+    if class == crate::large::CLASS {
+        return crate::large::store(storage, txn, oid, r);
+    }
     let plain = Security::default();
     let same = r.columns.is_empty() && r.owner == plain.owner(class, oid) && r.acl == plain.initial(class, oid);
     if same && !sec.rights.contains_key(&(class, oid)) {
@@ -585,7 +588,9 @@ impl Run<'_> {
         for g in &gone {
             self.storage().mark_ddl(self.txn, g.oid)?;
         }
-        let mut left = (**sec).clone();
+        let all: Vec<u32> = gone.iter().map(|g| g.oid).collect();
+        let cat = &crate::large::with_rights(cat, crate::large::of_roles(self.storage(), self.txn, &all)?);
+        let mut left = (*cat.sec).clone();
         left.members.retain(|m| !of(m));
         for g in gone.iter() {
             if g.oid < crate::pgcat::FIRST_NORMAL_OID {
@@ -848,6 +853,16 @@ impl Run<'_> {
 
     fn grant(&self, cat: &Catalog, g: &GrantStmt) -> PgResult<ExecResult> {
         let mut r = ExecResult::command(if g.grant { "GRANT" } else { "REVOKE" });
+        let with_large;
+        let cat = match &g.target {
+            GrantTarget::Names(l) if g.kind == Kind::LargeObject => {
+                // objectNamesToOids()
+                let oids = l.iter().map(|n| crate::adt::basic::oidin(n)).collect::<PgResult<Vec<u32>>>()?;
+                with_large = crate::large::with_rights(cat, crate::large::named(self.storage(), self.txn, &oids)?);
+                &with_large
+            }
+            _ => cat,
+        };
         let objects = objects(cat, self.info, g)?;
         let grantees = grantee_oids(cat, self.info, &g.grantees)?;
         grantees.iter().try_for_each(|r| self.uses(*r))?;
@@ -862,7 +877,9 @@ impl Run<'_> {
                 continue;
             }
             done.push((o.class, o.oid));
-            self.storage().mark_ddl_use(self.txn, o.oid)?;
+            if o.class != crate::large::CLASS {
+                self.storage().mark_ddl_use(self.txn, o.oid)?;
+            }
             let give = Give { grant: g.grant, option: g.grant_option, cascade: g.cascade, grantees: &grantees, by, all: g.privileges.is_none() };
             let rights = self.change(cat, &o, g.kind, privs, &columns, &give, &mut r)?;
             write_rights(self.storage(), self.txn, &cat.sec, o.class, o.oid, &rights)?;
@@ -1046,8 +1063,9 @@ impl Run<'_> {
     }
 
     fn reassign_owned(&self, cat: &Catalog, roles: &[RoleSpec], to: &RoleSpec) -> PgResult<ExecResult> {
-        let (sec, me) = (&cat.sec, self.info.me.role);
         let ids = oids(cat, self.info, roles)?;
+        let cat = &crate::large::with_rights(cat, crate::large::of_roles(self.storage(), self.txn, &ids)?);
+        let (sec, me) = (&cat.sec, self.info.me.role);
         for r in &ids {
             if !sec.has_privs_of(me, *r) {
                 return Err(refused("reassign objects", format!("Only roles with privileges of role \"{}\" may reassign objects owned by it.", sec.role_name(*r))));
@@ -1084,7 +1102,7 @@ impl Run<'_> {
             }
         }
         for role in &ids {
-            let cat = self.catalog()?;
+            let cat = crate::large::with_rights(&*self.catalog()?, crate::large::of_roles(self.storage(), self.txn, &[*role])?);
             let sec = &cat.sec;
             // RemoveRoleFromObjectACL()
             let has = |a: &Acl| a.iter().any(|i| i.grantee == *role || i.grantor == *role);
@@ -1111,6 +1129,11 @@ impl Run<'_> {
         }
         for role in &ids {
             crate::policy::forget_role(self.storage(), self.txn, &*self.catalog()?, self.info, *role, &mut r.notices)?;
+        }
+        for (oid, m) in crate::large::of_roles(self.storage(), self.txn, &ids)? {
+            if ids.contains(&m.owner) {
+                crate::large::remove(self.storage(), self.txn, oid)?;
+            }
         }
         let cat = self.catalog()?;
         let mut roots = Vec::new();
@@ -1278,6 +1301,7 @@ fn target(cat: &Catalog, class: u32, oid: u32) -> Option<Target> {
         CLASS_SCHEMA => of(Kind::Schema, cat.schemas.iter().find(|s| s.1.oid == oid)?.0),
         CLASS_DATABASE => of(Kind::Database, &cat.sec.database),
         CLASS_LANGUAGE => of(Kind::Language, crate::syscat::language(oid)?),
+        crate::large::CLASS => of(Kind::LargeObject, &oid.to_string()),
         CLASS_TABLESPACE => of(Kind::Tablespace, if oid == 1663 { "pg_default" } else { "pg_global" }),
         _ => None,
     }
@@ -1388,6 +1412,12 @@ fn objects(cat: &Catalog, info: &SessionInfo, g: &GrantStmt) -> PgResult<Vec<Tar
                         "pg_global" => (CLASS_TABLESPACE, 1664),
                         _ => return pg_err!(code::UNDEFINED_OBJECT, "tablespace \"{n}\" does not exist"),
                     },
+                    Kind::LargeObject => {
+                        // ExecGrant_Largeobject()
+                        let oid = crate::adt::basic::oidin(n)?;
+                        out.push(Target { kind: g.kind, shown: g.kind, class: crate::large::CLASS, oid, name: format!("large object {oid}"), columns: vec![], system: false });
+                        continue;
+                    }
                     k => return pg_err!(code::FEATURE_NOT_SUPPORTED, "privileges on {}s are not implemented yet", k.word()),
                 };
                 out.push(Target { kind: g.kind, shown: g.kind, class, oid, name: n.clone(), columns: vec![], system: false });
@@ -1603,7 +1633,8 @@ pub fn is_command(s: &Statement) -> bool {
             | Statement::ReassignOwned { .. }
             | Statement::DropOwned { .. }
             | Statement::AlterDatabaseOwner { .. }
-            | Statement::Comment { on: CommentOn::Role(_), .. }
+            | Statement::AlterLargeObject { .. }
+            | Statement::Comment { on: CommentOn::Role(_) | CommentOn::LargeObject(_), .. }
     )
 }
 
@@ -1636,6 +1667,8 @@ pub fn run(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, s: &Stat
             }
             Ok(ExecResult::command("ALTER DATABASE"))
         }
+        Statement::AlterLargeObject { oid, owner } => crate::large::alter_owner(&db.storage, txn, cat, info, *oid, owner),
+        Statement::Comment { on: CommentOn::LargeObject(oid), text } => crate::large::comment(&db.storage, txn, cat, info, *oid, text.as_deref()),
         Statement::Comment { on: CommentOn::Role(n), text } => {
             let r = cat.sec.role_named(n).ok_or_else(|| missing_role(n))?;
             if !x.createrole(&cat.sec) {
@@ -1993,7 +2026,7 @@ pub fn before(cat: &Catalog, info: &SessionInfo, stmt: &Statement) -> PgResult<(
                 Some(s) if !sec.owns(me, CLASS_SCHEMA, s.oid) => Err(not_owner(Kind::Schema, n)),
                 _ => Ok(()),
             },
-            CommentOn::Role(_) => Ok(()),
+            CommentOn::Role(_) | CommentOn::LargeObject(_) => Ok(()),
         },
         _ => Ok(()),
     }

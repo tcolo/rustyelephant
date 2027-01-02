@@ -428,6 +428,15 @@ impl<'a> Binder<'a> {
         r
     }
 
+    /// A built-in function that not everybody may call is checked like those
+    /// of users
+    fn calls_builtin(&mut self, oid: u32) {
+        let sec = &self.catalog.sec;
+        if oid < pgcat::FIRST_NORMAL_OID && self.recording && (sec.rights.contains_key(&(crate::acl::CLASS_PROC, oid)) || sec.initial(crate::acl::CLASS_PROC, oid).is_some()) {
+            self.called.insert(oid);
+        }
+    }
+
     /// A condition of a policy of the table, over its row. The table is known
     /// as `called` in it; its subqueries read with the privileges of `role`
     pub fn bind_policy(&mut self, t: &Table, called: &str, e: &Expr, role: Option<u32>) -> PgResult<BExpr> {
@@ -2216,8 +2225,17 @@ impl<'a> Binder<'a> {
                     };
                     apply_col_aliases(&mut ent, col_aliases)?;
                     ent.perm = self.need(def.oid, def.name, if def.kind == 'v' { crate::acl::Kind::View } else { crate::acl::Kind::Table }, cols.iter().map(|c| c.0.clone()).collect(), false);
-                    let rows = crate::syscat::rows(def, self.catalog, self.session);
                     let rel = Rel { system: true, ..(*ent.rel(def.name)).clone() };
+                    // these are tables: nothing of them is in the catalog
+                    if let Some(table) = crate::large::name_of(def.oid) {
+                        let scan = Plan::SeqScan { table: table.to_string(), rel: rel.into() };
+                        if def.oid == crate::large::CLASS {
+                            return Ok((scan, vec![ent], cols.len()));
+                        }
+                        let acl = BExpr::Cat { func: crate::syscat::CatFunc::Large("lomacl"), args: vec![BExpr::Column(2)], ty: cols[2].1.clone() };
+                        return Ok((Plan::Project { input: Box::new(scan), exprs: vec![BExpr::Column(0), BExpr::Column(1), acl] }, vec![ent], cols.len()));
+                    }
+                    let rows = crate::syscat::rows(def, self.catalog, self.session);
                     return Ok((Plan::Values { rows, rel: rel.into() }, vec![ent], cols.len()));
                 }
                 // parserOpenTable(): at the RangeVar
@@ -3650,6 +3668,7 @@ impl<'a> Binder<'a> {
         }
         let mut declared = m.true_typeids.clone();
         let expected = pgcat::parse_coerce::enforce_generic_type_consistency(&oids, &mut declared, m.proc.ret, false)?;
+        self.calls_builtin(m.proc.oid);
         let srf = match crate::sysfuncs::sql_function(m.proc.oid).map(crate::syscat::Srf::System).or_else(|| srf_of(m.proc.src)) {
             Some(f) => f,
             // (the call is evaluated like any other)
@@ -7370,6 +7389,7 @@ impl Binder<'_> {
         }
         // (a built-in function under another name, for a type that is like
         // one of its own)
+        self.calls_builtin(proc.oid);
         if proc.oid >= pgcat::FIRST_NORMAL_OID && (matches!(ty, DataType::Base(_)) || bound.iter().any(|b| matches!(b.1, DataType::Base(_)))) {
             for (b, t) in &mut bound {
                 *t = crate::pgtype::form(t);

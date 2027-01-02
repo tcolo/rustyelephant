@@ -170,6 +170,8 @@ pub enum Statement {
     ReassignOwned { roles: Vec<RoleSpec>, to: RoleSpec },
     DropOwned { roles: Vec<RoleSpec>, cascade: bool },
     AlterDatabaseOwner { database: String, owner: RoleSpec },
+    /// ALTER LARGE OBJECT ... OWNER TO
+    AlterLargeObject { oid: u32, owner: RoleSpec },
     /// CHECKPOINT
     Checkpoint,
     /// VACUUM and ANALYZE: (table, columns, location)
@@ -1051,6 +1053,7 @@ pub enum FetchDir {
 #[derive(Debug, Clone, PartialEq)]
 pub enum CommentOn {
     Role(String),
+    LargeObject(u32),
     Table(String),
     Column(String, String),
     Index(String),

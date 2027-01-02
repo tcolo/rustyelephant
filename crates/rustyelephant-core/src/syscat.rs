@@ -1361,10 +1361,7 @@ fn shipped(def: &RelDef) -> &'static [Row] {
                 datum_from_text(&text, ty).unwrap_or(Datum::Null)
             }
         };
-        // (libpq calls the functions of large objects by a message that is not
-        // implemented, once it finds them)
-        let large = |l: &str| def.name == "pg_proc" && l.split('\t').nth(1).is_some_and(|n| n.starts_with("lo_") || matches!(n, "loread" | "lowrite"));
-        FILES[k].1.lines().filter(|l| !large(l)).map(|l| l.split('\t').zip(cols).map(|(s, c)| value(s, &c.1)).collect()).collect()
+        FILES[k].1.lines().map(|l| l.split('\t').zip(cols).map(|(s, c)| value(s, &c.1)).collect()).collect()
     })
 }
 
@@ -2000,6 +1997,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             for x in &cat.subscriptions {
                 x.comment.iter().for_each(|c| d(x.oid, 6100, 0, c));
             }
+            cat.large_comments.iter().for_each(|(o, c)| d(*o, crate::large::CLASS, 0, c));
             for x in &cat.statexts {
                 x.comment.iter().for_each(|c| d(x.oid, 3381, 0, c));
             }
@@ -3907,6 +3905,8 @@ pub enum CatFunc {
     AdvisoryLock { shared: bool, session: bool, wait: bool },
     AdvisoryUnlock { shared: bool },
     AdvisoryUnlockAll,
+    /// the functions of large objects (see large.rs)
+    Large(&'static str),
     /// pg_notify(), pg_notification_queue_usage()
     Notify,
     QueueUsage,
@@ -3988,9 +3988,9 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
         F::IsOtherTempSchema => b(cat.schemas.iter().any(|(n, s)| s.oid == oid_arg(0) && names::is_temp(n) && *n != sess.temp.schema)),
         F::RecordOf(f) => {
             let desc = crate::sysfuncs::columns(f).unwrap_or_default().iter().map(|(n, t)| (n.to_string(), t.clone())).collect();
-            crate::types::RecordVal::datum(crate::objectaddress::call(f, cat, sess, &args)?, std::sync::Arc::new(desc))
+            crate::types::RecordVal::datum(crate::objectaddress::call(f, &*crate::large::shown_by(ctx, f == 3954, &args)?, sess, &args)?, std::sync::Arc::new(desc))
         }
-        F::DescribeObject => crate::objectaddress::describe(cat, sess, oid_arg(0), oid_arg(1), args[2].as_i64().unwrap_or(0) as i32).map_or(Datum::Null, t),
+        F::DescribeObject => crate::objectaddress::describe(&*crate::large::shown_to(ctx, oid_arg(0), oid_arg(1))?, sess, oid_arg(0), oid_arg(1), args[2].as_i64().unwrap_or(0) as i32).map_or(Datum::Null, t),
         F::TextSearch(f) => crate::tsearch::call(f, &args, ctx)?,
         F::OpObjectIsVisible { class } => {
             names::enter(cat, sess);
@@ -4200,7 +4200,7 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
             }
             b(crate::publication::publishable(cat, o))
         }
-        F::HasPrivilege(a) => crate::aclcat::has_privilege(cat, sess, a, &args)?,
+        F::HasPrivilege(a) => crate::aclcat::has_privilege(ctx, a, &args)?,
         F::HasRole(u, r) => crate::aclcat::has_role(cat, sess, (u, r), &args)?,
         F::MakeAclItem => crate::aclcat::make_item(&cat.sec, &args)?,
         F::AclContains => crate::aclcat::contains(&cat.sec, &args)?,
@@ -4365,6 +4365,7 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
             }
         }
         // async.c
+        F::Large(f) => crate::large::call(f, &args, ctx)?,
         F::Notify => {
             let Some((storage, txn)) = ctx.rows.transaction() else {
                 return pg_err!(code::FEATURE_NOT_SUPPORTED, "pg_notify() cannot be used here");

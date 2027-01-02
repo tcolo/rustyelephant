@@ -254,6 +254,14 @@ impl Parser<'_> {
             self.next();
             return self.default_privileges().map(Some);
         }
+        if self.is_kw("large") && self.is_kw_at(1, "object") {
+            self.next();
+            self.next();
+            let oid = self.large_object()?;
+            self.expect_kw("owner")?;
+            self.expect_kw("to")?;
+            return Ok(Some(Statement::AlterLargeObject { oid, owner: self.role_spec()? }));
+        }
         if self.is_kw("database") {
             self.next();
             let database = self.ident()?;
@@ -544,11 +552,26 @@ impl Parser<'_> {
                 self.next();
                 Kind::ForeignDataWrapper
             }
-            "large" => return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "privileges on large objects are not implemented yet")),
+            "large" if self.is_kw_at(1, "object") => {
+                self.next();
+                self.next();
+                // NumericOnly_list
+                let mut l = vec![self.numeric_only()?];
+                while self.eat(&Token::Comma) {
+                    l.push(self.numeric_only()?);
+                }
+                return Ok((Kind::LargeObject, GrantTarget::Names(l)));
+            }
             _ => return Ok((Kind::Table, self.relation_list()?)),
         };
         self.next();
         Ok((kind, GrantTarget::Names(self.name_list()?)))
+    }
+
+    /// The number of a large object (oidparse())
+    pub(super) fn large_object(&mut self) -> PgResult<u32> {
+        let n = self.numeric_only()?;
+        crate::adt::basic::oidin(&n)
     }
 
     /// AlterDefaultPrivilegesStmt, behind these words

@@ -22,6 +22,11 @@ struct Tuple {
 
 impl Tuple {
     fn find(cat: &Catalog, sess: &SessionInfo, table: &str, oid: u32) -> Option<Tuple> {
+        if table == "pg_largeobject_metadata" {
+            // (see large::shown_to())
+            let there = cat.sec.rights.contains_key(&(crate::large::CLASS, oid));
+            return there.then(|| Tuple { cols: &[], row: vec![] });
+        }
         let def = syscat::lookup(&names::qualified("pg_catalog", table)).or_else(|| syscat::lookup(table))?;
         let cols = syscat::columns(def);
         let row = syscat::rows(def, cat, sess).into_iter().find(|r| r[0].as_oid() == Some(oid))?;
@@ -78,6 +83,7 @@ pub fn describe(cat: &Catalog, sess: &SessionInfo, class: u32, oid: u32, sub: i3
         },
         1255 => format!("function {}", syscat::reg_name(cat, sess, RegKind::Procedure, oid)?),
         1247 => format!("type {}", pgcat::type_row(oid).map(|_| ty(oid))?),
+        crate::large::CLASS => find("pg_largeobject_metadata").map(|_| format!("large object {oid}"))?,
         2605 => {
             let t = find("pg_cast")?;
             format!("cast from {} to {}", ty(t.oid("castsource")), ty(t.oid("casttarget")))
