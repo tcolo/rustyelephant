@@ -4,7 +4,7 @@ PostgreSQL 19.0's regression and isolation tests against rustyelephant, 2 Januar
 
 | Suite | Files identical | Passed | Share |
 |---|---:|---:|---:|
-| Regression (SQL) | 69 of 243 | 51,462 of 55,020 statements | 93.5% |
+| Regression (SQL) | 69 of 243 | 51,468 of 55,020 statements | 93.5% |
 | Isolation (concurrent sessions) | 94 of 139 | 1,416 of 1,751 interleavings | 80.9% |
 
 A statement passes only if its whole output is byte for byte PostgreSQL's, messages and plans included. One different statement is enough for a file not to be identical.
@@ -18,8 +18,8 @@ This file is written by `tests/pg_regress/results.py` from the two `baseline.jso
 | Statements passed | Files |
 |---|---:|
 | identical | 69 |
-| 95% and more | 70 |
-| 90% to 95% | 37 |
+| 95% and more | 71 |
+| 90% to 95% | 36 |
 | 75% to 90% | 38 |
 | 50% to 75% | 19 |
 | less than 50% | 10 |
@@ -38,8 +38,8 @@ This file is written by `tests/pg_regress/results.py` from the two `baseline.jso
 | alter_table | 85 | 1,765 / 1,850 | 95.4% | `"my_locks" is not a table` |
 | create_view | 69 | 277 / 346 | 80.1% | `relation "ttNv" does not exist` |
 | stats | 68 | 439 / 507 | 86.6% | `syntax error at or near ":"` |
-| updatable_views | 63 | 1,141 / 1,204 | 94.8% | `MERGE into a view with INSTEAD OF triggers is not implemented yet` |
 | subselect | 62 | 380 / 442 | 86.0% | `syntax error at or near "system"` |
+| updatable_views | 59 | 1,145 / 1,204 | 95.1% | `MERGE into a view with INSTEAD OF triggers is not implemented yet` |
 | privileges | 57 | 1,425 / 1,482 | 96.2% | `relation "sro_mv" does not exist` |
 | create_index | 55 | 666 / 721 | 92.4% | `relation "pg_toast.pg_toast_N" does not exist` |
 | tablesample | 50 | 10 / 60 | 16.7% | `syntax error at or near "SYSTEM"` |
@@ -76,7 +76,7 @@ This file is written by `tests/pg_regress/results.py` from the two `baseline.jso
 
 ## Most frequent reasons in the regression files
 
-1,765 statements fail without an error, with different output (often a plan of EXPLAIN or a different message). 312 only follow an earlier error in their transaction. The errors of the others:
+1,776 statements fail without an error, with different output (often a plan of EXPLAIN or a different message). 302 only follow an earlier error in their transaction. The errors of the others:
 
 | Statements | Files | Error |
 |---:|---:|---|
@@ -213,7 +213,7 @@ This file is written by `tests/pg_regress/results.py` from the two `baseline.jso
 | typed_table | yes | 37 / 37 | 100.0% |  |
 | vacuum | no | 315 / 362 | 87.0% | `function pg_column_toast_chunk_id(text) is not implemented yet` |
 | drop_if_exists | no | 145 / 161 | 90.1% | `DROP DATABASE is not implemented yet` |
-| updatable_views | no | 1,141 / 1,204 | 94.8% | `MERGE into a view with INSTEAD OF triggers is not implemented yet` |
+| updatable_views | no | 1,145 / 1,204 | 95.1% | `MERGE into a view with INSTEAD OF triggers is not implemented yet` |
 | roleattributes | yes | 80 / 80 | 100.0% |  |
 | create_am | no | 42 / 143 | 29.4% | `ALTER TABLE ... SET is not implemented yet` |
 | hash_func | no | 30 / 44 | 68.2% | `function hash_record(hash_test_tN) is not implemented yet` |
@@ -248,7 +248,7 @@ This file is written by `tests/pg_regress/results.py` from the two `baseline.jso
 | init_privs | yes | 4 / 4 | 100.0% |  |
 | security_label | no | 20 / 28 | 71.4% | `syntax error at or near "SECURITY"` |
 | collate | no | 147 / 149 | 98.7% | different output |
-| matview | no | 185 / 191 | 96.9% | `type "unknown" does not exist` |
+| matview | no | 187 / 191 | 97.9% | `type "unknown" does not exist` |
 | lock | no | 128 / 134 | 95.5% | `infinite recursion detected in rules for relation "lock_viewN"` |
 | replica_identity | yes | 86 / 86 | 100.0% |  |
 | rowsecurity | no | 1,301 / 1,329 | 97.9% | `syntax error at or near "BERNOULLI"` |
@@ -275,7 +275,7 @@ This file is written by `tests/pg_regress/results.py` from the two `baseline.jso
 | tsrf | no | 66 / 76 | 86.8% | different output |
 | tid | no | 41 / 50 | 82.0% | `function currtidN(text, tid) is not implemented yet` |
 | tidscan | no | 39 / 49 | 79.6% | different output |
-| tidrangescan | no | 42 / 74 | 56.8% | `internal error: index out of bounds: the len is N but the index is N` |
+| tidrangescan | no | 42 / 74 | 56.8% | different output |
 | collate.utf8 | yes | 62 / 62 | 100.0% |  |
 | collate.icu.utf8 | yes | 3 / 3 | 100.0% |  |
 | incremental_sort | no | 125 / 134 | 93.3% | `path element at position N is not an integer: "Full-sort Groups"` |
