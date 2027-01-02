@@ -66,6 +66,8 @@ do the reads of a serializable transaction, which have to be noted. With 3
 million rows on two cores, two sessions with the same query take as long as one
 (before: 1.1 to 2.5 times as long). A session that writes beside two busy readers
 gets less of the processors than before (630 updates a second instead of 817).
+A statement that changes many rows takes that lock for up to 64 writes at a
+time, rows and index entries, and no longer than about 1 ms.
 
 Data directory layout: `control`, `trees/<oid>.data` (8 KB blocks with CRC-32C),
 `trees/<oid>.<checkpoint>.map` and `wal/<checkpoint>.wal`.

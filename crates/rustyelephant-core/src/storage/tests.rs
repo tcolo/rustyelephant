@@ -1508,3 +1508,264 @@ fn checkpoints_beside_writers() {
         fs::remove_dir_all(&dir).unwrap();
     }
 }
+
+/// Trees of numbers, an index over all of them, and a journal: each
+/// transaction writes there what it has added to which number
+struct Ledger {
+    s: Storage,
+}
+
+/// Sets a flag when its thread ends by a panic: the others need not go on
+struct Alarm<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for Alarm<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// What is there, by tree and key; 0 is no row
+type Numbers = BTreeMap<(TreeId, i64), i64>;
+
+const NUMBERS: std::ops::Range<TreeId> = 751..756;
+/// (this one has no entries: who writes an old number would find out there)
+const PLAIN: TreeId = 755;
+const ENTRIES: TreeId = 756;
+const JOURNAL: TreeId = 757;
+
+impl Ledger {
+    fn entry(tree: TreeId, key: i64, v: i64) -> Key {
+        vec![Datum::Int8(v), Datum::Int8(tree as i64), Datum::Int8(key)]
+    }
+
+    /// Add to a number, with its entry in the index
+    fn add(&self, t: &Txn, tree: TreeId, key: i64, by: i64, pad: usize) -> PgResult<()> {
+        let old = self.s.get_some(t, tree, &k(key), None)?.map_or(0, |r| r[1].as_i64().unwrap());
+        let new = old + by;
+        let (mode, row) = match (old, new) {
+            (0, 0) => return Ok(()),
+            (_, 0) => (WriteMode::Delete, None),
+            _ => (if old == 0 { WriteMode::Insert } else { WriteMode::Update }, Some(vec![Datum::Int8(key), Datum::Int8(new), Datum::Text("p".repeat(pad))])),
+        };
+        // (somebody else was first: as if he had committed since)
+        let done = |w: Write| if w == Write::Done { Ok(()) } else { Err(PgError::new("40001", format!("{w:?}"))) };
+        done(self.s.write(t, tree, k(key), mode, row)?)?;
+        if old != 0 && tree != PLAIN {
+            done(self.s.write(t, ENTRIES, Self::entry(tree, key, old), WriteMode::Delete, None)?)?;
+        }
+        if new != 0 && tree != PLAIN {
+            done(self.s.write(t, ENTRIES, Self::entry(tree, key, new), WriteMode::Insert, Some(vec![]))?)?;
+        }
+        Ok(())
+    }
+
+    /// The numbers in a snapshot are what the journal in it says, and so are
+    /// the entries of the index
+    fn check(&self, t: &Txn) -> usize {
+        let mut numbers = Numbers::new();
+        for tree in NUMBERS {
+            numbers.extend(self.s.scan(t, tree).unwrap().into_iter().map(|(_, r)| ((tree, r[0].as_i64().unwrap()), r[1].as_i64().unwrap())));
+        }
+        let (mut said, mut n) = (Numbers::new(), 0);
+        for (_, r) in self.s.scan(t, JOURNAL).unwrap() {
+            n += 1;
+            for change in r[0].to_text().unwrap().split_terminator(';') {
+                let [tree, key, by] = change.split(' ').map(|x| x.parse::<i64>().unwrap()).collect::<Vec<_>>()[..] else { panic!("{change}") };
+                *said.entry((tree as TreeId, key)).or_default() += by;
+            }
+        }
+        said.retain(|_, v| *v != 0);
+        assert!(said == numbers, "{n} transactions; wrong: {:?}", said.iter().filter(|(k, v)| numbers.get(*k) != Some(*v)).chain(numbers.iter().filter(|(k, _)| !said.contains_key(*k))).take(5).collect::<Vec<_>>());
+        let entries: BTreeSet<(TreeId, i64, i64)> = self.s.scan(t, ENTRIES).unwrap().into_iter().map(|(k, _)| (k[1].as_i64().unwrap() as TreeId, k[2].as_i64().unwrap(), k[0].as_i64().unwrap())).collect();
+        assert!(entries.into_iter().eq(numbers.iter().filter(|n| n.0.0 != PLAIN).map(|((t, k), v)| (*t, *k, *v))), "the entries of the index");
+        n
+    }
+}
+
+/// Many sessions write the same rows of several trees, in any order, READ
+/// COMMITTED and REPEATABLE READ, with savepoints, waits, deadlocks and
+/// rollbacks, while others look, and there are checkpoints, VACUUM FULL and
+/// little memory: no update is lost, no transaction is there by half, in no
+/// snapshot, nor after a crash
+#[test]
+fn many_writers_against_their_journal() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+    let (waits, deadlocks, newer) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+    let rounds = std::env::var("STRESS_ROUNDS").ok().and_then(|r| r.parse().ok()).unwrap_or(4u64);
+    for round in 0..rounds {
+        let dir = tmpdir(&format!("journal{round}"));
+        let open = || Ledger { s: Storage::open(Some(&dir), Options { max_pages: 80, sync_commit: false, checkpoint_wal_bytes: 1 << 20 }).unwrap() };
+        let mut l = open();
+        for t in NUMBERS.chain([ENTRIES, JOURNAL]) {
+            setup(&l.s, t);
+        }
+        let mut committed = 0;
+        for part in 0..3u64 {
+            let (stop, here) = (AtomicBool::new(false), AtomicUsize::new(0));
+            std::thread::scope(|scope| {
+                let (l, stop, here) = (&l, &stop, &here);
+                let (waits, deadlocks, newer) = (&waits, &deadlocks, &newer);
+                let writers: Vec<_> = (0..8u64)
+                    .map(|who| {
+                        scope.spawn(move || {
+                            let _a = Alarm(stop);
+                            let mut x = (round * 64 + part * 16 + who + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                            let mut rnd = move |n: u64| {
+                                x ^= x << 13;
+                                x ^= x >> 7;
+                                x ^= x << 17;
+                                x % n
+                            };
+                            'next: for i in 0..200 {
+                                let t = l.s.begin_for(who as i32 + 1);
+                                // (nobody gives back what a thread that has failed holds)
+                                t.lock_timeout.set(20_000);
+                                let (follows, mut said) = (rnd(4) != 0, String::new());
+                                // (a few rows are wanted by all, most by few)
+                                for _ in 0..1 + rnd(6) {
+                                    let keys = if rnd(3) == 0 { 5 } else { 2000 };
+                                    let (tree, key, by, pad) = (NUMBERS.start + rnd(5) as TreeId, rnd(keys) as i64, rnd(3) as i64 - 1, rnd(300) as usize);
+                                    // (now and then, all of it goes: the row, too)
+                                    let m = l.s.mark(&t);
+                                    let mut tries = 0;
+                                    loop {
+                                        assert!(!stop.load(Relaxed), "another one has failed");
+                                        tries += 1;
+                                        assert!(tries < 5000, "{tree} {key} {by}: never done");
+                                        let by = if by == 0 { -l.s.get_some(&t, tree, &k(key), None).unwrap().map_or(0, |r| r[1].as_i64().unwrap()) } else { by };
+                                        let e = match l.add(&t, tree, key, by, pad) {
+                                            Ok(()) => {
+                                                if rnd(8) == 0 {
+                                                    l.s.rollback_to(&t, m).unwrap();
+                                                } else {
+                                                    said += &format!("{tree} {key} {by};");
+                                                }
+                                                break;
+                                            }
+                                            Err(e) => e,
+                                        };
+                                        l.s.rollback_to(&t, m).unwrap();
+                                        match e.sqlstate.as_ref() {
+                                            WAIT_SQLSTATE => {
+                                                waits.fetch_add(1, Relaxed);
+                                                if let Err(e) = l.s.wait(&t) {
+                                                    assert_eq!(e.sqlstate, "40P01", "{e:?}");
+                                                    deadlocks.fetch_add(1, Relaxed);
+                                                    l.s.abort(t).unwrap();
+                                                    continue 'next;
+                                                }
+                                            }
+                                            "40001" if !follows => {
+                                                newer.fetch_add(1, Relaxed);
+                                                l.s.abort(t).unwrap();
+                                                continue 'next;
+                                            }
+                                            "40001" => {}
+                                            _ => panic!("{e:?}"),
+                                        }
+                                        if follows {
+                                            l.s.refresh(&t);
+                                        }
+                                    }
+                                }
+                                let id = vec![Datum::Int8((part * 8 + who) as i64), Datum::Int8(i)];
+                                assert_eq!(l.s.write(&t, JOURNAL, id, WriteMode::Insert, Some(vec![Datum::Text(said)])).unwrap(), Write::Done);
+                                if rnd(10) == 0 {
+                                    l.s.abort(t).unwrap();
+                                } else {
+                                    l.s.commit(t).unwrap();
+                                    here.fetch_add(1, Relaxed);
+                                }
+                            }
+                        })
+                    })
+                    .collect();
+                let others = [
+                    scope.spawn(move || {
+                        let _a = Alarm(stop);
+                        let mut n = 0;
+                        while !stop.load(Relaxed) {
+                            n += 1;
+                            if n % 5 == 0 { l.s.compact(&[NUMBERS.start, ENTRIES]).unwrap() } else { l.s.checkpoint().unwrap() }
+                        }
+                    }),
+                    scope.spawn(move || {
+                        let _a = Alarm(stop);
+                        while !stop.load(Relaxed) {
+                            let before = here.load(Relaxed);
+                            let t = l.s.begin_for(20);
+                            let n = l.check(&t);
+                            assert!(n >= committed + before, "{n} transactions, and {committed} + {before} had committed");
+                            // the same again, whatever has happened since
+                            assert_eq!(l.check(&t), n);
+                            l.s.commit(t).unwrap();
+                        }
+                    }),
+                ];
+                let done: Vec<_> = writers.into_iter().map(|w| w.join()).collect();
+                stop.store(true, Relaxed);
+                others.into_iter().for_each(|o| o.join().unwrap());
+                done.into_iter().for_each(|d| d.unwrap());
+            });
+            committed += here.into_inner();
+            for crashed in [false, true] {
+                if crashed {
+                    drop(l);
+                    l = open();
+                }
+                let t = l.s.begin();
+                assert_eq!(l.check(&t), committed);
+                l.s.commit(t).unwrap();
+                for t in NUMBERS.chain([ENTRIES, JOURNAL]) {
+                    check_tree(&l.s, t);
+                }
+                assert_eq!(l.s.stats().undo_records, 0);
+            }
+        }
+        drop(l);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    let n = [waits, deadlocks, newer].map(|n| n.into_inner());
+    assert!(n.iter().all(|n| *n > 0), "waits, deadlocks, newer versions: {n:?}");
+    println!("waits, deadlocks, newer versions: {n:?}");
+}
+
+/// The entries of a row that was not there are not written, whatever the
+/// batch they are in, and nothing after what stops it
+#[test]
+fn writes_in_batches() {
+    let s = mem();
+    setup(&s, 760);
+    setup(&s, 761);
+    fill(&s, 760, 0..10);
+    let op = |tree, i, mode, entry, stops| Op { tree, key: k(i), mode, row: (mode != WriteMode::Delete).then(|| row(i, "b")), large: Some(None), unless: None, entry, stops };
+    let change = |i| [op(760, i, WriteMode::Update, false, false), op(761, i, WriteMode::Insert, true, false), op(761, i + 100, WriteMode::Insert, true, false)];
+    for size in 1..8 {
+        let t = s.begin();
+        let (mut live, mut out) = (true, vec![]);
+        let mut ops: VecDeque<Op> = [3, 50, 7, 51, 9].into_iter().flat_map(change).collect();
+        while !ops.is_empty() {
+            let n = size.min(ops.len());
+            out.extend(s.write_all(&t, &mut live, ops.drain(..n)).unwrap());
+        }
+        let want: Vec<Outcome> = [true, false, true, false, true].iter().flat_map(|there| if *there { [Write::Done, Write::Done, Write::Done].map(Outcome::Is) } else { [Outcome::Is(Write::NotFound), Outcome::Skipped, Outcome::Skipped] }).collect();
+        assert_eq!(out, want, "{size} at a time");
+        let entries: Vec<i64> = values(&s, &t, 761).into_iter().map(|v| v.0).collect();
+        assert_eq!(entries, [3, 7, 9, 103, 107, 109]);
+        // a row that is there already
+        let mut live = true;
+        let out = s.write_all(&t, &mut live, [op(760, 20, WriteMode::Insert, false, true), op(760, 3, WriteMode::Insert, false, true), op(760, 21, WriteMode::Insert, false, true)]).unwrap();
+        assert_eq!(out, [Outcome::Is(Write::Done), Outcome::Is(Write::Duplicate)]);
+        // somebody is in the range
+        let range = KeyRange { lo: Some((k(100), true)), hi: Some((k(105), true)), ..Default::default() };
+        let out = s.write_all(&t, &mut live, [Op { unless: Some(range), ..op(761, 104, WriteMode::Insert, true, true) }]);
+        assert_eq!(out.unwrap(), [Outcome::Skipped]);
+        live = true;
+        let range = KeyRange { lo: Some((k(100), true)), hi: Some((k(105), true)), ..Default::default() };
+        let out = s.write_all(&t, &mut live, [Op { unless: Some(range), ..op(761, 104, WriteMode::Insert, true, true) }]);
+        assert_eq!(out.unwrap(), [Outcome::Other(k(103), None)]);
+        s.abort(t).unwrap();
+    }
+}

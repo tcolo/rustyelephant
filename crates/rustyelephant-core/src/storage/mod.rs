@@ -429,6 +429,31 @@ pub enum Write {
     NotFound,
 }
 
+/// One of the writes of [`Storage::write_all`]
+pub struct Op {
+    pub tree: TreeId,
+    pub key: Key,
+    pub mode: WriteMode,
+    pub row: Option<Row>,
+    /// as for write_row(); None: an entry of an index, which has none
+    pub large: Large,
+    /// see insert_unless()
+    pub unless: Option<KeyRange>,
+    /// it belongs to the last row before it: not without that
+    pub entry: bool,
+    /// if it cannot be done, neither can the rest
+    pub stops: bool,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Outcome {
+    Is(Write),
+    /// there is another one in the range, and who holds that
+    Other(Key, Option<Oxid>),
+    /// the row of this entry was not written
+    Skipped,
+}
+
 #[derive(Debug, Clone)]
 pub struct Options {
     /// checkpoint after this much WAL
@@ -2646,6 +2671,11 @@ impl Storage {
         crate::interrupt::check_for_interrupts()?;
         let mut g = self.lock();
         g.room()?;
+        self.unless_in(&mut g, txn, tree, key, row, range, large)
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn unless_in(&self, g: &mut Inner, txn: &Txn, tree: TreeId, key: Key, row: Row, range: &KeyRange, large: Large) -> PgResult<Result<Write, (Key, Option<Oxid>)>> {
         let (bt, v) = g.split();
         if let Some((k, _, holder)) = Self::latest_in(bt, v, txn, tree, Some(range))?.into_iter().min_by_key(|x| x.2.is_some()) {
             if holder.is_none() {
@@ -2653,7 +2683,54 @@ impl Storage {
             }
             return Ok(Err((k, holder)));
         }
-        self.write_in(&mut g, txn, tree, key, WriteMode::Insert, Some(row), large).map(Ok)
+        self.write_in(g, txn, tree, key, WriteMode::Insert, Some(row), large).map(Ok)
+    }
+
+    /// Several writes, one after the other, without the storage being locked
+    /// for each of them. Returns what became of them, up to the first one
+    /// that [`Op::stops`]. `live`: was the row written to which entries
+    /// before the first row belong? Afterwards: the last one
+    pub fn write_all(&self, txn: &Txn, live: &mut bool, ops: impl IntoIterator<Item = Op>) -> PgResult<Vec<Outcome>> {
+        crate::interrupt::check_for_interrupts()?;
+        if txn.is_reader() {
+            return Err(PgError::new("25000", "cannot change data during a parallel operation"));
+        }
+        let mut out = Vec::new();
+        let mut g = self.lock();
+        g.room()?;
+        let mut since = std::time::Instant::now();
+        for op in ops {
+            debug_assert_ne!(op.tree, CATALOG_TREE);
+            if op.entry && !*live {
+                out.push(Outcome::Skipped);
+                continue;
+            }
+            // (others get their turn: a large value takes its time)
+            if since.elapsed() > STEP {
+                drop(g);
+                std::thread::yield_now();
+                g = self.lock();
+                g.room()?;
+                since = std::time::Instant::now();
+            }
+            let (entry, stops) = (op.entry, op.stops);
+            let o = match op.unless {
+                Some(range) => match self.unless_in(&mut g, txn, op.tree, op.key, op.row.unwrap_or_default(), &range, op.large)? {
+                    Ok(w) => Outcome::Is(w),
+                    Err((k, holder)) => Outcome::Other(k, holder),
+                },
+                None => Outcome::Is(self.write_in(&mut g, txn, op.tree, op.key, op.mode, op.row, op.large)?),
+            };
+            let done = o == Outcome::Is(Write::Done);
+            out.push(o);
+            if !entry {
+                *live = done;
+            }
+            if !done && stops {
+                break;
+            }
+        }
+        Ok(out)
     }
 
     fn write_in(&self, g: &mut Inner, txn: &Txn, tree: TreeId, key: Key, mode: WriteMode, row: Option<Row>, large: Large) -> PgResult<Write> {
