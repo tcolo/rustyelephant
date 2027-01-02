@@ -1181,3 +1181,161 @@ fn churn_against_a_model() {
         fs::remove_dir_all(&dir).unwrap();
     }
 }
+
+/// Small limits: a transaction is larger than all of them
+fn tight() -> Options {
+    Options { max_pages: 24, sync_commit: false, ..Options::default() }
+}
+
+#[test]
+fn a_transaction_larger_than_memory() {
+    let dir = tmpdir("large");
+    let s = Storage::open(Some(&dir), tight()).unwrap();
+    setup(&s, 710);
+    fill(&s, 710, 0..30000);
+    let old = s.begin();
+    let w = s.begin();
+    for i in 0..30000 {
+        let mode = if i % 3 == 0 { WriteMode::Delete } else { WriteMode::Update };
+        let new = (mode == WriteMode::Update).then(|| row(i, &"n".repeat(90)));
+        assert_eq!(s.write(&w, 710, k(i), mode, new).unwrap(), Write::Done);
+        if i % 5000 == 0 {
+            s.checkpoint().unwrap();
+        }
+    }
+    {
+        let g = s.lock();
+        assert!(g.undo.filed() >= 5, "{} segments in files", g.undo.filed());
+        assert!(g.bt.page_count() < 100, "{} pages in memory", g.bt.page_count());
+    }
+    // everybody sees what he should, from files
+    let seen = s.scan(&old, 710).unwrap();
+    assert!(seen.len() == 30000 && seen.iter().all(|r| matches!(&r.1[1], Datum::Text(t) if t.starts_with('f'))));
+    assert_eq!(s.scan(&w, 710).unwrap().len(), 20000);
+    // a checkpoint has nothing of it, and a second one nothing to do for it
+    s.checkpoint().unwrap();
+    s.checkpoint().unwrap();
+    let blocks = s.lock().bt.trees[&710].file.used.clone();
+    s.checkpoint().unwrap();
+    assert_eq!(s.lock().bt.trees[&710].file.used, blocks);
+    s.commit(w).unwrap();
+    assert_eq!(s.scan(&old, 710).unwrap().len(), 30000);
+    s.commit(old).unwrap();
+    assert_eq!((tuples(&s, 710), s.stats().undo_records), (20000, 0));
+    check_tree(&s, 710);
+    // from the log
+    drop(s);
+    let s = Storage::open(Some(&dir), tight()).unwrap();
+    assert!(s.lock().bt.page_count() < 100);
+    let r = s.begin();
+    let seen = s.scan(&r, 710).unwrap();
+    assert!(seen.len() == 20000 && seen.iter().all(|r| matches!(&r.1[1], Datum::Text(t) if t.starts_with('n'))));
+    s.commit(r).unwrap();
+    // and back
+    let w = s.begin();
+    for i in 0..60000 {
+        s.write(&w, 710, k(i), WriteMode::Delete, None).unwrap();
+        s.write(&w, 710, k(i), WriteMode::Insert, Some(row(i, "again"))).unwrap();
+    }
+    s.abort(w).unwrap();
+    let r = s.begin();
+    assert!(s.scan(&r, 710).unwrap() == seen);
+    s.commit(r).unwrap();
+    assert_eq!(tuples(&s, 710), 20000);
+    check_tree(&s, 710);
+    drop(s);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Several transactions at once, each larger than memory, with savepoints,
+/// old snapshots, checkpoints, no space left now and then, and crashes
+#[test]
+fn large_transactions_against_a_model() {
+    type Rows = BTreeMap<i64, String>;
+    for seed in 1..=5u64 {
+        let dir = tmpdir(&format!("largemodel{seed}"));
+        let mut x = seed * 104729;
+        let mut rnd = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        let mut s = Storage::open(Some(&dir), tight()).unwrap();
+        setup(&s, 711);
+        let mut now: Rows = BTreeMap::new();
+        // (each has keys of its own; what it sees, and what it has changed)
+        let mut running: Vec<Option<(Txn, Rows, Rows)>> = (0..3).map(|_| None).collect();
+        let mine = |who: usize, rows: &Rows| -> Rows { rows.iter().filter(|(i, _)| *i % 3 == who as i64).map(|(i, v)| (*i, v.clone())).collect() };
+        for step in 0..150 {
+            let who = rnd(3) as usize;
+            match rnd(12) {
+                0 => s.checkpoint().unwrap(),
+                1 => {
+                    FAIL_AFTER.set(Some(rnd(20) as u32));
+                    let r = s.checkpoint();
+                    // (a leaf that cannot go stays, and that is no error)
+                    let hit = FAIL_AFTER.take() == Some(u32::MAX);
+                    assert!(hit || r.is_ok());
+                }
+                2 if step % 4 == 0 => {
+                    for (t, ..) in running.iter_mut().filter_map(Option::take) {
+                        std::mem::forget(t);
+                    }
+                    drop(s);
+                    s = Storage::open(Some(&dir), tight()).unwrap();
+                }
+                3 | 4 if running[who].is_some() => {
+                    let (t, seen, own) = running[who].take().unwrap();
+                    assert!(values(&s, &t, 711).into_iter().eq(merged(&seen, &own, who)), "seed {seed}, step {step}");
+                    s.commit(t).unwrap();
+                    now.retain(|i, _| *i % 3 != who as i64);
+                    now.extend(own);
+                }
+                5 if running[who].is_some() => s.abort(running[who].take().unwrap().0).unwrap(),
+                _ => {
+                    let (t, _, own) = running[who].get_or_insert_with(|| (s.begin(), now.clone(), mine(who, &now)));
+                    let (mark, before) = (s.mark(t), own.clone());
+                    let (from, n, kind) = (rnd(6000) as i64, rnd(3000) as i64, rnd(5));
+                    for i in (from..from + n).map(|i| i * 3 + who as i64) {
+                        let (mode, v) = match kind {
+                            0 => (WriteMode::Delete, None),
+                            1 | 2 => (WriteMode::Insert, Some(format!("{step}{}", "i".repeat(rnd(200) as usize)))),
+                            _ => (WriteMode::Update, Some("u".repeat(rnd(300) as usize))),
+                        };
+                        if s.write(t, 711, k(i), mode, v.as_ref().map(|v| row(i, v))).unwrap() == Write::Done {
+                            if let Some(v) = v { own.insert(i, v) } else { own.remove(&i) };
+                        }
+                    }
+                    if rnd(4) == 0 {
+                        s.rollback_to(t, mark).unwrap();
+                        *own = before;
+                    }
+                }
+            }
+            if step % 5 == 0 {
+                check_tree(&s, 711);
+            }
+            for (who, r) in running.iter().enumerate() {
+                if let Some((t, seen, own)) = r {
+                    assert!(values(&s, t, 711).into_iter().eq(merged(seen, own, who)), "seed {seed}, step {step}");
+                }
+            }
+            let r = s.begin();
+            assert!(values(&s, &r, 711).into_iter().eq(now.clone()), "seed {seed}, step {step}");
+            s.commit(r).unwrap();
+            if running.iter().all(Option::is_none) {
+                assert_eq!((tuples(&s, 711), s.stats().undo_records), (now.len(), 0), "seed {seed}, step {step}");
+            }
+        }
+        for (t, ..) in running.into_iter().flatten() {
+            s.abort(t).unwrap();
+        }
+        drop(s);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn merged(seen: &Rows, own: &Rows, who: usize) -> Rows {
+        seen.iter().filter(|(i, _)| *i % 3 != who as i64).chain(own).map(|(i, v)| (*i, v.clone())).collect()
+    }
+}

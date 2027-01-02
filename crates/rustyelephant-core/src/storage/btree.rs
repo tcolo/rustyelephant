@@ -6,6 +6,10 @@
 //! buffer mapping table: storage pages are loaded on demand and the
 //! downlink is swapped to the in-memory page.
 //!
+//! A leaf whose changes are not in an image yet, because their transactions
+//! still run or there was no checkpoint since, can leave the memory, too: it
+//! goes to a temporary file as it is ([`Btrees::swap_out`]).
+//!
 //! On-disk page format (8 KB, little endian):
 //!   0  magic u32 "OREL"   4 flags u16 (LEAF=4)   6 level u16
 //!   8  nitems u16         10 reserved u16        12 checkpoint number u32
@@ -21,11 +25,12 @@ use crate::catalog::Row;
 use crate::error::{PgError, PgResult};
 use crate::platform::FileExt;
 use crate::gist::{self, Union};
+use crate::spill::Scratch;
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
 pub const BLCKSZ: usize = 8192;
 const PAGE_HEADER: usize = 16;
@@ -56,6 +61,8 @@ pub type UndoLoc = u64;
 pub enum Downlink {
     Mem(PageId),
     Disk(BlockNo),
+    /// a leaf with changes, in the temporary file
+    Swap(usize),
 }
 
 /// Leaf tuple header (BTreeLeafTuphdr): writer transaction, deleted flag,
@@ -115,13 +122,23 @@ pub struct Page {
     pub block: Option<BlockNo>,
     /// modified since that image was written
     pub dirty: bool,
+    /// the transactions that were running then and have changed it: once one
+    /// of them has ended, the image is not right any more
+    pub pending: Vec<Oxid>,
+    /// somebody has used it since sweep() came by
+    hot: AtomicBool,
     /// what size() found, until something may change
     filled: AtomicUsize,
 }
 
 impl Page {
     fn new(body: Body, block: Option<BlockNo>) -> Page {
-        Page { body, block, dirty: block.is_none(), filled: AtomicUsize::new(UNKNOWN) }
+        Page { body, block, dirty: block.is_none(), pending: vec![], hot: AtomicBool::new(true), filled: AtomicUsize::new(UNKNOWN) }
+    }
+    fn touch(&self) {
+        if !self.hot.load(Relaxed) {
+            self.hot.store(true, Relaxed);
+        }
     }
     fn size(&self) -> usize {
         let n = self.filled.load(Relaxed);
@@ -166,6 +183,79 @@ pub struct Tree {
     pub file: TreeFile,
 }
 
+/// A leaf in the temporary file, and what is known of it without reading it
+#[derive(Debug)]
+struct Swapped {
+    at: u64,
+    len: u32,
+    block: Option<BlockNo>,
+    dirty: bool,
+    pending: Vec<Oxid>,
+}
+
+/// The temporary file of leaves, in pieces of SWAP_UNIT << class bytes
+#[derive(Debug, Default)]
+struct SwapFile {
+    file: Option<Scratch>,
+    end: u64,
+    slots: Vec<Option<Swapped>>,
+    free_slots: Vec<usize>,
+    /// by class
+    free: Vec<Vec<u64>>,
+}
+
+const SWAP_UNIT: usize = 4096;
+
+impl SwapFile {
+    fn class(len: usize) -> usize {
+        len.div_ceil(SWAP_UNIT).next_power_of_two().trailing_zeros() as usize
+    }
+
+    fn put(&mut self, data: &[u8], block: Option<BlockNo>, dirty: bool, pending: Vec<Oxid>) -> PgResult<usize> {
+        if self.file.is_none() {
+            self.file = Some(Scratch::create()?);
+        }
+        let class = Self::class(data.len());
+        if self.free.len() <= class {
+            self.free.resize(class + 1, vec![]);
+        }
+        let at = self.free[class].last().copied().unwrap_or(self.end);
+        self.file.as_ref().expect("just made").write_at(data, at)?;
+        if self.free[class].pop().is_none() {
+            self.end += (SWAP_UNIT << class) as u64;
+        }
+        let s = Some(Swapped { at, len: data.len() as u32, block, dirty, pending });
+        Ok(match self.free_slots.pop() {
+            Some(i) => {
+                self.slots[i] = s;
+                i
+            }
+            None => {
+                self.slots.push(s);
+                self.slots.len() - 1
+            }
+        })
+    }
+
+    fn read(&self, slot: usize) -> PgResult<Vec<u8>> {
+        let s = self.slots[slot].as_ref().expect("a leaf is there");
+        let mut b = vec![0; s.len as usize];
+        self.file.as_ref().expect("a leaf is there").read_at(&mut b, s.at)?;
+        Ok(b)
+    }
+
+    fn take(&mut self, slot: usize) -> Swapped {
+        let s = self.slots[slot].take().expect("a leaf is there");
+        self.free[Self::class(s.len as usize)].push(s.at);
+        self.free_slots.push(slot);
+        if self.free_slots.len() == self.slots.len() {
+            // (nothing is left: its space goes back)
+            *self = SwapFile::default();
+        }
+        s
+    }
+}
+
 /// Result of looking a key up in a leaf.
 pub struct Located {
     /// the pages above it, and which child of each
@@ -182,6 +272,9 @@ pub struct Btrees {
     pub dir: Option<PathBuf>,
     /// what is below each child of an inner page of a GiST index
     unions: HashMap<PageId, Vec<Option<Vec<Union>>>>,
+    swap: SwapFile,
+    /// where sweep() goes on
+    hand: usize,
     /// pages loaded from storage (statistics)
     pub loads: u64,
     /// the page to split got its last tuple: only that goes to a new page
@@ -509,15 +602,18 @@ impl Walk for Shared<'_> {
     fn root_page(&mut self, tree: TreeId) -> PgResult<PageId> {
         match self.0.trees[&tree].root {
             Downlink::Mem(p) => Ok(p),
-            Downlink::Disk(_) => Err(absent()),
+            _ => Err(absent()),
         }
     }
 
     fn child(&mut self, _tree: TreeId, parent: PageId, idx: usize) -> PgResult<PageId> {
         match &self.0.page(parent).body {
             Body::Inner { children, .. } => match children[idx] {
-                Downlink::Mem(p) => Ok(p),
-                Downlink::Disk(_) => Err(absent()),
+                Downlink::Mem(p) => {
+                    self.0.page(p).touch();
+                    Ok(p)
+                }
+                _ => Err(absent()),
             },
             Body::Leaf(_) => unreachable!(),
         }
@@ -537,8 +633,8 @@ impl Walk for Btrees {
     fn root_page(&mut self, tree: TreeId) -> PgResult<PageId> {
         match self.trees[&tree].root {
             Downlink::Mem(p) => Ok(p),
-            Downlink::Disk(b) => {
-                let p = self.load(tree, b)?;
+            dl => {
+                let p = self.load(tree, dl)?;
                 self.trees.get_mut(&tree).unwrap().root = Downlink::Mem(p);
                 Ok(p)
             }
@@ -552,9 +648,12 @@ impl Walk for Btrees {
             Body::Leaf(_) => unreachable!(),
         };
         match dl {
-            Downlink::Mem(p) => Ok(p),
-            Downlink::Disk(b) => {
-                let p = self.load(tree, b)?;
+            Downlink::Mem(p) => {
+                self.page(p).touch();
+                Ok(p)
+            }
+            dl => {
+                let p = self.load(tree, dl)?;
                 if let Body::Inner { children, .. } = &mut self.page_mut(parent).body {
                     children[idx] = Downlink::Mem(p);
                 }
@@ -664,6 +763,9 @@ impl Btrees {
         let tree = self.trees.remove(&id)?;
         let mut stack = vec![tree.root];
         while let Some(dl) = stack.pop() {
+            if let Downlink::Swap(s) = dl {
+                self.swap.take(s);
+            }
             if let Downlink::Mem(pid) = dl {
                 if let Body::Inner { children, .. } = &self.page(pid).body {
                     stack.extend(children.iter().copied());
@@ -682,7 +784,20 @@ impl Btrees {
     // Page I/O
     // ------------------------------------------------------------------
 
-    fn load(&mut self, tree: TreeId, block: BlockNo) -> PgResult<PageId> {
+    fn load(&mut self, tree: TreeId, from: Downlink) -> PgResult<PageId> {
+        crate::memory::not_mine(0, || self.load_page(tree, from))
+    }
+
+    fn load_page(&mut self, tree: TreeId, from: Downlink) -> PgResult<PageId> {
+        let block = match from {
+            Downlink::Mem(p) => return Ok(p),
+            Downlink::Disk(b) => b,
+            Downlink::Swap(s) => {
+                let items = swapped_leaf(&self.swap.read(s)?).ok_or_else(|| corrupt("a leaf in a temporary file"))?;
+                let s = self.swap.take(s);
+                return Ok(self.alloc_page(Page { dirty: s.dirty, pending: s.pending, ..Page::new(Body::Leaf(items), s.block) }));
+            }
+        };
         let t = self.trees.get(&tree).expect("tree");
         let f = t.file.file.as_ref().ok_or_else(|| corrupt("tree has no storage file"))?;
         let mut buf = vec![0u8; BLCKSZ];
@@ -818,10 +933,110 @@ impl Btrees {
         Ok(false)
     }
 
-    /// The leaf of a key, if that is in memory, with the way to it
-    pub fn find_leaf(&self, tree: TreeId, key: &[crate::types::Datum]) -> Option<(Vec<(PageId, usize)>, PageId)> {
-        self.trees.get(&tree)?;
-        Shared(self).descend(tree, key).ok()
+    /// The leaf of a key, with the way to it, unless it is as its block has
+    /// it
+    pub fn changed_leaf(&mut self, tree: TreeId, key: &[crate::types::Datum]) -> Option<(Vec<(PageId, usize)>, PageId)> {
+        let mut path = Vec::new();
+        let mut dl = self.trees.get(&tree)?.root;
+        loop {
+            let pid = match (dl, path.last()) {
+                (Downlink::Mem(p), _) => p,
+                (Downlink::Swap(_), Some(&(parent, idx))) => self.child(tree, parent, idx).ok()?,
+                (Downlink::Swap(_), None) => self.root_page(tree).ok()?,
+                (Downlink::Disk(_), _) => return None,
+            };
+            let Body::Inner { keys, children, .. } = &self.page(pid).body else { return Some((path, pid)) };
+            let idx = keys.partition_point(|k| cmp_keys(k, key) != Ordering::Greater);
+            dl = children[idx];
+            path.push((pid, idx));
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Making room
+    // ------------------------------------------------------------------
+
+    /// The block that a leaf in the temporary file has, if the next image
+    /// can have the same. `runs`: does a transaction still run?
+    pub fn swapped_block(&self, slot: usize, runs: &dyn Fn(Oxid) -> bool) -> Option<BlockNo> {
+        let s = self.swap.slots[slot].as_ref().expect("a leaf is there");
+        s.block.filter(|_| !s.dirty && s.pending.iter().all(|x| runs(*x)))
+    }
+
+    /// A leaf goes to the temporary file, as it is
+    pub fn swap_out(&mut self, parent: PageId, idx: usize) -> PgResult<()> {
+        let Body::Inner { children, .. } = &self.page(parent).body else { unreachable!() };
+        let Downlink::Mem(pid) = children[idx] else { return Ok(()) };
+        let p = self.page(pid);
+        let Body::Leaf(items) = &p.body else { return Ok(()) };
+        let data = swapped_image(items);
+        let (block, dirty, pending) = (p.block, p.dirty, p.pending.clone());
+        #[cfg(test)]
+        super::may_write()?;
+        let slot = self.swap.put(&data, block, dirty, pending)?;
+        self.let_go(parent, idx, Downlink::Swap(slot));
+        Ok(())
+    }
+
+    /// Get about `want` leaves out of the memory that nobody has used for a
+    /// while: the second time sweep() finds them like that. `settled`: is
+    /// this version the one that everybody sees? Returns how many went
+    pub fn sweep(&mut self, want: usize, settled: &dyn Fn(&LeafTuple) -> bool) -> PgResult<usize> {
+        let (mut leaves, mut inner) = (vec![], vec![]);
+        let mut roots: Vec<(TreeId, Downlink)> = self.trees.values().map(|t| (t.id, t.root)).collect();
+        roots.sort_unstable_by_key(|t| t.0);
+        let mut stack = vec![];
+        for (_, root) in roots {
+            stack.extend(if let Downlink::Mem(p) = root { Some(p) } else { None });
+            while let Some(pid) = stack.pop() {
+                let Body::Inner { level, children, .. } = &self.page(pid).body else { continue };
+                for (i, c) in children.iter().enumerate() {
+                    if let Downlink::Mem(c) = c {
+                        if *level == 1 {
+                            leaves.push((pid, i, *c));
+                        } else {
+                            stack.push(*c);
+                            inner.push((pid, i, *c));
+                        }
+                    }
+                }
+            }
+        }
+        let mut gone = 0;
+        let n = leaves.len();
+        let mut left = vec![true; n];
+        for k in 0..n * 2 {
+            if gone >= want {
+                break;
+            }
+            let at = (self.hand + k) % n;
+            let (parent, idx, pid) = leaves[at];
+            if !left[at] || self.page(pid).hot.swap(false, Relaxed) {
+                continue;
+            }
+            let p = self.page(pid);
+            match p.block {
+                Some(b) if !p.dirty && p.pending.is_empty() && matches!(&p.body, Body::Leaf(items) if items.iter().all(settled)) => self.evict_child(parent, idx, b),
+                _ => self.swap_out(parent, idx)?,
+            }
+            left[at] = false;
+            gone += 1;
+            if gone >= want {
+                self.hand = at + 1;
+            }
+        }
+        // (from the bottom up: those above may have nothing in memory then)
+        for (parent, idx, pid) in inner.into_iter().rev() {
+            let p = self.page(pid);
+            if let Some(b) = p.block
+                && !p.dirty
+                && matches!(&p.body, Body::Inner { children, .. } if children.iter().all(|c| matches!(c, Downlink::Disk(_))))
+            {
+                self.evict_child(parent, idx, b);
+                gone += 1;
+            }
+        }
+        Ok(gone)
     }
 
     /// The keys between which a page has its own: from the first one on, and
@@ -1130,16 +1345,7 @@ impl Btrees {
     pub fn write_new(&mut self, tree: TreeId, data: &[u8]) -> PgResult<BlockNo> {
         let b = self.alloc_block(tree);
         #[cfg(test)]
-        let r = super::FAIL_AFTER.with(|f| match f.get() {
-            Some(0 | u32::MAX) => {
-                f.set(Some(u32::MAX));
-                Err(corrupt("no space left"))
-            }
-            n => {
-                f.set(n.map(|n| n - 1));
-                self.write_block(tree, b, data)
-            }
-        });
+        let r = super::may_write().and_then(|()| self.write_block(tree, b, data));
         #[cfg(not(test))]
         let r = self.write_block(tree, b, data);
         if let Err(e) = r {
@@ -1152,8 +1358,12 @@ impl Btrees {
 
     /// Replace child `idx` of an inner page by its storage block (eviction).
     pub fn evict_child(&mut self, parent: PageId, idx: usize, block: BlockNo) {
+        self.let_go(parent, idx, Downlink::Disk(block));
+    }
+
+    fn let_go(&mut self, parent: PageId, idx: usize, to: Downlink) {
         let old = if let Body::Inner { children, .. } = &mut self.page_mut(parent).body {
-            std::mem::replace(&mut children[idx], Downlink::Disk(block))
+            std::mem::replace(&mut children[idx], to)
         } else {
             unreachable!()
         };
@@ -1192,6 +1402,31 @@ pub fn serialize_inner(level: u16, keys: &[Key], blocks: &[BlockNo], ckpt: u32) 
         codec::put_u32(&mut b, *c);
     }
     finish_page(b)
+}
+
+/// A leaf with all that it has in memory
+fn swapped_image(items: &[LeafTuple]) -> Vec<u8> {
+    let mut b = Vec::with_capacity(BLCKSZ * 2);
+    codec::put_u32(&mut b, items.len() as u32);
+    for t in items {
+        codec::put_u64(&mut b, t.hdr.xact);
+        codec::put_u64(&mut b, t.hdr.undo);
+        codec::put_u32(&mut b, t.reserve);
+        b.push(t.hdr.deleted as u8);
+        codec::encode_row(&mut b, &t.key);
+        codec::encode_row(&mut b, &t.row);
+    }
+    b
+}
+
+fn swapped_leaf(b: &[u8]) -> Option<Vec<LeafTuple>> {
+    let mut r = Reader::new(b);
+    (0..r.u32()?)
+        .map(|_| {
+            let (xact, undo, reserve, deleted) = (r.u64()?, r.u64()?, r.u32()?, r.u8()? != 0);
+            Some(LeafTuple { key: codec::decode_row(&mut r)?, hdr: TupleHdr { xact, deleted, undo }, row: codec::decode_row(&mut r)?, reserve })
+        })
+        .collect()
 }
 
 fn finish_page(mut b: Vec<u8>) -> Vec<u8> {

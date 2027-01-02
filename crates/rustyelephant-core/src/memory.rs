@@ -106,6 +106,30 @@ pub fn give_away(bytes: isize) {
     THREAD.with(|t| t.used.set(t.used.get() - bytes));
 }
 
+/// Run something that allocates and frees for the storage: what that holds on
+/// to is not the statement's, and who frees it is another thread, maybe. It
+/// has limits of its own. `given`: bytes of the statement that it takes over
+pub fn not_mine<T>(given: isize, f: impl FnOnce() -> T) -> T {
+    let before = used();
+    let r = f();
+    give_away(used() - before + given);
+    r
+}
+
+/// About what the values of a row take, as the allocator counts it
+pub fn of_row(row: &[crate::types::Datum]) -> isize {
+    use crate::types::Datum;
+    let value = |d: &Datum| match d {
+        Datum::Null | Datum::Bool(_) | Datum::Int2(_) | Datum::Int4(_) | Datum::Int8(_) => 0,
+        Datum::Text(s) => chunk(s.len()),
+        d => {
+            let n = crate::storage::codec::encoded_len(std::slice::from_ref(d));
+            if n > 32 { chunk(n) } else { 0 }
+        }
+    };
+    chunk(size_of_val(row)) + row.iter().map(value).sum::<isize>()
+}
+
 pub fn server_limit() -> usize {
     SERVER_LIMIT.load(Ordering::Relaxed) as usize
 }

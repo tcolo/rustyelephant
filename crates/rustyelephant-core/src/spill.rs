@@ -100,17 +100,22 @@ const BUFFER: usize = 1 << 16;
 /// how much of each of many files is read at a time
 const CHUNK: usize = 8192;
 
+fn create_file() -> PgResult<(File, PathBuf)> {
+    let dir = DIRECTORY.get().cloned().unwrap_or_else(crate::platform::temp_dir);
+    let path = dir.join(format!("pgsql_tmp{}.{}", crate::platform::pid(), NEXT.fetch_add(1, Atomic::Relaxed)));
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let file = o.open(&path).or_else(|_| std::fs::create_dir_all(&dir).and_then(|()| o.open(&path))).map_err(|e| failed("create", e))?;
+    #[cfg(unix)]
+    std::fs::remove_file(&path).map_err(|e| failed("unlink", e))?;
+    Ok((file, path))
+}
+
 impl TempFile {
     fn create() -> PgResult<TempFile> {
-        let dir = DIRECTORY.get().cloned().unwrap_or_else(crate::platform::temp_dir);
-        let path = dir.join(format!("pgsql_tmp{}.{}", crate::platform::pid(), NEXT.fetch_add(1, Atomic::Relaxed)));
-        let mut o = std::fs::OpenOptions::new();
-        o.read(true).write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-        let file = o.open(&path).or_else(|_| std::fs::create_dir_all(&dir).and_then(|()| o.open(&path))).map_err(|e| failed("create", e))?;
-        #[cfg(unix)]
-        std::fs::remove_file(&path).map_err(|e| failed("unlink", e))?;
+        let (file, path) = create_file()?;
         Ok(TempFile { file, buf: Vec::new(), written: 0, used: USED.with(|u| u.borrow().clone()), path })
     }
 
@@ -149,6 +154,42 @@ impl Drop for TempFile {
         self.used.fetch_sub(self.written, Atomic::Relaxed);
         crate::stats::temp_file(self.written);
         #[cfg(not(unix))]
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// A temporary file of the storage: what it holds belongs to no statement,
+/// so no limit counts it
+pub struct Scratch {
+    file: File,
+    #[cfg_attr(unix, allow(dead_code))]
+    path: PathBuf,
+}
+
+impl Scratch {
+    pub fn create() -> PgResult<Scratch> {
+        let (file, path) = create_file()?;
+        Ok(Scratch { file, path })
+    }
+
+    pub fn write_at(&self, buf: &[u8], at: u64) -> PgResult<()> {
+        crate::platform::FileExt::write_all_at(&self.file, buf, at).map_err(|e| failed("write to", e))
+    }
+
+    pub fn read_at(&self, buf: &mut [u8], at: u64) -> PgResult<()> {
+        crate::platform::FileExt::read_exact_at(&self.file, buf, at).map_err(|e| failed("read from", e))
+    }
+}
+
+impl std::fmt::Debug for Scratch {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "Scratch({:?})", self.path)
+    }
+}
+
+#[cfg(not(unix))]
+impl Drop for Scratch {
+    fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
     }
 }

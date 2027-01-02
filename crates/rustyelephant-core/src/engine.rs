@@ -2651,6 +2651,44 @@ fn rows_by_index(storage: &Storage, txn: &Txn, cat: &Catalog, t: &Table, index: 
     rows_by_index_ranges(storage, txn, cat, t, index, std::slice::from_ref(range), keep)
 }
 
+/// The same, one row after the other, without all of them in memory
+#[allow(clippy::too_many_arguments)]
+fn each_by_index(storage: &Storage, txn: &Txn, cat: &Catalog, t: &Table, index: &str, mut range: KeyRange, f: &mut dyn FnMut(Vec<Datum>, Row) -> PgResult<()>) -> PgResult<()> {
+    let idx = t.indexes.iter().find(|i| i.name == index);
+    if idx.is_some_and(|i| i.method() != crate::opclasscmds::BTREE) {
+        let rows = rows_by_index(storage, txn, cat, t, index, &range, None)?;
+        crate::stats::by_index(index_oid(t, index), rows.len());
+        return rows.into_iter().try_for_each(|(k, r)| f(k, r));
+    }
+    let mut n = 0;
+    loop {
+        let (found, last) = storage.scan_some(txn, idx.map_or(t.oid, |i| i.oid), &range, false, 5000, None)?;
+        match idx {
+            None => {
+                n += found.len();
+                found.into_iter().try_for_each(|(k, r)| f(k, r))?;
+            }
+            Some(i) => {
+                // (those of a piece in the table's order)
+                let mut keys: Vec<KeyVec> = found.into_iter().map(|(mut e, _)| KeyVec(e.split_off(i.columns.len()))).collect();
+                keys.sort();
+                for KeyVec(k) in keys {
+                    if let Some(r) = storage.get_some(txn, t.oid, &k, None)? {
+                        n += 1;
+                        f(k, r)?;
+                    }
+                }
+            }
+        }
+        match last {
+            Some(k) => range = after(&range, k, false),
+            None => break,
+        }
+    }
+    crate::stats::by_index(index_oid(t, index), n);
+    Ok(())
+}
+
 /// All rows of a table in the order of a btree index
 fn rows_in_order(storage: &Storage, txn: &Txn, t: &Table, index: &str) -> PgResult<Vec<(Vec<Datum>, Row)>> {
     let Some(idx) = t.indexes.iter().find(|i| i.name == index) else { return storage.scan(txn, t.oid) };
@@ -7344,13 +7382,18 @@ impl Found {
     }
 }
 
+/// Has another part of the statement changed this row?
+fn changed_before(storage: &Storage, txn: &Txn, t: &Table, key: &[Datum]) -> PgResult<bool> {
+    Ok(storage.hidden_change(txn, t.oid, key)?.is_some() && !storage.called_change(txn, t.oid, key)?)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn find_rows(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, rel: &TargetRel, target: &Target, alias: Option<&str>, with: &Option<WithClause>, from: &[FromItem], w: &Option<Expr>, params: &[Datum], param_types: &[Option<DataType>], ps: &Settings) -> PgResult<Found> {
     let mut b = dml_binder(cat, info, param_types, with)?;
     // a row that another part of the statement (a WITH query) has changed
     // stays as that left it (TM_SelfModified)
     // (one that a function has changed is an error when it is written)
-    let changed = |key: &[Datum]| Ok::<_, PgError>(!target.instead && storage.hidden_change(txn, target.table.oid, key)?.is_some() && !storage.called_change(txn, target.table.oid, key)?);
+    let changed = |key: &[Datum]| Ok::<_, PgError>(!target.instead && changed_before(storage, txn, target.table, key)?);
     if from.is_empty() {
         let mut rows = Vec::new();
         for (k, r) in matching_rows(storage, txn, cat, info, rel, target, alias, w, params, &mut b, ps)? {
@@ -7437,9 +7480,40 @@ fn target_qual(b: &mut Binder, rel: &TargetRel, target: &Target, alias: Option<&
     Ok(quals.into_iter().reduce(|a, b| BExpr::And(Box::new(a), Box::new(b))))
 }
 
+/// Can an UPDATE or DELETE write its rows in batches, and forget them? Not if
+/// a trigger, a foreign key, a deferrable constraint or RETURNING looks at
+/// them again. (All are found before the first one is written, in any case)
+fn forgets_rows(cat: &Catalog, target: &Target, fire: &Option<Firing>, with: &Option<WithClause>, from: &[FromItem], returning: bool) -> bool {
+    let t = target.table;
+    fire.is_none() && !t.checks_later() && !returning && with.is_none() && from.is_empty() && !target.instead && target.rows.is_none() && target.family.is_none() && cat.referencing_rows(t).is_empty()
+}
+
+/// Does an UPDATE of these columns leave alone what has to be unique? If
+/// not, the result has to be unique as a whole, and not after each batch
+fn keys_stay(t: &Table, updated: &[usize]) -> bool {
+    let stays = |c: &usize| *c != crate::catalog::EXPR && !updated.contains(c) && t.columns[*c].generated.is_none();
+    t.unique.iter().all(|u| !u.exclude && u.more.as_ref().is_none_or(|m| !m.period) && u.columns.iter().all(stays))
+        && t.indexes.iter().filter(|i| i.unique).all(|i| i.columns.iter().all(stays) && i.more.as_ref().is_none_or(|m| m.pred.is_none()))
+}
+
+/// So many leaf pages of a table are read at once for UPDATE and DELETE;
+/// larger ones in pieces
+const AT_ONCE: usize = 100;
+
 /// Rows of the table matching WHERE, with their tree keys.
 #[allow(clippy::too_many_arguments)]
-fn matching_rows(
+fn matching_rows(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, rel: &TargetRel, target: &Target, alias: Option<&str>, w: &Option<Expr>, params: &[Datum], b: &mut Binder, ps: &Settings) -> PgResult<Vec<(Vec<Datum>, Row)>> {
+    let mut out = Vec::new();
+    each_match(storage, txn, cat, info, rel, target, alias, w, params, b, ps, &mut |k, r| {
+        out.push((k, r));
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// The same, one after the other
+#[allow(clippy::too_many_arguments)]
+fn each_match(
     storage: &Storage,
     txn: &Txn,
     cat: &Catalog,
@@ -7451,21 +7525,53 @@ fn matching_rows(
     params: &[Datum],
     b: &mut Binder,
     ps: &Settings,
-) -> PgResult<Vec<(Vec<Datum>, Row)>> {
+    f: &mut dyn FnMut(Vec<Datum>, Row) -> PgResult<()>,
+) -> PgResult<()> {
     let t = target.table;
-    let all = || match &target.rows {
-        Some(r) => Ok(r.clone()),
-        None => storage.scan(txn, t.oid).inspect(|r| crate::stats::scanned(t.oid, r.len())),
+    let all = |f: &mut dyn FnMut(Vec<Datum>, Row) -> PgResult<()>| -> PgResult<()> {
+        if let Some(r) = &target.rows {
+            return r.iter().cloned().try_for_each(|(k, r)| f(k, r));
+        }
+        if storage.leaves(t.oid).1 <= AT_ONCE {
+            let rows = storage.scan(txn, t.oid)?;
+            crate::stats::scanned(t.oid, rows.len());
+            return rows.into_iter().try_for_each(|(k, r)| f(k, r));
+        }
+        let (mut range, mut n) = (crate::storage::KeyRange::default(), 0);
+        loop {
+            let (rows, last) = storage.scan_some(txn, t.oid, &range, false, 5000, None)?;
+            n += rows.len();
+            rows.into_iter().try_for_each(|(k, r)| f(k, r))?;
+            match last {
+                Some(k) => range.lo = Some((k, false)),
+                None => break,
+            }
+        }
+        crate::stats::scanned(t.oid, n);
+        Ok(())
     };
-    let Some(q) = target_qual(b, rel, target, alias, w)? else { return all() };
+    let Some(q) = target_qual(b, rel, target, alias, w)? else { return all(f) };
     let q = optimizer::scan_qual(q, cat, ps);
     let src = TxnRows { storage, txn, catalog: cat };
     let ctx = ExecCtx::new(cat, &src, params, info);
     // UPDATE/DELETE ... WHERE <indexed columns>: visit only the matching key ranges
     let choice = optimizer::best_index(cat, t, &q, ps);
+    let mut fits = |k: Vec<Datum>, r: Row| -> PgResult<()> {
+        if let [k] = k.as_slice() {
+            ctx.ctid.replace(k.clone());
+        }
+        if crate::exec::holds(&q, &r, &ctx, None)? { f(k, r) } else { Ok(()) }
+    };
     let rows = match choice {
-        None => all()?,
+        None => return all(&mut fits),
         Some(ch) => {
+            if let ([r], None) = (&ch.ranges[..], &ch.tree)
+                && storage.leaves(t.oid).1 > AT_ONCE
+            {
+                // (the same, in pieces)
+                let Some(kr) = crate::exec::eval_range(r, &ctx, None)? else { return Ok(()) };
+                return each_by_index(storage, txn, cat, t, &ch.index, kr, &mut fits);
+            }
             let mut seen = BTreeSet::new();
             let mut out = Vec::new();
             if let Some(tree) = &ch.tree {
@@ -7486,16 +7592,7 @@ fn matching_rows(
             out
         }
     };
-    let mut out = Vec::new();
-    for (k, r) in rows {
-        if let [k] = k.as_slice() {
-            ctx.ctid.replace(k.clone());
-        }
-        if crate::exec::holds(&q, &r, &ctx, None)? {
-            out.push((k, r));
-        }
-    }
-    Ok(out)
+    rows.into_iter().try_for_each(|(k, r)| fits(k, r))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7519,7 +7616,12 @@ fn update(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, u: &U
         crate::publication::check_identity(cat, t, true)?;
     }
     let (places, family_width) = if family { family_rows(true, storage, txn, cat, info, &rel, &target, u.alias.as_deref(), &u.with, &u.from, &u.where_clause, params, param_types, ps)? } else { (vec![], 0) };
-    let found = if family { Found { rows: vec![], list: vec![], list_width: family_width } } else { find_rows(storage, txn, cat, info, &rel, &target, u.alias.as_deref(), &u.with, &u.from, &u.where_clause, params, param_types, ps)? };
+    let forgets = forgets_rows(cat, &target, &fire, &u.with, &u.from, !u.returning.is_empty()) && keys_stay(t, &updated);
+    if forgets {
+        // (errors in WHERE come first)
+        target_qual(&mut dml_binder(cat, info, param_types, &u.with)?, &rel, &target, u.alias.as_deref(), &u.where_clause)?;
+    }
+    let found = if family || forgets { Found { rows: vec![], list: vec![], list_width: family_width } } else { find_rows(storage, txn, cat, info, &rel, &target, u.alias.as_deref(), &u.with, &u.from, &u.where_clause, params, param_types, ps)? };
     let targets = &found.rows;
     let mut b = dml_binder(cat, info, param_types, &u.with)?;
     rel.push_scope(&mut b, u.alias.as_deref());
@@ -7592,6 +7694,51 @@ fn update(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, u: &U
         return returned_rows(returned?, &written, format!("UPDATE {n}"));
     }
     let checks = crate::ri::compile_checks(cat, info, t)?;
+    if forgets {
+        // all rows, before the first one is written: what they were, what
+        // they become, and their keys
+        let mut out = crate::spill::Store::new(ctx.memory().0);
+        let width = t.columns.len();
+        let mut b = dml_binder(cat, info, param_types, &u.with)?;
+        each_match(storage, txn, cat, info, &rel, &target, u.alias.as_deref(), &u.where_clause, params, &mut b, ps, &mut |key, mut old| {
+            if changed_before(storage, txn, t, &key)? {
+                return Ok(());
+            }
+            let mut row = old.clone();
+            for (ci, e) in &assigns {
+                row[*ci] = match e {
+                    SetTo::Expr(e) => eval(e, &old, &ctx, None)?,
+                    SetTo::Default => eval_default(&src, cat, t, *ci, info)?,
+                };
+            }
+            checks.compute(&mut row, &ctx)?;
+            crate::policy::run_checks(&target.policies, t, &row, &ctx)?;
+            check_not_null(t, &row)?;
+            checks.complete(t, &mut row, &ctx)?;
+            target.check_new_row(&row, &ctx)?;
+            old.append(&mut row);
+            old.extend(key);
+            out.push(old)
+        })?;
+        let (mut rows, mut n) = (out.into_reader()?, 0);
+        loop {
+            let mut batch = Vec::new();
+            while batch.len() < BUFFERED
+                && let Some(mut old) = rows.next()?
+            {
+                let key = old.split_off(2 * width);
+                let new = old.split_off(width);
+                batch.push((key, old, new));
+            }
+            if batch.is_empty() {
+                break;
+            }
+            n += write_update(storage, txn, (cat, info), t, &batch, &mut Vec::new())?.len();
+        }
+        after_statement(&mut RiCtx::new(storage, txn, cat, info, ri), t, Batch { table: t.name.clone(), events: vec![], ops: vec![Op::Update], updated, statement: false })?;
+        storage.hide_as_before(txn, hidden);
+        return Ok(ExecResult::command(format!("UPDATE {n}")));
+    }
     let mut changes: Vec<(Vec<Datum>, Row)> = Vec::new();
     for (n, (key, old)) in targets.iter().enumerate() {
         let mut row = old.clone();
@@ -8031,6 +8178,36 @@ fn delete(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, d: &D
     }
     if !target.instead {
         crate::publication::check_identity(cat, t, false)?;
+    }
+    if forgets_rows(cat, &target, &fire, &d.with, &d.using, !d.returning.is_empty()) {
+        let src = TxnRows { storage, txn, catalog: cat };
+        let mut out = crate::spill::Store::new(ExecCtx::new(cat, &src, params, info).memory().0);
+        let width = t.columns.len();
+        let mut b = dml_binder(cat, info, param_types, &d.with)?;
+        each_match(storage, txn, cat, info, &rel, &target, d.alias.as_deref(), &d.where_clause, params, &mut b, ps, &mut |key, mut row| {
+            if changed_before(storage, txn, t, &key)? {
+                return Ok(());
+            }
+            row.extend(key);
+            out.push(row)
+        })?;
+        let (mut rows, mut n) = (out.into_reader()?, 0);
+        loop {
+            let mut batch = Vec::new();
+            while batch.len() < BUFFERED
+                && let Some(mut row) = rows.next()?
+            {
+                let key = row.split_off(width);
+                batch.push((key, row));
+            }
+            if batch.is_empty() {
+                break;
+            }
+            n += write_delete(storage, txn, (cat, info), t, batch, &mut Vec::new())?.len();
+        }
+        after_statement(&mut RiCtx::new(storage, txn, cat, info, ri), t, Batch { table: t.name.clone(), events: vec![], ops: vec![Op::Delete], updated: vec![], statement: false })?;
+        storage.hide_as_before(txn, hidden);
+        return Ok(ExecResult::command(format!("DELETE {n}")));
     }
     let found = find_rows(storage, txn, cat, info, &rel, &target, d.alias.as_deref(), &d.with, &d.using, &d.where_clause, params, param_types, ps)?;
     let old_rows: Vec<Row> = if d.returning.is_empty() { vec![] } else { found.rows.iter().enumerate().map(|(i, (_, r))| found.joined(i, r.clone())).collect() };
