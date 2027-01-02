@@ -457,7 +457,7 @@ Not yet, or different:
 - **`SET CONSTRAINTS`** in functions.
 - **Assignment** to a slice (`a[1:2]`).
 - **`FOR` over a query** and the cursors of PL/pgSQL read all rows before the first one is used, so a loop over a very large result needs memory for it.
-- **`WHERE CURRENT OF`** and COPY to or from files.
+- **COPY** to or from files.
 - **Immutable functions** in PL/pgSQL are not evaluated in planning.
 - **A function that waits for a locked row** in READ COMMITTED (called by a query, or in a transaction block) runs again from the start of the client's statement, with what it did undone; its notices are sent once.
 - `refcursor` values are described as `text`. `plpgsql.extra_warnings` and `extra_errors` have no effect. PL/pgSQL's reserved words are accepted as field names.
@@ -544,7 +544,9 @@ Different from PostgreSQL:
 
 - **A cursor** locks all its rows when it is opened, not as they are fetched.
 - **Memory:** each locked row takes some memory until the transaction ends.
-- **`WHERE CURRENT OF`** does not exist yet.
+- **`UPDATE` and `DELETE ... WHERE CURRENT OF`** change the row that a cursor is at: one of `DECLARE`, or a variable of PL/pgSQL, also in a loop over the cursor.
+  - It works with `FOR UPDATE` and without it, for tables with partitions or children, and when the row has changed since, as in PostgreSQL. What PostgreSQL refuses (groups, sorts, views, cursors from earlier transactions) gives its errors.
+  - If the primary key of the row was changed by another statement than one with `WHERE CURRENT OF`, the cursor does not find the row any more.
 
 ## Roles and permissions
 
@@ -676,7 +678,7 @@ Different from PostgreSQL:
 
 ## Transaction isolation
 
-- **READ COMMITTED**, the default: every statement sees what is committed when it starts, table definitions included. A statement that meets a row changed or locked by another transaction waits for it, then runs again from its start with a new snapshot; what the transaction did before stays. Deferred constraints are checked against the latest state at COMMIT. READ UNCOMMITTED is the same, as in PostgreSQL.
+- **READ COMMITTED**, the default: every statement sees what is committed when it starts, table definitions included. A statement that meets a row locked by another transaction waits for it; for what it does with a row that has changed, see below. Deferred constraints are checked against the latest state at COMMIT. READ UNCOMMITTED is the same, as in PostgreSQL.
 - **REPEATABLE READ:** one snapshot, taken by the first query. Writing a row that changed since is error 40001.
 - **SERIALIZABLE:** what is committed is what the transactions would have done one after the other. As in PostgreSQL (Serializable Snapshot Isolation, `storage/predicate.rs`), nobody waits for it: what a transaction reads is remembered, and one of them fails with error 40001 when a read and a write of others make a dangerous pattern. The application has to run that one again.
   - Single statements, functions, procedures, foreign keys and DDL follow it too, and so does `default_transaction_isolation`. All transactions that matter have to be SERIALIZABLE: others are not looked at.
@@ -684,7 +686,8 @@ Different from PostgreSQL:
   - `pg_locks` shows what is remembered, as `SIReadLock`.
   - **Difference from PostgreSQL:** it remembers pages of an index, here it is the range of keys that was searched, so that other keys on the same page are no conflict. After 31 ranges or 10,000 rows of one table or index in one transaction, it is all of it. A sequential scan is all of the table, as in PostgreSQL. `max_pred_locks_per_transaction` and its relatives have no effect.
 - **READ ONLY / READ WRITE** and `[NOT] DEFERRABLE`, in BEGIN, START TRANSACTION, `SET TRANSACTION`, `SET SESSION CHARACTERISTICS` and as parameters (`transaction_isolation`, `default_transaction_read_only`, ...), with PostgreSQL's rules on when they can change. DEFERRABLE matters for SERIALIZABLE READ ONLY.
-- **Difference from PostgreSQL:** at READ COMMITTED, PostgreSQL continues an UPDATE or DELETE that waited with the latest version of just the rows it had found (EvalPlanQual). Here the whole statement runs again, so it can also find rows that only match since the other transaction committed, and its subqueries see the new state too.
+- **Rows changed meanwhile:** at READ COMMITTED, an UPDATE or DELETE of one table that waited goes on with the latest version of just the rows it had found, if they still match (EvalPlanQual), as in PostgreSQL. `tests/driver/recheck_check.py` compares that.
+- **Difference from PostgreSQL:** with FROM, USING, partitions or inheritance, and in MERGE, the whole statement runs again instead, so it can also find rows that only match since the other transaction committed, and its subqueries see the new state too. And rows are stored by their primary key: one that was deleted and inserted again with the same key counts as changed, where PostgreSQL takes it for another row.
 - **Read-only transactions** can change temporary tables and sequences, and nothing else.
 
 ## ALTER TABLE and savepoints
@@ -744,7 +747,7 @@ The planner compares what the possible plans would cost, with PostgreSQL's formu
 - **`UNION`, `INTERSECT` and `EXCEPT`** use a hash table, or sort and merge, whichever costs less.
 - **Constants:** a subquery without FROM, or a VALUES list with one row, becomes part of the query. `USING (x)` or `COALESCE(a.x, b.x)` of a full join with a constant is looked up on both sides.
 - **An OR over several tables** also limits each of them, if every arm says something of it.
-- **ctid** is there for tables without a primary key, or with one that is a single integer: in queries, in the conditions of UPDATE, DELETE and MERGE, in joins and groups. It is made of the key that the row is stored under, so it is unique, but it does not move when the row is updated, and its pages are not PostgreSQL's. With another primary key it is an error. A condition on it reads the whole table. Not there: `WHERE CURRENT OF`, the other system columns (`xmin` and so on), and ctid in `RETURNING` of a table without a primary key.
+- **ctid** is there for tables without a primary key, or with one that is a single integer: in queries, in the conditions of UPDATE, DELETE and MERGE, in joins and groups. It is made of the key that the row is stored under, so it is unique, but it does not move when the row is updated, and its pages are not PostgreSQL's. With another primary key it is an error. A condition on it reads the whole table. Not there: the other system columns (`xmin` and so on), and ctid in `RETURNING` of a table without a primary key.
 - **CLUSTER and REPACK** put the rows of a table without a primary key in the order of an index. One with a primary key is always in the order of that; only the index is marked. Not there: `REPACK (CONCURRENTLY)` and `(ANALYZE)`.
 - **Joins that change nothing** are left out: a left join of which nothing is read and that has a match at most, and a join of a table with itself by a unique key.
 - **Conditions above groups** go below `DISTINCT`, `PARTITION BY`, `UNION` and `GROUP BY` only if they cannot tell equal rows apart (PostgreSQL 19's rule): `*=` on a row, or a comparison as another type, stays above.
@@ -854,8 +857,9 @@ EXPLAIN shows the plan that runs, in PostgreSQL's words, with conditions, sort a
 - **`CREATE STATISTICS`** tells ANALYZE to look at several columns or expressions together. All kinds of PostgreSQL are there: `ndistinct`, `dependencies`, `mcv`, and the statistics of expressions.
   - The planner uses them for conditions with AND, OR and NOT, for the number of groups, and for joins that hash by several columns.
   - `ALTER STATISTICS` (target, name, owner, schema), `DROP STATISTICS`, `COMMENT ON STATISTICS` and `CREATE TABLE (LIKE ... INCLUDING STATISTICS)` work, and so do `\d`, `\dX` and `pg_dump`.
-  - The catalogs are `pg_statistic_ext`, `pg_statistic_ext_data`, `pg_stats_ext` and `pg_stats_ext_exprs`. `most_common_vals` and `most_common_val_nulls` have the type `text` there, because arrays have one dimension here.
-  - Limits: no statistics on virtual generated columns, and no input of `pg_ndistinct` and `pg_dependencies` values, `pg_restore_extended_stats()` or `pg_clear_extended_stats()`.
+  - The catalogs are `pg_statistic_ext`, `pg_statistic_ext_data`, `pg_stats_ext` and `pg_stats_ext_exprs`.
+  - Limits: no statistics on virtual generated columns.
+- **Statistics from elsewhere**, as `pg_dump --statistics` writes them: `pg_restore_relation_stats()`, `pg_restore_attribute_stats()`, `pg_restore_extended_stats()` and the `pg_clear_*_stats()` functions, with PostgreSQL's warnings for what cannot be used. The planner uses them, and the next ANALYZE replaces them. Those of the system catalog's own tables cannot be restored.
 - **Not yet:** statistics of the elements of arrays, `ALTER COLUMN ... SET STATISTICS`. There is no automatic VACUUM, because nothing needs it but the share of pages that index-only scans are planned with. The columns of type `anyarray` have the type `text`.
 
 CREATE INDEX holds a per-table DDL lock, like PostgreSQL's ShareLock. New writers to the table wait, writers already running are waited for, and the build then reads a fresh snapshot, so it can't miss rows. As a safety net, a writer whose commit overlaps an index change of the same table fails with 40001 (single statements retry automatically).
@@ -923,7 +927,7 @@ PostgreSQL 19. Drivers and ORMs can introspect the database the same way.
 - **Set-returning functions in FROM:** `generate_series` (integer, numeric and timestamp), `unnest`, `generate_subscripts`, `string_to_table`, `regexp_matches` and `regexp_split_to_table`, with `WITH ORDINALITY` and column aliases.
 - **Number formatting:** `to_char` for numeric, integer and float values and `to_number`, with every picture element (`9`, `0`, `.`, `D`, `,`, `G`, `S`, `MI`, `PL`, `SG`, `PR`, `L`, `RN`, `TH`, `V`, `EEEE`, `FM`, quoted text) and PostgreSQL's picture errors.
 - **Text functions:** `format()`, `string_to_array` / `string_to_table`, `translate`, `starts_with` and `^@`, `overlay`, `to_hex`/`to_bin`/`to_oct`, `unistr`, `parse_ident` and the rest of varlena.c's functions.
-- **Regular expressions:** `~`, `~*`, `!~`, `!~*`, `regexp_replace`, `regexp_match`, `regexp_matches`, `regexp_split_to_table`/`_array`, `regexp_count`, `regexp_instr`, `regexp_substr`, `regexp_like` and `substring(... FROM pattern)`, with PostgreSQL's flags and error messages. Patterns are checked by a port of the regex lexer and run on the `regex` crate (see PORTING.md for the differences).
+- **Regular expressions:** `~`, `~*`, `!~`, `!~*`, `regexp_replace`, `regexp_match`, `regexp_matches`, `regexp_split_to_table`/`_array`, `regexp_count`, `regexp_instr`, `regexp_substr`, `regexp_like` and `substring(... FROM pattern)`, with PostgreSQL's flags and error messages. All three syntaxes (advanced, extended and basic), back references, lookahead and lookbehind are there. Matches are those of PostgreSQL's engine, also where greedy and lazy quantifiers are mixed: `regexp_replace('ab', 'a|ab', 'X')` gives `X`.
 - **Other syntax:** `OPERATOR(pg_catalog.op)`, `COLLATE`, and `SHOW TRANSACTION ISOLATION LEVEL`.
 - **Speed:** `\d table` takes about 80 ms with 300 tables.
 
@@ -1036,6 +1040,7 @@ python3 tests/driver/spill_check.py 5433 5440     # random joins, groupings and 
 python3 tests/driver/index_check.py 5433 5440     # expression and partial indexes under concurrency
 python3 tests/driver/upsert_check.py 5433 5440    # ON CONFLICT under concurrency, and a stress run
 python3 tests/driver/fk_race_check.py 5433 5440   # foreign keys under concurrency, and a stress run
+python3 tests/driver/recheck_check.py 5433 5440 1 # UPDATE and DELETE of rows that others change
 python3 tests/driver/role_check.py target/release/rustyelephant-server   # logging in with passwords, pg_hba.conf, GRANTs at the same time, kill -9
 python3 tests/driver/cancel_check.py 5440         # cancel requests and clients that go away
 python3 tests/driver/frame_check.py 5433 5440     # random window frames, in memory and on disk
@@ -1197,7 +1202,7 @@ The server's allocator does the counting (`memory.rs`, over [mimalloc](https://g
   - primary keys that are INITIALLY DEFERRED
   - logical replication: publications and subscriptions are only objects of the catalog
   - reading foreign tables, `CREATE TRANSFORM`, `CREATE CONVERSION`, `CREATE CAST`
-  - `WHERE CURRENT OF`, COPY of INSERT, UPDATE, DELETE or MERGE with RETURNING, system columns other than `tableoid`, COPY's BINARY and JSON formats; column statistics of `WITH` queries that run once (joins with them are planned by their number of rows)
+  - COPY of INSERT, UPDATE, DELETE or MERGE with RETURNING, system columns other than `tableoid`, COPY's BINARY and JSON formats; column statistics of `WITH` queries that run once (joins with them are planned by their number of rows)
 - **Sequences:** CACHE is stored and shown but values are handed out one at a time (as with CACHE 1), and a column can own only one sequence. `log_cnt` does not restart after a checkpoint as PostgreSQL's does.
 - **UPDATE and unique keys:** an UPDATE that changes several primary or unique keys succeeds whenever the result is unique (as the SQL standard says), while PostgreSQL checks each row as it goes and fails `UPDATE t SET id = id + 1` when the next key still exists.
 - **Sort order of ties:** rows that compare equal under ORDER BY or a window's sort come out in a stable order, while PostgreSQL's sort (quicksort, and radix sort for 40 or more integer keys in PostgreSQL 19) does not preserve their input order. Results agree whenever the sort keys decide the order; `row_number()` over tied rows can number them differently.

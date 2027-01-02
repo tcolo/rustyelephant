@@ -290,6 +290,9 @@ struct Exec<'a> {
     control: Option<&'a dyn Transactions>,
     /// Transactions::ended() as it knows it
     ended: u64,
+    /// the next query is that of a cursor, and where its rows are from
+    opening: Cell<bool>,
+    places: RefCell<Option<crate::cursors::Places>>,
 }
 
 /// What a statement that starts over takes back
@@ -583,6 +586,8 @@ impl<'a> Exec<'a> {
             error: None,
             control: None,
             ended: 0,
+            opening: Cell::new(false),
+            places: RefCell::new(None),
         })
     }
 
@@ -1176,6 +1181,27 @@ impl<'a> Exec<'a> {
         }
     }
 
+    /// The rows of a query, which may be that of a cursor to open
+    fn each_row(&self, q: &Query, ctx: &ExecCtx, f: &mut dyn FnMut(Row) -> PgResult<()>) -> PgResult<()> {
+        if !self.opening.get() {
+            return crate::exec::for_each_row(q, ctx, f);
+        }
+        *self.places.borrow_mut() = Some(crate::cursors::open(q, ctx, f)?);
+        Ok(())
+    }
+
+    fn cursor_rows(&self, q: &Query, ctx: &ExecCtx) -> PgResult<Vec<Row>> {
+        if !self.opening.get() {
+            return crate::exec::exec_query(q, ctx, None);
+        }
+        let mut rows = vec![];
+        self.each_row(q, ctx, &mut |r| {
+            rows.push(r);
+            Ok(())
+        })?;
+        Ok(rows)
+    }
+
     /// Run the function's own SQL
     fn sql(&mut self, x: &PExpr) -> PgResult<Output> {
         self.sql_rows(x, None)
@@ -1200,12 +1226,12 @@ impl<'a> Exec<'a> {
             let src = TxnRows::new(self.storage, self.txn, &self.cat);
             let ctx = ExecCtx::new(&self.cat, &src, &params, &self.info);
             let rows = match broken {
-                None => self.again(true, || self.running(x, || crate::exec::exec_query(q, &ctx, None)))?,
+                None => self.again(true, || self.running(x, || self.cursor_rows(q, &ctx)))?,
                 Some((broken, ahead)) => self.again(true, || {
                     let mut rows = vec![];
                     let mut raw = None;
                     let r = self.running(x, || {
-                        crate::exec::for_each_row(q, &ctx, &mut |r| {
+                        self.each_row(q, &ctx, &mut |r| {
                             rows.push(r);
                             Ok(())
                         })
@@ -1318,7 +1344,7 @@ impl<'a> Exec<'a> {
                 let q = b.bind_select(s)?;
                 b.check_rights()?;
                 let q = crate::optimizer::optimize_select(q, &self.cat, &crate::engine::planner_settings(&info.settings));
-                let r = crate::exec::exec_query(&q, &ExecCtx::new(&self.cat, &rows, params, info), None)?;
+                let r = self.cursor_rows(&q, &ExecCtx::new(&self.cat, &rows, params, info))?;
                 Ok(Output { command: "", columns: Some(q.columns), processed: Some(r.len() as u64), rows: r, select: true, changes: false })
             }
             Statement::Select(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) => {
@@ -1835,7 +1861,7 @@ impl<'a> Exec<'a> {
                 let Some(cols) = out.columns else {
                     return pg_err!(code::FEATURE_NOT_SUPPORTED, "cannot open {} query as cursor", command_of(query));
                 };
-                return self.loop_pinned(reads, broken, label, *target, out.rows, &row_desc(&cols), body);
+                return self.loop_pinned(reads, broken, label, *target, out.rows, &row_desc(&cols), body, None);
             }
             Kind::ForDynamic { label, target, query, params, body } => {
                 self.info.portals.fetch_add(1, Ordering::Relaxed);
@@ -1844,7 +1870,7 @@ impl<'a> Exec<'a> {
                 let Some(cols) = out.columns else {
                     return pg_err!("42P11", "cannot open this query as cursor");
                 };
-                return self.loop_pinned(reads, None, label, *target, out.rows, &row_desc(&cols), body);
+                return self.loop_pinned(reads, None, label, *target, out.rows, &row_desc(&cols), body, None);
             }
             Kind::ForCursor { label, target, cursor, args, body } => {
                 let was = self.fetch(*cursor)?;
@@ -1857,7 +1883,7 @@ impl<'a> Exec<'a> {
                     let rows = (0..c.rows.len()).map(|i| c.rows.get(i).cloned()).collect::<PgResult<Vec<Row>>>()?;
                     (rows, row_desc(&c.columns))
                 };
-                let rc = self.loop_pinned(true, broken, label, *target, rows, &desc, body)?;
+                let rc = self.loop_pinned(true, broken, label, *target, rows, &desc, body, Some(&name))?;
                 lock(&self.info.cursors).remove(&name);
                 if was.is_null() {
                     self.vals[*cursor] = Val::Datum(Datum::Null);
@@ -2056,12 +2082,13 @@ impl<'a> Exec<'a> {
     /// `reads`: over the rows of a SELECT, which are kept when the
     /// transaction ends. `broken`: the error that comes after the rows, or
     /// when all have to be fetched as the transaction ends
-    fn loop_pinned(&mut self, reads: bool, broken: Option<PgError>, label: &Option<String>, target: usize, rows: Vec<Row>, desc: &RowDesc, body: &[Stmt]) -> PgResult<Rc_> {
+    #[allow(clippy::too_many_arguments)]
+    fn loop_pinned(&mut self, reads: bool, broken: Option<PgError>, label: &Option<String>, target: usize, rows: Vec<Row>, desc: &RowDesc, body: &[Stmt], cursor: Option<&str>) -> PgResult<Rc_> {
         self.shared.writing_loops.fetch_add(!reads as usize, Ordering::Relaxed);
         let fails = broken.is_some();
         lock(&self.shared.broken).extend(broken);
         let (n, mut done) = (rows.len(), 0);
-        let r = self.loop_rows(label, target, rows, desc, body, &mut done);
+        let r = self.loop_rows(label, target, rows, desc, body, &mut done, cursor);
         self.shared.writing_loops.fetch_sub(!reads as usize, Ordering::Relaxed);
         match fails.then(|| lock(&self.shared.broken).pop()).flatten() {
             Some(e) if r.is_ok() && done == n => Err(e),
@@ -2069,15 +2096,22 @@ impl<'a> Exec<'a> {
         }
     }
 
-    /// `done`: how many rows it has got through without leaving the loop
-    fn loop_rows(&mut self, label: &Option<String>, target: usize, rows: Vec<Row>, desc: &RowDesc, body: &[Stmt], done: &mut usize) -> PgResult<Rc_> {
+    /// `done`: how many rows it has got through without leaving the loop;
+    /// `cursor`: whose rows they are
+    #[allow(clippy::too_many_arguments)]
+    fn loop_rows(&mut self, label: &Option<String>, target: usize, rows: Vec<Row>, desc: &RowDesc, body: &[Stmt], done: &mut usize, cursor: Option<&str>) -> PgResult<Rc_> {
         let found = !rows.is_empty();
         if !found {
             // the variable is a row of NULLs
             self.move_row(target, None, desc)?;
         }
         let mut result = Rc_::Ok;
-        for r in &rows {
+        for (i, r) in rows.iter().enumerate() {
+            if let Some(name) = cursor
+                && let Some(c) = lock(&self.info.cursors).get_mut(name)
+            {
+                c.pos = i + 1;
+            }
             self.move_row(target, Some(r), desc)?;
             if let Some(rc) = Self::after_body(self.statements(body)?, label) {
                 result = rc;
@@ -2427,6 +2461,7 @@ impl<'a> Exec<'a> {
         }
         let c = self.c.clone();
         let mut text = String::new();
+        self.places.take();
         let out = match q {
             OpenQuery::Bound(args) => {
                 let Var::Var { cursor: Some(def), .. } = &c.vars[no] else { return pg_err!(code::INTERNAL_ERROR, "not a bound cursor") };
@@ -2442,14 +2477,23 @@ impl<'a> Exec<'a> {
                     _ => {}
                 }
                 text.clone_from(&def.query.text);
-                self.sql_rows(&def.query, broken)?
+                self.opening.set(true);
+                let r = self.sql_rows(&def.query, broken);
+                self.opening.set(false);
+                r?
             }
             OpenQuery::Static(x) => {
                 text.clone_from(&x.text);
-                self.sql(x)?
+                self.opening.set(true);
+                let r = self.sql(x);
+                self.opening.set(false);
+                r?
             }
             OpenQuery::Dynamic(x, params) => {
-                let r = self.dynamic(x, params, false)?;
+                self.opening.set(true);
+                let r = self.dynamic(x, params, false);
+                self.opening.set(false);
+                let r = r?;
                 text = r.1;
                 r.0
             }
@@ -2457,8 +2501,10 @@ impl<'a> Exec<'a> {
         let Some(columns) = out.columns else {
             return pg_err!("42P11", "cannot open this query as cursor");
         };
+        // (a loop over rows before an error has fewer than were looked at)
+        let places = self.places.take();
         let name = given.clone().unwrap_or_else(|| format!("<unnamed portal {}>", self.info.portals.fetch_add(1, Ordering::Relaxed) + 1));
-        lock(&self.info.cursors).insert(name.clone(), Cursor { columns, rows: crate::spill::Store::of(out.rows), pos: 0, hold: false, in_txn: true, binary: false, scroll: true, forward: false, text: text.trim().into(), created: crate::datetime::ctx().stmt_start, pinned: false });
+        lock(&self.info.cursors).insert(name.clone(), Cursor { columns, rows: crate::spill::Store::of(out.rows), pos: 0, hold: false, in_txn: true, binary: false, scroll: true, forward: false, text: text.trim().into(), created: crate::datetime::ctx().stmt_start, pinned: false, places });
         if given.is_none() {
             if let Var::Var { name, constant: true, .. } = &c.vars[no] {
                 return pg_err!("22005", "variable \"{name}\" is declared CONSTANT");

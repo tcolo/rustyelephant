@@ -1401,6 +1401,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("reltuples", Datum::Float4(cat.stats.get(&tb.oid).map_or(-1.0, |s| s.tuples))),
                     ("relpages", i4(cat.stats.get(&tb.oid).map_or(0, |s| s.pages) as i64)),
                     ("relallvisible", i4(cat.stats.get(&tb.oid).map_or(0, |s| s.visible) as i64)),
+                    ("relallfrozen", i4(cat.stats.get(&tb.oid).map_or(0, |s| s.frozen) as i64)),
                     ("relhasindex", b(!idx.is_empty())),
                     ("relhastriggers", b(has_triggers(cat, tb.oid, Some(tb)))),
                     ("relpersistence", if tb.unlogged { t("u") } else { persistence(&tb.name) }),
@@ -1425,6 +1426,10 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                         ("relnamespace", o(ns_oid(cat, &tb.name))),
                         ("relowner", o(ROLE_OID)),
                         ("relam", o(ix.method())),
+                        ("reltuples", Datum::Float4(cat.stats.get(&ix.oid).or_else(|| cat.stats.get(&tb.oid)).filter(|_| !tb.partitioned()).map_or(0.0, |s| s.tuples.max(0.0)))),
+                        ("relpages", i4(crate::statistics::index_pages(cat, tb, ix.oid) as i64)),
+                        ("relallvisible", i4(cat.stats.get(&ix.oid).map_or(0, |s| s.visible) as i64)),
+                        ("relallfrozen", i4(cat.stats.get(&ix.oid).map_or(0, |s| s.frozen) as i64)),
                         ("relfilenode", o(if tb.partitioned() { 0 } else { ix.oid })),
                         ("relpersistence", if tb.unlogged { t("u") } else { persistence(&tb.name) }),
                         ("relkind", t(if tb.partitioned() { "I" } else { "i" })),
@@ -3279,8 +3284,8 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 push(vec![
                     ("stxoid", o(s.oid)),
                     ("stxdinherit", b(inherited)),
-                    ("stxdndistinct", d.ndistinct.as_ref().map_or(Datum::Null, |l| t(crate::statext::ndistinct_text(s, tb, l)))),
-                    ("stxddependencies", d.dependencies.as_ref().map_or(Datum::Null, |l| t(crate::statext::dependencies_text(s, tb, l)))),
+                    ("stxdndistinct", d.ndistinct.as_ref().map_or(Datum::Null, |l| t(crate::statext::sets_text(s, tb, l, false)))),
+                    ("stxddependencies", d.dependencies.as_ref().map_or(Datum::Null, |l| t(crate::statext::sets_text(s, tb, l, true)))),
                     ("stxdmcv", crate::statext::mcv_datum(d)),
                     ("stxdexpr", if exprs.is_empty() { Datum::Null } else { t(format!("{{{}}}", exprs.iter().map(|e| e.2.map_or("NULL".to_string(), |c| format!("\"(0,0,{},{},{},{})\"", if c.inherited { 't' } else { 'f' }, c.null_frac, c.width, c.distinct))).collect::<Vec<_>>().join(","))) }),
                 ]);
@@ -3292,8 +3297,13 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     continue;
                 }
                 let floats = |f: &dyn Fn(&crate::statext::Item) -> f64| d.mcv.as_ref().map_or(Datum::Null, |l| ArrayVal::new(l.iter().map(|i| Datum::Float8(f(i))).collect(), &DataType::Float8));
-                // (arrays have one dimension: these are the text of theirs)
-                let nested = |f: &dyn Fn(&crate::statext::Item) -> Datum| d.mcv.as_ref().map_or(Datum::Null, |l| t(format!("{{{}}}", l.iter().filter_map(|i| f(i).to_text()).collect::<Vec<_>>().join(","))));
+                // an array of arrays
+                let nested = |f: &dyn Fn(&Datum) -> Datum, ty: &DataType| {
+                    let Some(l) = d.mcv.as_ref().filter(|l| !l.is_empty()) else { return Datum::Null };
+                    let items = l.iter().flat_map(|i| i.values.iter().map(f)).collect();
+                    let dims = [(l.len() as i32, 1), (l[0].values.len() as i32, 1)];
+                    Datum::Array(std::sync::Arc::new(ArrayVal { lower: 1, items, elem_oid: ty.oid(), vector: false, dims: Some(dims.into()) }))
+                };
                 push(vec![
                     ("schemaname", t(names::schema_of(&tb.name))),
                     ("tablename", t(names::bare(&tb.name))),
@@ -3306,10 +3316,10 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("exprs", s.expressions(cat).map_or(Datum::Null, |v| ArrayVal::new(v.into_iter().map(Datum::Text).collect(), &DataType::Text))),
                     ("kinds", ArrayVal::new(s.kinds.chars().map(|k| t(k.to_string())).collect(), &DataType::QChar)),
                     ("inherited", b(inherited)),
-                    ("n_distinct", d.ndistinct.as_ref().map_or(Datum::Null, |l| t(crate::statext::ndistinct_text(s, tb, l)))),
-                    ("dependencies", d.dependencies.as_ref().map_or(Datum::Null, |l| t(crate::statext::dependencies_text(s, tb, l)))),
-                    ("most_common_vals", nested(&|i| ArrayVal::new(i.values.iter().map(|v| v.to_text().map_or(Datum::Null, Datum::Text)).collect(), &DataType::Text))),
-                    ("most_common_val_nulls", nested(&|i| ArrayVal::new(i.values.iter().map(|v| Datum::Bool(v.is_null())).collect(), &DataType::Bool))),
+                    ("n_distinct", d.ndistinct.as_ref().map_or(Datum::Null, |l| t(crate::statext::sets_text(s, tb, l, false)))),
+                    ("dependencies", d.dependencies.as_ref().map_or(Datum::Null, |l| t(crate::statext::sets_text(s, tb, l, true)))),
+                    ("most_common_vals", nested(&|v| v.to_text().map_or(Datum::Null, Datum::Text), &DataType::Text)),
+                    ("most_common_val_nulls", nested(&|v| Datum::Bool(v.is_null()), &DataType::Bool)),
                     ("most_common_freqs", floats(&|i| i.frequency)),
                     ("most_common_base_freqs", floats(&|i| i.base)),
                 ]);
@@ -3774,6 +3784,8 @@ fn xact(f: XactFunc, args: &[Datum], ty: &DataType, ctx: &ExecCtx) -> PgResult<D
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum CatFunc {
+    /// pg_restore_relation_stats() and its relatives
+    Statistics(crate::stats_import::Import),
     Xact(XactFunc),
     /// pg_relation_is_updatable(regclass, boolean)
     RelationIsUpdatable,
@@ -3914,17 +3926,20 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
     let cat = ctx.catalog;
     let sess = ctx.session;
     // strict functions
-    let strict = !matches!(f, F::QuoteNullable | F::FormatType | F::ArrayCat | F::ArrayAppend | F::ArrayPrepend | F::ArrayToString | F::PgBackendPid | F::SetConfig | F::ArrayRemove | F::ArrayPosition | F::EnumRange(_) | F::ResetStatistics("shared") | F::Notify);
+    let strict = !matches!(f, F::QuoteNullable | F::FormatType | F::ArrayCat | F::ArrayAppend | F::ArrayPrepend | F::ArrayToString | F::PgBackendPid | F::SetConfig | F::ArrayRemove | F::ArrayPosition | F::EnumRange(_) | F::ResetStatistics("shared") | F::Notify | F::Statistics(_));
     if strict && args.iter().any(|a| a.is_null()) {
         return Ok(Datum::Null);
     }
     let oid_arg = |i: usize| args.get(i).and_then(|d| d.as_oid()).unwrap_or(0);
     let flag = |i: usize| args.get(i).and_then(|d| d.as_bool()).unwrap_or(false);
+    if let F::Statistics(f) = f {
+        return crate::stats_import::call(f, args, ctx);
+    }
     if let F::Xact(f) = f {
         return xact(f, &args, ty, ctx);
     }
     Ok(match f {
-        F::Xact(_) => Datum::Null,
+        F::Xact(_) | F::Statistics(_) => Datum::Null,
         F::GetUserById => {
             let o = oid_arg(0);
             t(cat.sec.role(o).map_or_else(|| format!("unknown (OID={o})"), |r| r.name.clone()))
@@ -4647,6 +4662,11 @@ pub fn srf_columns(f: Srf) -> Option<Vec<(&'static str, DataType)>> {
 /// An index of a table, by its oid
 fn index_by_oid(cat: &Catalog, oid: u32) -> Option<(&Table, crate::inherit::AnIndex)> {
     cat.tables.values().find_map(|t| Some((t, crate::inherit::indexes(t).into_iter().find(|i| i.oid == oid)?)))
+}
+
+/// The column of the system with a negative attribute number
+pub fn system_column_by_number(n: i64) -> Option<&'static str> {
+    usize::try_from(-1 - n).ok().and_then(|i| crate::acl::SYSTEM_COLUMNS.get(i)).copied()
 }
 
 pub fn is_index(cat: &Catalog, oid: u32) -> bool {

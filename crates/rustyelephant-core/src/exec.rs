@@ -259,13 +259,16 @@ pub struct ExecCtx<'a> {
     pub tableoid: std::cell::Cell<u32>,
     /// its key, if that is not in the row
     pub ctid: RefCell<Datum>,
+    /// of a cursor: where its row is from is wanted, and where that is
+    pub noting: std::cell::Cell<bool>,
+    pub place: RefCell<Row>,
     /// below a Gather: what its processes share
     shared: RefCell<Option<Arc<crate::parallel::Shared>>>,
 }
 
 impl<'a> ExecCtx<'a> {
     pub fn new(catalog: &'a Catalog, rows: &'a dyn RowSource, params: &'a [Datum], session: &'a SessionInfo) -> Self {
-        ExecCtx { catalog, rows, params, session, cache: RefCell::new(HashMap::new()), hashed: RefCell::new(HashMap::new()), subvalues: Default::default(), worktables: RefCell::new(HashMap::new()), ctes: Default::default(), bound: Default::default(), memory: Default::default(), instr: None, tableoid: Default::default(), ctid: RefCell::new(Datum::Null), shared: Default::default() }
+        ExecCtx { catalog, rows, params, session, cache: RefCell::new(HashMap::new()), hashed: RefCell::new(HashMap::new()), subvalues: Default::default(), worktables: RefCell::new(HashMap::new()), ctes: Default::default(), bound: Default::default(), memory: Default::default(), instr: None, tableoid: Default::default(), ctid: RefCell::new(Datum::Null), noting: Default::default(), place: Default::default(), shared: Default::default() }
     }
 
     /// What the processes below a Gather share, if there are several
@@ -820,6 +823,11 @@ pub(crate) fn run(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sin
 
 fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> PgResult<bool> {
     crate::stack::check_stack_depth()?;
+    if ctx.noting.get()
+        && let Some(r) = crate::cursors::noting(p, ctx, outer, sink)
+    {
+        return r;
+    }
     match p {
         Plan::Result => sink(vec![]),
         Plan::Values { rows, .. } => push_all(rows.iter().cloned(), sink),

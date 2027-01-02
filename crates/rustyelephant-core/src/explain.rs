@@ -2040,6 +2040,11 @@ impl Explainer<'_> {
                 }
                 shown(ex, out)
             }
+            Plan::SeqScan { rel, .. } if rel.current.is_some() => {
+                let mut s = self.scan(p, "Tid Scan", "Relation Name", rel);
+                s.ex.props.push(("TID Cond", Prop::Text(format!("CURRENT OF {}", crate::pgcat::quote_identifier(rel.current.as_deref().unwrap_or_default())))));
+                s
+            }
             Plan::SeqScan { rel, .. } => self.scan(p, "Seq Scan", "Relation Name", rel),
             Plan::Gather(g) => {
                 let (c, out) = self.child(&g.input, env);
@@ -2082,7 +2087,7 @@ impl Explainer<'_> {
                     r.iter().for_each(|e| drop(self.expr(e, &[], env)));
                 }
                 self.rtable += 1;
-                let (alias, out) = self.relation(&Rel { alias: "*VALUES*".into(), name: String::new(), system: false, cte: false, cols, barrier: false, pulled: 0, virt: None, keep: None, tlist: None, rule: false, parallel: 0 });
+                let (alias, out) = self.relation(&Rel { alias: "*VALUES*".into(), name: String::new(), system: false, cte: false, cols, barrier: false, pulled: 0, virt: None, keep: None, tlist: None, rule: false, parallel: 0, current: None });
                 let mut ex = Ex { target: Some(Target { tag: None, name: None, schema: None, alias }), is_scan: true, count: Some(rows.len() as f64), ..Ex::new("Values Scan", p) };
                 ex.columns(&out);
                 self.take_subs(&mut ex);

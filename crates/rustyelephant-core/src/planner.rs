@@ -314,7 +314,7 @@ impl Flat<'_> {
                     query.plan = mark_query(&query.plan);
                 }
                 let cols = query.columns.iter().map(|c| (c.name.clone(), c.ty.clone())).collect();
-                let rel = crate::plan::Rel { alias: "unnamed_subquery".into(), name: String::new(), system: false, cte: false, cols, barrier: false, pulled: 0, virt: None, keep: None, tlist: None, rule: false, parallel: 0 };
+                let rel = crate::plan::Rel { alias: "unnamed_subquery".into(), name: String::new(), system: false, cte: false, cols, barrier: false, pulled: 0, virt: None, keep: None, tlist: None, rule: false, parallel: 0, current: None };
                 let (r, row) = self.leaf(&Plan::SubqueryScan { query: Box::new(query), rel: Arc::new(rel) }, n, ALONE);
                 (r, row, vec![])
             }

@@ -722,7 +722,7 @@ fn referenced(ctx: &mut RiCtx, t: &Table, events: &[Event]) -> PgResult<()> {
                 let f = Firing::new(ctx.storage, ctx.txn, cat, ctx.info, c, &[]).map(Firing::after);
                 let deleted = (|| {
                     before_action(ctx, &f, Op::Delete)?;
-                    crate::engine::delete_rows(ctx.storage, ctx.txn, (ctx.cat, ctx.info), c, f.as_ref(), targets, &mut Vec::new())
+                    crate::engine::delete_rows(ctx.storage, ctx.txn, (ctx.cat, ctx.info), c, f.as_ref(), targets, false, &mut Vec::new())
                 })()
                 .map_err(|e| sql_context(e, &sql))?;
                 let evs: Vec<Event> = deleted.into_iter().map(Event::Delete).collect();
@@ -906,7 +906,7 @@ fn apply_update(ctx: &mut RiCtx, t: &Table, changes: Vec<(Vec<Datum>, Row, Row)>
     let rows = crate::engine::TxnRows::new(ctx.storage, ctx.txn, ctx.cat);
     let ectx = ExecCtx::new(ctx.cat, &rows, &[], ctx.info);
     let check = |new: &mut Row| checks.complete(t, new, &ectx);
-    crate::engine::update_rows(ctx.storage, ctx.txn, (ctx.cat, ctx.info), t, f.as_ref(), changes, &check, &mut Vec::new())
+    crate::engine::update_rows(ctx.storage, ctx.txn, (ctx.cat, ctx.info), t, f.as_ref(), changes, &check, false, &mut Vec::new())
 }
 
 /// The BEFORE STATEMENT triggers of a foreign key action's statement: once

@@ -433,7 +433,7 @@ impl<'a> Coster<'a> {
             // preprocess_targetlist(): ctid, and tableoid for one of several
             // tables
             ex.junk = match ex.sname {
-                "Seq Scan" | "Index Scan" | "Index Only Scan" | "Bitmap Heap Scan" if ex.table.is_some() => 6,
+                "Seq Scan" | "Tid Scan" | "Index Scan" | "Index Only Scan" | "Bitmap Heap Scan" if ex.table.is_some() => 6,
                 "Subquery Scan" => 0,
                 "Append" | "Merge Append" => ex.children.first().map_or(0, |c| c.junk),
                 _ => ex.children.iter().map(|c| c.junk).sum(),
@@ -514,7 +514,7 @@ impl<'a> Coster<'a> {
         match ex.sname {
             "Nested Loop" | "Hash Join" | "Merge Join" => return self.join(ex, target, need),
             "Append" | "Merge Append" => return self.append(ex, target, need, limit, outer),
-            "Seq Scan" | "Index Scan" | "Index Only Scan" | "Bitmap Heap Scan" if ex.table.is_some() => return self.scan(ex, target, outer),
+            "Seq Scan" | "Tid Scan" | "Index Scan" | "Index Only Scan" | "Bitmap Heap Scan" if ex.table.is_some() => return self.scan(ex, target, outer),
             _ => {}
         }
         let mut rels = Rels::new();
@@ -810,6 +810,10 @@ impl<'a> Coster<'a> {
         let mine: Vec<&Node> = all.iter().copied().filter(|n| !joins(n)).collect();
         self.est.rels[rel].rows = clamp_row_est(r.tuples * self.est.clauselist(&mine, None));
         let theirs: Vec<&Node> = all.iter().copied().filter(|n| joins(n)).collect();
+        if ex.sname == "Tid Scan" {
+            // CURRENT OF selects at most one row
+            self.est.rels[rel].rows = 1.0;
+        }
         let rows = clamp_row_est(r.tuples * self.est.with_params(&mine, &theirs)).min(self.est.rels[rel].rows);
         let full = rows;
         let rows = self.conf.part(rows, ex.parallel);
@@ -821,6 +825,9 @@ impl<'a> Coster<'a> {
         let tree = ex.tree;
         let c = if let Some((cost, share, pages)) = tree {
             conf.bitmap_scan(size, cost, pages, share, self.exprs(&ex.whole), loops, rows)
+        } else if ex.sname == "Tid Scan" {
+            // cost_tidscan()
+            Cost { total: conf.random_page + conf.cpu_tuple + filter.startup + filter.per_tuple, startup: filter.startup, rows, width: 0 }
         } else if ex.sname == "Seq Scan" {
             conf.seq_scan(size, self.conf.cpu_tuple, filter, rows)
         } else {

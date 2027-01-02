@@ -130,7 +130,8 @@ def main():
         check("the same after kill -9", left == (one("select count(*) from t"), one("select sum(id) from t"), one("select count(*) from t where n >= 0")))
         c.execute("delete from t")
         now = s.size(c)
-        check("files of an empty table", now < empty + 100, f"{now} kB, {empty} kB before there was one")
+        # (a file of less than 64 blocks is left as it is)
+        check("files of an empty table", now < empty + 4 * 512, f"{now} kB, {empty} kB before there was one")
     finally:
         s.p.kill()
         s.p.wait()

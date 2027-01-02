@@ -422,6 +422,88 @@ impl<'a> Lex<'a> {
     }
 }
 
+/// What JsonSemAction is told of
+pub enum Event<'a> {
+    ObjectStart,
+    ObjectEnd,
+    ArrayStart,
+    ArrayEnd,
+    Element { null: bool },
+    Field(&'a str),
+    Scalar(&'a str),
+}
+
+impl Lex<'_> {
+    /// parse_scalar(), parse_object(), parse_array(), with these actions
+    fn value_events(&mut self, f: &mut dyn FnMut(Event) -> PgResult<()>) -> PgResult<()> {
+        crate::stack::check_stack_depth()?;
+        match self.tok {
+            Tok::Str => {
+                let s = std::mem::take(&mut self.strval);
+                self.next()?;
+                f(Event::Scalar(&s))
+            }
+            Tok::Num | Tok::True | Tok::False | Tok::Null => {
+                let s = &self.src[self.start.unwrap_or(self.term)..self.term];
+                self.next()?;
+                f(Event::Scalar(s))
+            }
+            Tok::ObjStart => {
+                f(Event::ObjectStart)?;
+                self.next()?;
+                if self.tok != Tok::ObjEnd {
+                    loop {
+                        if self.tok != Tok::Str {
+                            return Err(self.unexpected("string"));
+                        }
+                        let name = std::mem::take(&mut self.strval);
+                        self.next()?;
+                        if self.tok != Tok::Colon {
+                            return Err(self.unexpected("\":\""));
+                        }
+                        self.next()?;
+                        f(Event::Field(&name))?;
+                        self.value_events(f)?;
+                        match self.tok {
+                            Tok::Comma => self.next()?,
+                            Tok::ObjEnd => break,
+                            _ => return Err(self.unexpected("\",\" or \"}\"")),
+                        }
+                    }
+                }
+                self.next()?;
+                f(Event::ObjectEnd)
+            }
+            Tok::ArrStart => {
+                f(Event::ArrayStart)?;
+                self.next()?;
+                if self.tok != Tok::ArrEnd {
+                    loop {
+                        f(Event::Element { null: self.tok == Tok::Null })?;
+                        self.value_events(f)?;
+                        match self.tok {
+                            Tok::Comma => self.next()?,
+                            Tok::ArrEnd => break,
+                            _ => return Err(self.unexpected("\",\" or \"]\"")),
+                        }
+                    }
+                }
+                self.next()?;
+                f(Event::ArrayEnd)
+            }
+            _ => Err(self.unexpected("JSON value")),
+        }
+    }
+}
+
+/// pg_parse_json() with actions, in the order of the text
+pub fn events(src: &str, f: &mut dyn FnMut(Event) -> PgResult<()>) -> PgResult<()> {
+    let mut lex = Lex::new(src, true);
+    lex.next()?;
+    lex.value_events(f)?;
+    if lex.tok == Tok::End { Ok(()) } else { Err(lex.unexpected("end of input")) }
+}
+
 /// pg_parse_json(); need_escapes: strings are de-escaped, which makes
 /// \u0000 and bad surrogate pairs errors
 pub fn parse(src: &str, need_escapes: bool) -> PgResult<JNode> {

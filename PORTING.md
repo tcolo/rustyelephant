@@ -81,7 +81,8 @@ step.
 | `utils/adt/formatting.c`, number half: `parse_format` (NUM keywords, quoted literals), `NUMDesc_prepare` with its errors, `NUM_processor`, `NUM_numpart_to_char`, `NUM_numpart_from_char`, `NUM_eat_non_data_chars`, `int_to_roman`, `roman_to_int`, `get_th`, `numeric_to_char`, `int4_to_char`, `int8_to_char`, `float4_to_char`, `float8_to_char`, `numeric_to_number`; `numeric.c` `numeric_out_sci` | `adt/formatting.rs` | done; the C locale's symbols (as the server's LC_NUMERIC/LC_MONETARY are C); the date/time half of formatting.c is still the older code in `datetime_ops.rs` |
 | `utils/adt/like.c`, `like_match.c`: `MatchText`, `do_like_escape` (`LIKE ... ESCAPE`) | `adt/like.rs` | done; ILIKE lowercases both sides first, as in multibyte databases |
 | `utils/adt/regexp.c`: `parse_re_flags`, `setup_regexp_matches`, `regexp_replace` (all forms), `regexp_count`, `regexp_instr`, `regexp_like`, `regexp_match`, `regexp_matches`, `regexp_split_to_table`/`_array`, `regexp_substr`, `substring(... FROM pattern)`, `similar_escape_internal` (`SIMILAR TO` and `substring(... SIMILAR ...)`) | `adt/regexp.rs` | done |
-| `regex/regc_lex.c` (the whole lexer: `***` directors, embedded options, escapes, brackets, bounds, expanded mode) and the checking parts of `regcomp.c` (`parse`, `parseqatom`, `scannum`, `brackpart`) | `adt/regexp.rs`, which translates the checked pattern for the `regex` crate | done for syntax and error messages; the matching engine itself (`regcomp.c` NFA building, `regexec.c`, `rege_dfa.c`) is not ported, see the deviations below |
+| `regex/regc_lex.c` (the whole lexer: `***` directors, embedded options, escapes, brackets, bounds, expanded mode) and the parse routines of `regcomp.c` (`parse`, `parsebranch`, `parseqatom`, `scannum`, `brackpart`) | `adt/regexp.rs`, which also writes the pattern for the `regex` crate | done |
+| `regex/regexec.c` (`cfindloop`, `cdissect` and what it calls) | `adt/spencer.rs` | done; the automata are made in a simpler way than in `regc_nfa.c`, and there are no colors: a state knows what follows each character |
 | `parser/gram.y`: `substr_list`, `position_list`, `overlay_list`, `trim_list`, `NORMALIZE`, `IS [NOT] [form] NORMALIZED`, `LIKE/ILIKE ... ESCAPE`, `SIMILAR TO ... ESCAPE`, `VARIADIC` arguments | `parser.rs` | done; they produce the same calls gram.y does |
 | `optimizer/util/clauses.c` `evaluate_function`: an immutable SQL function of constants runs as a function, so its errors carry `CONTEXT: SQL function "..." statement 1` | `analyze.rs` (`BExpr::Context`) | done (at execution, not plan, time) |
 | `utils/adt/int.c`, `int8.c`, `float.c`, the rest of `numeric.c`, the older text functions in `funcs.rs`, `datetime.c`, `timestamp.c`, `arrayfuncs.c` | existing Rust code, to be checked against the C | later |
@@ -188,7 +189,10 @@ step.
 | `utils/mmgr/portalmem.c` pg_cursor; `commands/prepare.c` pg_prepared_statement; `utils/adt/pgstatfuncs.c`; `utils/adt/datetime.c` pg_timezone_names, pg_timezone_abbrevs_*; `libpq/hba.c` pg_hba_file_rules; `ExecSupportsBackwardScan` | `sysfuncs.rs`, `interrupt.rs` (Activity), `hba.rs` | done for what this server has; NULL for what it does not count |
 | `utils/activity/pgstat.c`, `pgstat_relation.c`, `pgstat_function.c`, `pgstat_database.c`, `pgstat_xact.c`: what is counted, and when it is added to the server's counts | `stats.rs` | counters of tables, indexes, functions and the database, no block, I/O or SLRU counters |
 | `utils/activity/pgstat.c` pgstat_write_statsfile, pgstat_read_statsfile, pgstat_reset_after_failure; the fast shutdown of `postmaster/postmaster.c` | `stats.rs`, `interrupt.rs`, server `main.rs` | the file has a format of its own, with a checksum and the number of the last change of the data; SIGTERM is a fast shutdown, too, not a smart one |
-| `commands/statscmds.c`; `statistics/extended_stats.c`, `mvdistinct.c`, `dependencies.c`, `mcv.c`; output of `utils/adt/pg_ndistinct.c` and `pg_dependencies.c`; ruleutils.c pg_get_statisticsobj_worker; parse_utilcmd.c generateClonedExtStatsStmt | `statext.rs` | sampled values are compared by their rank; what is found is kept with the table's statistics; not `extended_stats_funcs.c` |
+| `commands/statscmds.c`; `statistics/extended_stats.c`, `mvdistinct.c`, `dependencies.c`, `mcv.c`; ruleutils.c pg_get_statisticsobj_worker; parse_utilcmd.c generateClonedExtStatsStmt | `statext.rs` | sampled values are compared by their rank; what is found is kept with the table's statistics |
+| `utils/adt/pg_ndistinct.c`, `pg_dependencies.c` | `adt/mvstats.rs` | done; the values are their text |
+| `statistics/relation_stats.c`, `attribute_stats.c`, `extended_stats_funcs.c`, `stat_utils.c` | `stats_import.rs` | done, but not for the tables of the system catalog |
+| `executor/execCurrent.c` | `cursors.rs` | a cursor notes the table and key of each of its rows when it is opened |
 | `statistics/extended_stats.c`, `dependencies.c`, `mcv.c`: the estimates; selfuncs.c estimate_multivariate_ndistinct, estimate_multivariate_bucketsize; clausesel.c clauselist_selectivity_or; plancat.c get_relation_statistics | `statext_sel.rs`, `selfuncs.rs` | without the check of leakproof operators: no function of a user sees the values |
 | `postmaster/autovacuum.c`: AutoVacLauncherMain, do_autovacuum, relation_needs_vacanalyze, table_recheck_autovac, autovac_report_activity, VacuumUpdateCosts, vacuum_delay_point, pg_stat_get_autovacuum_scores; `storage/lmgr/proc.c` cancelling a worker that is in the way; `commands/analyze.c` running as the table's owner | `autovacuum.rs`, `statistics.rs`, `storage/mod.rs` | the ANALYZE part, with one worker; the sample is taken of all rows, not of some pages |
 | `executor/execGrouping.c`, `lib/simplehash.h`, the bucket chains of `nodeHash.c`; `tuplesort.c` datum1 and abbreviated keys; slot_getsomeattrs' part in leaving columns alone; `port/pg_crc32c_sse42.c`, `pg_crc32c_sb8.c` | `hashing.rs`, `exec.rs`, `spill.rs` (`start`), `narrow.rs`, `storage/codec.rs` | done in other ways: hash values are not PostgreSQL's (partition.rs has those), linear probing instead of Robin Hood hashing, unread columns are found by a pass over the finished plan |
@@ -259,13 +263,11 @@ step.
   cursor (PostgreSQL reports these from the function's own text). An
   identifier-truncation NOTICE from the scanner is lost when the first
   statement of the query string fails, and in the extended protocol.
-  Regular expressions run on the `regex` crate until the Spencer engine in
-  `src/backend/regex` is ported: it finds the leftmost-first match where
-  PostgreSQL prefers the longest match at the leftmost position
-  (`regexp_replace('ab', 'a|ab', 'X')` gives `Xb`, PostgreSQL `X`), and
-  back references, lookahead/lookbehind constraints and basic regular
-  expressions (flag `b`) report "not implemented yet". Character classes
-  use Unicode properties. `normalize()`, `is_normalized()` and `casefold()`
+  Regular expressions follow `regexec.c` for where a match is and what its
+  parentheses hold. Only whether there is a match, and where the first one
+  begins, comes from the `regex` crate if it can tell (it is the same and
+  faster). The limit at which a pattern is "too complex" is another one.
+  Character classes use Unicode properties. `normalize()`, `is_normalized()` and `casefold()`
   parse but are not implemented (they need the Unicode normalization
   tables).
 

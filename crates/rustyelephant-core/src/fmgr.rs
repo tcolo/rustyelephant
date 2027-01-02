@@ -26,6 +26,7 @@ use crate::adt::hashfn::HashOp;
 use crate::numeric::NumOp;
 use crate::adt::int::IntOp;
 use crate::adt::regexp::RegexpOp;
+use crate::stats_import::Import;
 use crate::adt::varlena::TextOp;
 use crate::plan::RandomOp;
 use crate::datetime_ops::DtOp;
@@ -833,6 +834,12 @@ static CAT_TABLE: &[(&str, CatFunc, ArgMode)] = &[
     ("pg_blocking_pids", C::BlockingPids, Declared),
     ("pg_safe_snapshot_blocking_pids", C::SafeSnapshotBlockingPids, Declared),
     ("pg_notify", C::Notify, Declared),
+    ("pg_restore_relation_stats", C::Statistics(Import::RestoreRelation), Declared),
+    ("pg_clear_relation_stats", C::Statistics(Import::ClearRelation), Declared),
+    ("pg_restore_attribute_stats", C::Statistics(Import::RestoreAttribute), Declared),
+    ("pg_clear_attribute_stats", C::Statistics(Import::ClearAttribute), Declared),
+    ("pg_restore_extended_stats", C::Statistics(Import::RestoreExtended), Declared),
+    ("pg_clear_extended_stats", C::Statistics(Import::ClearExtended), Declared),
     ("pg_notification_queue_usage", C::QueueUsage, Declared),
     ("pg_advisory_lock_int8", C::AdvisoryLock { shared: false, session: true, wait: true }, Declared),
     ("pg_advisory_lock_int4", C::AdvisoryLock { shared: false, session: true, wait: true }, Declared),

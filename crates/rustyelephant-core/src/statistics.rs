@@ -70,6 +70,8 @@ pub struct TableStats {
     pub pages: i32,
     /// relallvisible: how many of them VACUUM has seen
     pub visible: i32,
+    /// relallfrozen: only statistics from elsewhere have it
+    pub frozen: i32,
     /// read when they are needed
     bytes: Arc<Vec<u8>>,
     columns: OnceLock<Vec<ColumnStats>>,
@@ -111,13 +113,13 @@ impl TableStats {
     pub fn load(rows: &[Row]) -> Option<TableStats> {
         let Datum::Text(sizes) = rows.first()?.get(2)? else { return None };
         let mut sizes = sizes.split(' ');
-        let (tuples, pages, visible) = (sizes.next()?, sizes.next()?, sizes.next().unwrap_or("0"));
+        let (tuples, pages, visible, frozen) = (sizes.next()?, sizes.next()?, sizes.next().unwrap_or("0"), sizes.next().unwrap_or("0"));
         let mut bytes = Vec::new();
         for r in rows {
             let Datum::Bytea(b) = r.get(4)? else { return None };
             bytes.extend_from_slice(b);
         }
-        Some(TableStats { tuples: tuples.parse().ok()?, pages: pages.parse().ok()?, visible: visible.parse().ok()?, bytes: bytes.into(), columns: OnceLock::new(), extended: OnceLock::new() })
+        Some(TableStats { tuples: tuples.parse().ok()?, pages: pages.parse().ok()?, visible: visible.parse().ok()?, frozen: frozen.parse().ok()?, bytes: bytes.into(), columns: OnceLock::new(), extended: OnceLock::new() })
     }
 }
 
@@ -151,13 +153,13 @@ fn key(rel: u32, piece: usize) -> Vec<Datum> {
     vec![Datum::Text(format!("\u{1}stats {rel} {piece:05}"))]
 }
 
-fn store(storage: &Storage, txn: &Txn, rel: u32, tuples: f32, pages: i32, visible: i32, bytes: Arc<Vec<u8>>) -> PgResult<()> {
+fn store(storage: &Storage, txn: &Txn, rel: u32, tuples: f32, pages: i32, (visible, frozen): (i32, i32), bytes: Arc<Vec<u8>>) -> PgResult<()> {
     remove(storage, txn, rel)?;
     let none: &[u8] = &[];
     let pieces = if bytes.is_empty() { vec![none] } else { bytes.chunks(PIECE).collect() };
     for (i, p) in pieces.into_iter().enumerate() {
         let k = key(rel, i);
-        let sizes = if i == 0 { format!("{tuples} {pages} {visible}") } else { String::new() };
+        let sizes = if i == 0 { format!("{tuples} {pages} {visible} {frozen}") } else { String::new() };
         let row = vec![k[0].clone(), Datum::Int8(rel as i64), Datum::Text(sizes), Datum::Text("stats".into()), Datum::Bytea(p.to_vec().into())];
         storage.write(txn, CATALOG_TREE, k, WriteMode::Insert, Some(row))?;
     }
@@ -239,7 +241,28 @@ pub fn set_sizes(storage: &Storage, txn: &Txn, cat: &Catalog, sizes: &[Size], ro
             _ => return crate::pg_err!("23502", "null value in column \"{}\" of relation \"pg_class\" violates not-null constraint", if *size == Size::Tuples { "reltuples" } else if *size == Size::Pages { "relpages" } else { "relallvisible" }),
         }
     }
-    store(storage, txn, *oid, s.tuples, s.pages, s.visible, s.bytes)
+    store(storage, txn, *oid, s.tuples, s.pages, (s.visible, s.frozen), s.bytes)
+}
+
+/// relation_statistics_update_internal(), for a table or an index
+pub fn update_sizes(storage: &Storage, txn: &Txn, rel: u32, tuples: Option<f32>, pages: Option<i32>, visible: Option<i32>, frozen: Option<i32>) -> PgResult<()> {
+    let s = of(storage, txn, rel)?;
+    store(storage, txn, rel, tuples.unwrap_or(s.tuples), pages.unwrap_or(s.pages), (visible.unwrap_or(s.visible), frozen.unwrap_or(s.frozen)), s.bytes)
+}
+
+/// Statistics by their name
+pub fn find(storage: &Storage, txn: &Txn, rel: u32, name: &str, inherited: bool) -> PgResult<Option<ColumnStats>> {
+    Ok(of(storage, txn, rel)?.columns().iter().find(|c| c.name == name && c.inherited == inherited).cloned())
+}
+
+/// Some of the statistics are instead of others
+pub fn replace(storage: &Storage, txn: &Txn, t: &Table, gone: &dyn Fn(&str, bool) -> bool, new: Vec<ColumnStats>) -> PgResult<()> {
+    let s = of(storage, txn, t.oid)?;
+    let mut all: Vec<ColumnStats> = s.columns().iter().filter(|c| !gone(&c.name, c.inherited)).cloned().chain(new).collect();
+    all.sort_by_key(|c| (t.column_index(&c.name).unwrap_or(usize::MAX), c.inherited));
+    let mut bytes = Vec::new();
+    all.iter().for_each(|c| write_column(&mut bytes, c));
+    store(storage, txn, t.oid, s.tuples, s.pages, (s.visible, s.frozen), bytes.into())
 }
 
 /// Some of the statistics are of something that is gone
@@ -250,7 +273,7 @@ pub fn forget(storage: &Storage, txn: &Txn, rel: u32, gone: &dyn Fn(&str) -> boo
     }
     let mut bytes = Vec::new();
     s.columns().iter().filter(|c| !gone(&c.name)).for_each(|c| write_column(&mut bytes, c));
-    store(storage, txn, rel, s.tuples, s.pages, s.visible, bytes.into())
+    store(storage, txn, rel, s.tuples, s.pages, (s.visible, s.frozen), bytes.into())
 }
 
 /// A column has another name
@@ -264,26 +287,27 @@ pub fn rename_column(storage: &Storage, txn: &Txn, rel: u32, from: &str, to: &st
         let name = if c.name == from { to.to_string() } else { c.name.clone() };
         write_column(&mut bytes, &ColumnStats { name, ..c.clone() });
     }
-    store(storage, txn, rel, s.tuples, s.pages, s.visible, bytes.into())
+    store(storage, txn, rel, s.tuples, s.pages, (s.visible, s.frozen), bytes.into())
 }
 
 /// TRUNCATE: the table is as if it was new, but the values that will be
 /// there are thought to be like those that were
 pub fn truncated(storage: &Storage, txn: &Txn, rel: u32) -> PgResult<()> {
     let s = of(storage, txn, rel)?;
-    if s.tuples == -1.0 && s.pages == 0 { Ok(()) } else { store(storage, txn, rel, -1.0, 0, 0, s.bytes) }
+    if s.tuples == -1.0 && s.pages == 0 { Ok(()) } else { store(storage, txn, rel, -1.0, 0, (0, 0), s.bytes) }
 }
 
 /// index_update_stats(), and VACUUM: the rows have been counted
 pub fn counted(storage: &Storage, txn: &Txn, t: &Table, rows: &[(Vec<Datum>, Row)], vacuum: bool) -> PgResult<()> {
-    if t.partitioned() {
+    // (without autovacuum the user may not expect that they change)
+    if t.partitioned() || !vacuum && !(crate::autovacuum::active() && crate::autovacuum::enabled(t)) {
         return Ok(());
     }
     let s = of(storage, txn, t.oid)?;
     let (n, pages) = heap_size(t, rows.iter().map(|r| &r.1));
     let tuples = if n == 0 && s.tuples < 0.0 && !vacuum { -1.0 } else { n as f32 };
     let visible = if vacuum { pages } else { s.visible.min(pages) };
-    if (tuples, pages, visible) == (s.tuples, s.pages, s.visible) { Ok(()) } else { store(storage, txn, t.oid, tuples, pages, visible, s.bytes) }
+    if (tuples, pages, visible) == (s.tuples, s.pages, s.visible) { Ok(()) } else { store(storage, txn, t.oid, tuples, pages, (visible, s.frozen.min(visible)), s.bytes) }
 }
 
 // ----------------------------------------------------------------------
@@ -517,6 +541,15 @@ pub fn relation_size(cat: &Catalog, oid: u32, table: bool, indexes: bool) -> Opt
     Some(own + if indexes { t.indexes.iter().map(|i| index(i.oid)).sum() } else { 0 })
 }
 
+/// relpages of an index
+pub fn index_pages(cat: &Catalog, t: &Table, oid: u32) -> i32 {
+    match (cat.stats.get(&oid), &cat.storage.0) {
+        (Some(s), _) => s.pages,
+        (None, Some(storage)) if !t.partitioned() => storage.leaves(oid).1.max(1) as i32,
+        _ => 0,
+    }
+}
+
 /// How many rows there are, and the pages that they fill
 pub(crate) fn heap_size<'r>(t: &Table, rows: impl Iterator<Item = &'r Row>) -> (usize, i32) {
     let mut h = Heap::default();
@@ -706,7 +739,12 @@ pub fn analyze(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
     found.sort_by_key(|c| (t.column_index(&c.name).unwrap_or(usize::MAX), c.inherited));
     let mut bytes = Vec::new();
     found.iter().for_each(|c| write_column(&mut bytes, c));
-    store(storage, txn, t.oid, tuples as f32, pages, old.visible.min(pages.max(0)), bytes.into())?;
+    let visible = old.visible.min(pages.max(0));
+    store(storage, txn, t.oid, tuples as f32, pages, (visible, old.frozen.min(visible)), bytes.into())?;
+    // (what was said of the indexes)
+    for i in crate::inherit::indexes(t) {
+        remove(storage, txn, i.oid)?;
+    }
     Ok((!t.partitioned()).then_some(tuples as i64))
 }
 
