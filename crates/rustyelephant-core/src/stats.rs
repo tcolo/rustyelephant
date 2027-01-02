@@ -13,7 +13,7 @@ use crate::datetime::now_usecs;
 use crate::storage::codec;
 use crate::types::Datum;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use crate::fast::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
 

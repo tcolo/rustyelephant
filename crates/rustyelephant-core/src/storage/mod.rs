@@ -43,7 +43,8 @@ use crate::catalog::Row;
 use crate::error::{PgError, PgResult};
 use std::cmp::Ordering;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use crate::fast::HashMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -1193,7 +1194,7 @@ impl Storage {
         }
         let mut inner = Inner {
             bt: Btrees::new(dir.map(|d| d.to_path_buf())),
-            xacts: HashMap::new(),
+            xacts: HashMap::default(),
             active: BTreeMap::new(),
             next_oxid: 1,
             first_oxid: 1,
@@ -1202,8 +1203,8 @@ impl Storage {
             undo: Undo::new(),
             crowded: 0,
             purge: VecDeque::new(),
-            waits: HashMap::new(),
-            owners: HashMap::new(),
+            waits: HashMap::default(),
+            owners: HashMap::default(),
             wal: None,
             synced: Default::default(),
             committing: VecDeque::new(),
@@ -1219,8 +1220,8 @@ impl Storage {
             dir: dir.map(|d| d.to_path_buf()),
             opts,
             commits_since_prune: 0,
-            last_write: HashMap::new(),
-            ddl_change: HashMap::new(),
+            last_write: HashMap::default(),
+            ddl_change: HashMap::default(),
             locks: Locks::default(),
             row_locks: BTreeMap::new(),
             queues: BTreeMap::new(), predicates: Default::default(),
@@ -3683,7 +3684,7 @@ fn recover(g: &mut Inner, dir: &Path) -> PgResult<()> {
         log.1 = wal::valid_end(&log.0)?;
     }
     for (i, (path, end)) in logs.iter().enumerate() {
-        let torn = fs::metadata(path).is_ok_and(|m| m.len() > *end);
+        let torn = wal::torn(path, *end)?;
         if torn && logs[i + 1..].iter().any(|l| l.1 > 0) {
             return Err(PgError::new("XX001", format!("invalid record at {end} in {}", path.display())));
         }

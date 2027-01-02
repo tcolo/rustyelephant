@@ -357,7 +357,8 @@ impl WalReader {
         let mut head = [0; 8];
         f.read_exact(&mut head).map_err(io_err)?;
         let [len, crc] = [0, 4].map(|i| u32::from_le_bytes(head[i..i + 4].try_into().expect("4 bytes")));
-        if self.pos + 8 + len as u64 > self.size {
+        // (none is empty: this is what WalWriter::prepare() has written)
+        if len == 0 || self.pos + 8 + len as u64 > self.size {
             return Ok(None);
         }
         let mut p = vec![0; len as usize];
@@ -380,6 +381,24 @@ pub fn valid_end(path: &Path) -> PgResult<u64> {
         }
     }
     Ok(end)
+}
+
+/// Is there something after the end that is more than what was written ahead?
+pub fn torn(path: &Path, end: u64) -> PgResult<bool> {
+    let mut f = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(io_err(e)),
+    };
+    f.seek(SeekFrom::Start(end)).map_err(io_err)?;
+    let mut b = vec![0; 1 << 16];
+    loop {
+        match f.read(&mut b).map_err(io_err)? {
+            0 => return Ok(false),
+            n if b[..n].iter().any(|x| *x != 0) => return Ok(true),
+            _ => {}
+        }
+    }
 }
 
 /// Read the records up to valid_end(), one after the other
@@ -414,9 +433,14 @@ pub struct WalWriter {
     /// where the file begins in the log as a whole (a checkpoint begins a
     /// new file)
     start: u64,
+    /// how long the file is: zeros follow the last record
+    ready: u64,
     /// fsync on commit (synchronous_commit = on)
     pub sync: bool,
 }
+
+/// So much of the file is written ahead (XLogFileInit())
+const AHEAD: u64 = 256 << 10;
 
 /// XLogFlush(): how far the log is on disk. Commits that come while one
 /// waits for the disk wait for the next time together, and one of them does
@@ -486,7 +510,7 @@ impl WalWriter {
         let mut file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path).map_err(io_err)?;
         file.set_len(valid_end).map_err(io_err)?;
         file.seek(SeekFrom::Start(valid_end)).map_err(io_err)?;
-        Ok(WalWriter { file: Arc::new(file), pending: Vec::new(), size: valid_end, start, sync: true })
+        Ok(WalWriter { file: Arc::new(file), pending: Vec::new(), size: valid_end, start, ready: valid_end, sync: true })
     }
 
     /// It goes on where another file of the log ends
@@ -508,6 +532,25 @@ impl WalWriter {
         s.lock().written = self.end();
     }
 
+    /// The next `n` bytes are about to be written at `at`. To sync a file that
+    /// has become longer takes the file system a commit of its own, so that
+    /// it becomes longer by a large piece at a time. (A large record is not
+    /// written twice for that)
+    fn prepare(&mut self, at: u64, n: usize) -> std::io::Result<()> {
+        let end = at + n as u64;
+        if self.sync && end > self.ready && n as u64 <= AHEAD / 8 {
+            static ZEROS: [u8; AHEAD as usize] = [0; AHEAD as usize];
+            let mut f = &*self.file;
+            // (without space for that, there may still be some for the record)
+            if f.seek(SeekFrom::Start(self.ready)).and_then(|_| f.write_all(&ZEROS)).is_ok() {
+                self.ready += AHEAD;
+            }
+            f.seek(SeekFrom::Start(at))?;
+        }
+        self.ready = self.ready.max(end);
+        Ok(())
+    }
+
     /// Buffer a record (written out with the next flush).
     pub fn append(&mut self, rec: &WalRecord) {
         let b = encode(rec);
@@ -522,7 +565,7 @@ impl WalWriter {
         self.flush(false)?;
         let before = self.size;
         self.commit_in(oxid, csn, ops, RECORD).inspect_err(|_| {
-            self.size = before;
+            (self.size, self.ready) = (before, before);
             let _ = self.file.set_len(before);
             let _ = (&*self.file).seek(SeekFrom::Start(before));
         })
@@ -552,6 +595,7 @@ impl WalWriter {
             let crc = !data.iter().fold(codec::crc32c_more(!0, &p[8..]), |crc, x| codec::crc32c_more(crc, x));
             p[..4].copy_from_slice(&n.to_le_bytes());
             p[4..8].copy_from_slice(&crc.to_le_bytes());
+            self.prepare(self.size, len + 8).map_err(io_err)?;
             // (one write for a small one)
             match &data[..] {
                 [x] => {
@@ -573,6 +617,7 @@ impl WalWriter {
     /// Write buffered records; with `durable` also fdatasync.
     pub fn flush(&mut self, durable: bool) -> PgResult<()> {
         if !self.pending.is_empty() {
+            self.prepare(self.size - self.pending.len() as u64, self.pending.len()).map_err(io_err)?;
             (&*self.file).write_all(&self.pending).map_err(io_err)?;
             self.pending.clear();
         }
@@ -680,13 +725,36 @@ mod tests {
             w.append(r);
         }
         w.flush(true).unwrap();
-        // simulate a torn write: half a record at the end
-        let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+        // (zeros follow)
+        assert!(std::fs::metadata(&path).unwrap().len() >= w.size + AHEAD / 2);
+        assert_eq!(read_all(&path).unwrap(), (recs.clone(), w.size));
+        // simulate a torn write: half a record at the end, before the zeros
+        // and without them
         let partial = encode(&recs[1]);
-        f.write_all(&partial[..partial.len() / 2]).unwrap();
+        for cut in [false, true] {
+            let mut f = OpenOptions::new().write(true).open(&path).unwrap();
+            if cut {
+                f.set_len(w.size).unwrap();
+            }
+            f.seek(SeekFrom::Start(w.size)).unwrap();
+            f.write_all(&partial[..partial.len() / 2]).unwrap();
+            assert_eq!(read_all(&path).unwrap(), (recs.clone(), w.size));
+        }
+        // it goes on after the last whole record, across the end of what is
+        // ready, and after a large one that is not written ahead
+        let mut w = WalWriter::open(&path, w.size, 0).unwrap();
+        let mut all = recs.clone();
+        for i in 0..4000 {
+            let text = "y".repeat(if i % 1500 == 1499 { AHEAD as usize * 2 } else { 200 });
+            let rec = WalRecord::Commit { oxid: i, csn: i, ops: vec![WalOp::Put { tree: 1, key: vec![Datum::Int8(i as i64)], row: vec![Datum::Text(text)] }] };
+            w.append(&rec);
+            w.flush(false).unwrap();
+            all.push(rec);
+        }
         let (back, end) = read_all(&path).unwrap();
-        assert_eq!(back, recs);
+        assert!(back == all);
         assert_eq!(end, w.size);
+        assert!(std::fs::metadata(&path).unwrap().len() <= end + AHEAD);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

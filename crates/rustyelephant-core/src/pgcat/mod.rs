@@ -17,7 +17,7 @@ pub mod parse_func;
 pub mod parse_oper;
 pub mod sysviews;
 
-use std::collections::HashMap;
+use crate::fast::HashMap;
 use std::sync::OnceLock;
 
 /// A pg_type row (the columns rustyelephant uses).
@@ -144,11 +144,11 @@ struct Index {
 fn index() -> &'static Index {
     static I: OnceLock<Index> = OnceLock::new();
     I.get_or_init(|| {
-        let mut procs_by_name: HashMap<&'static str, Vec<&'static PgProc>> = HashMap::new();
+        let mut procs_by_name: HashMap<&'static str, Vec<&'static PgProc>> = HashMap::default();
         for p in data::PROCS {
             procs_by_name.entry(p.name).or_default().push(p);
         }
-        let mut operators_by_name: HashMap<&'static str, Vec<&'static PgOperator>> = HashMap::new();
+        let mut operators_by_name: HashMap<&'static str, Vec<&'static PgOperator>> = HashMap::default();
         for o in data::OPERATORS {
             operators_by_name.entry(o.name).or_default().push(o);
         }

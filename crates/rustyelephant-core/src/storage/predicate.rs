@@ -23,7 +23,8 @@ use super::{Key, Oxid, TreeId};
 use crate::error::{PgError, PgResult, code};
 use crate::types::Datum;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use crate::fast::HashMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// SerCommitSeqNo
 pub type Seq = u64;

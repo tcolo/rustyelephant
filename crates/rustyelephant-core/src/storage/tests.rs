@@ -1350,8 +1350,15 @@ fn logs(dir: &std::path::Path) -> usize {
 /// another file, and a crash needs both
 #[test]
 fn two_files_of_the_log() {
+    // (what is synced is written ahead: zeros are no record that is broken)
+    for sync_commit in [false, true] {
+        two_files(sync_commit);
+    }
+}
+
+fn two_files(sync_commit: bool) {
     let dir = tmpdir("twologs");
-    let open = || Storage::open(Some(&dir), Options { sync_commit: false, ..Options::default() }).unwrap();
+    let open = || Storage::open(Some(&dir), Options { sync_commit, ..Options::default() }).unwrap();
     let mut s = open();
     setup(&s, 720);
     fill(&s, 720, 0..3000);
@@ -1372,20 +1379,33 @@ fn two_files_of_the_log() {
         assert!(writes > 2, "round {round}: {writes}");
         assert_eq!(logs(&dir), 1);
         from += 1001 + writes;
-        // and now it stays like that
+        // and now it stays like that, with two files
         fill(&s, 720, from..from + 500);
-        FAIL_AFTER.set(Some(writes as u32 - 1));
-        while s.checkpoint().is_ok() {
+        let mut n = 0;
+        while logs(&dir) < 2 {
+            FAIL_AFTER.set(Some(n));
+            n = if s.checkpoint().is_ok() { 0 } else { n + 1 };
+            FAIL_AFTER.set(None);
             fill(&s, 720, from + 500..from + 501);
             from += 1;
-            FAIL_AFTER.set(Some(0));
         }
-        FAIL_AFTER.set(None);
         delete(&s, 720, from..from + 250);
         fill(&s, 720, from..from + 250);
         from += 500;
         check_tree(&s, 720);
         drop(s);
+        // (a broken record is one, if there is another file after it)
+        let mut files: Vec<PathBuf> = fs::read_dir(dir.join("wal")).unwrap().map(|f| f.unwrap().path()).collect();
+        files.sort_by_key(|f| f.file_stem().unwrap().to_str().unwrap().parse::<u64>().unwrap());
+        assert_eq!(files.len(), 2);
+        let mut bytes = fs::read(&files[0]).unwrap();
+        let end = wal::valid_end(&files[0]).unwrap() as usize;
+        assert_eq!(bytes.len() > end, sync_commit);
+        bytes[end - 1] ^= 1;
+        fs::write(&files[0], &bytes).unwrap();
+        assert_eq!(Storage::open(Some(&dir), Options::default()).err().expect("the log is damaged").sqlstate, "XX001");
+        bytes[end - 1] ^= 1;
+        fs::write(&files[0], &bytes).unwrap();
         s = open();
         let r = s.begin();
         let keys: Vec<i64> = values(&s, &r, 720).into_iter().map(|v| v.0).collect();
