@@ -4,8 +4,8 @@ PostgreSQL 19.0's regression and isolation tests against rustyelephant, 2 Januar
 
 | Suite | Files identical | Passed | Share |
 |---|---:|---:|---:|
-| Regression (SQL) | 67 of 243 | 51,204 of 55,020 statements | 93.1% |
-| Isolation (concurrent sessions) | 94 of 139 | 1,414 of 1,751 interleavings | 80.8% |
+| Regression (SQL) | 69 of 243 | 51,462 of 55,020 statements | 93.5% |
+| Isolation (concurrent sessions) | 94 of 139 | 1,416 of 1,751 interleavings | 80.9% |
 
 A statement passes only if its whole output is byte for byte PostgreSQL's, messages and plans included. One different statement is enough for a file not to be identical.
 
@@ -17,12 +17,12 @@ This file is written by `tests/pg_regress/results.py` from the two `baseline.jso
 
 | Statements passed | Files |
 |---|---:|
-| identical | 67 |
-| 95% and more | 66 |
-| 90% to 95% | 36 |
-| 75% to 90% | 42 |
-| 50% to 75% | 20 |
-| less than 50% | 12 |
+| identical | 69 |
+| 95% and more | 70 |
+| 90% to 95% | 37 |
+| 75% to 90% | 38 |
+| 50% to 75% | 19 |
+| less than 50% | 10 |
 
 ## Where most is missing: regression files
 
@@ -30,24 +30,24 @@ This file is written by `tests/pg_regress/results.py` from the two `baseline.jso
 |---|---:|---:|---:|---|
 | foreign_key | 186 | 1,540 / 1,726 | 89.2% | `foreign keys whose columns need a cast of CREATE CAST are not implemented yet` |
 | join | 177 | 905 / 1,082 | 83.6% | `column "xN" does not exist` |
-| tablespace | 176 | 86 / 262 | 32.8% | `tablespace "regress_tblspace" does not exist` |
 | create_am | 101 | 42 / 143 | 29.4% | `ALTER TABLE ... SET is not implemented yet` |
 | stats_rewrite | 96 | 73 / 169 | 43.2% | `syntax error at or near "'test'"` |
 | window | 93 | 366 / 459 | 79.7% | `RANGE with offset PRECEDING/FOLLOWING is not supported for these types` |
 | rowtypes_alter | 92 | 405 / 497 | 81.5% | `cached plan must not change result type` |
 | misc_functions | 90 | 72 / 162 | 44.4% | `function test_canonicalize_path(unknown) does not exist` |
-| alter_table | 88 | 1,762 / 1,850 | 95.2% | `"my_locks" is not a table` |
-| stats | 71 | 436 / 507 | 86.0% | `syntax error at or near ":"` |
+| alter_table | 85 | 1,765 / 1,850 | 95.4% | `"my_locks" is not a table` |
 | create_view | 69 | 277 / 346 | 80.1% | `relation "ttNv" does not exist` |
-| updatable_views | 64 | 1,140 / 1,204 | 94.7% | `MERGE into a view with INSTEAD OF triggers is not implemented yet` |
+| stats | 68 | 439 / 507 | 86.6% | `syntax error at or near ":"` |
+| updatable_views | 63 | 1,141 / 1,204 | 94.8% | `MERGE into a view with INSTEAD OF triggers is not implemented yet` |
 | subselect | 62 | 380 / 442 | 86.0% | `syntax error at or near "system"` |
 | privileges | 57 | 1,425 / 1,482 | 96.2% | `relation "sro_mv" does not exist` |
 | create_index | 55 | 666 / 721 | 92.4% | `relation "pg_toast.pg_toast_N" does not exist` |
 | tablesample | 50 | 10 / 60 | 16.7% | `syntax error at or near "SYSTEM"` |
-| psql | 49 | 1,226 / 1,275 | 96.2% | `there is no parameter $N` |
 | groupingsets | 48 | 177 / 225 | 78.7% | different output |
+| psql | 48 | 1,227 / 1,275 | 96.2% | `there is no parameter $N` |
 | vacuum | 47 | 315 / 362 | 87.0% | `function pg_column_toast_chunk_id(text) is not implemented yet` |
 | temp | 46 | 165 / 211 | 78.2% | `syntax error at or near "'twophase_tab'"` |
+| create_type | 45 | 53 / 98 | 54.1% | `type "widget" does not exist` |
 
 ## Where most is missing: isolation tests
 
@@ -64,45 +64,39 @@ This file is written by `tests/pg_regress/results.py` from the two `baseline.jso
 | detach-partition-concurrently-3 | 11 | 8 / 19 | 42.1% | `canceling statement due to user request` |
 | type-ddl-locking | 11 | 0 / 11 | 0.0% | `type "testdom" does not exist` |
 | inherit-temp | 9 | 0 / 9 | 0.0% | different output |
-| merge-update | 9 | 8 / 17 | 47.1% | `EXPLAIN ANALYZE is only implemented for queries` |
+| merge-update | 8 | 9 / 17 | 52.9% | `MERGE command cannot affect row a second time` |
 | propagate-lock-delete | 8 | 0 / 8 | 0.0% | `setup failed: ERROR:  there is no unique constraint matching given keys for referenced table "parent"` |
 | rowtypes-alter | 7 | 0 / 7 | 0.0% | different output |
 | intra-grant-inplace | 6 | 4 / 10 | 40.0% | stopped: timeout |
-| tablespace-dependency-locking | 6 | 0 / 6 | 0.0% | `setup failed: ERROR:  CREATE TABLESPACE is not implemented yet` |
 | insert-conflict-specconflict | 5 | 0 / 5 | 0.0% | stopped: timeout |
 | reindex-concurrently | 5 | 1 / 6 | 16.7% | different output |
 | horizons | 5 | 0 / 5 | 0.0% | different output |
+| tablespace-dependency-locking | 5 | 1 / 6 | 16.7% | `tablespace "regress_dependency_tablespace" does not exist` |
 | sequence-ddl | 4 | 1 / 5 | 20.0% | `nextval: reached maximum value of sequence "seqN" (N)` |
 
 ## Most frequent reasons in the regression files
 
-1,840 statements fail without an error, with different output (often a plan of EXPLAIN or a different message). 320 only follow an earlier error in their transaction. The errors of the others:
+1,765 statements fail without an error, with different output (often a plan of EXPLAIN or a different message). 312 only follow an earlier error in their transaction. The errors of the others:
 
 | Statements | Files | Error |
 |---:|---:|---|
 | 31 | 5 | `syntax error at or near ":"` |
 | 24 | 1 | `function test_enc_conversion(bytea, text, text, boolean) does not exist` |
 | 22 | 1 | `function test_canonicalize_path(unknown) does not exist` |
-| 22 | 2 | `tablespace "regress_tblspace" does not exist` |
 | 21 | 1 | `type xml is not implemented yet` |
 | 20 | 11 | `LANGUAGE c is not implemented yet` |
 | 20 | 3 | `ALTER TABLE ... SET is not implemented yet` |
 | 19 | 1 | `subscription "regress_testsubN" does not exist` |
 | 17 | 8 | `could not access file "/nonexistent/regress.so": No such file or directory` |
-| 17 | 6 | `EXPLAIN ANALYZE is only implemented for queries` |
 | 17 | 1 | `syntax error at or near ":="` |
-| 17 | 1 | `syntax error at or near "TABLESPACE"` |
 | 16 | 1 | `syntax error at or near "OVERLAPS"` |
 | 15 | 1 | `relation "virtual_gen_stats" does not exist` |
 | 14 | 1 | `function binary_coercible(oid, oid) does not exist` |
 | 14 | 1 | `syntax error at or near "SYSTEM"` |
-| 12 | 2 | `ALTER CONVERSION is not implemented yet` |
-| 11 | 3 | `syntax error at or near "EXECUTE"` |
 | 10 | 2 | `type "internal" does not exist` |
 | 10 | 2 | `syntax error at or near "WITH"` |
 | 10 | 1 | `relation "circles" does not exist` |
 | 10 | 1 | `function test_pglz_decompress(bytea, integer, boolean) does not exist` |
-| 10 | 1 | `relation "testschema.test_default_tab_p" does not exist` |
 | 9 | 3 | `function pg_column_compression(text) is not implemented yet` |
 | 9 | 5 | `syntax error at or near "("` |
 | 9 | 2 | `type "widget" does not exist` |
@@ -112,20 +106,26 @@ This file is written by `tests/pg_regress/results.py` from the two `baseline.jso
 | 9 | 1 | `function currtidN(text, tid) is not implemented yet` |
 | 9 | 2 | `there is no parameter $N` |
 | 9 | 1 | `function pg_stat_get_backend_io(integer) is not implemented yet` |
-| 9 | 1 | `relation "testschema.test_default_tab" does not exist` |
 | 8 | 2 | `a literal of this type cannot be transformed yet` |
 | 8 | 3 | `column "ctid" does not exist` |
-| 8 | 4 | `CREATE CONVERSION is not implemented yet` |
 | 8 | 1 | `function pg_get_acl(oid, oid, integer) is not implemented yet` |
 | 8 | 1 | `syntax error at or near "SECURITY"` |
 | 8 | 2 | `syntax error at or near "BERNOULLI"` |
 | 8 | 2 | `relation "gtest_tableoid" does not exist` |
+| 8 | 1 | `ALTER LANGUAGE is not implemented yet` |
+| 8 | 1 | `relation "psql_pipeline_defer" does not exist` |
+| 7 | 3 | `type "cstring" does not exist` |
+| 7 | 1 | `MERGE into a view with INSTEAD OF triggers is not implemented yet` |
+| 7 | 2 | `CREATE ACCESS is not implemented yet` |
+| 7 | 5 | `ctid is not implemented here yet` |
+| 7 | 1 | `foreign keys whose columns need a cast of CREATE CAST are not implemented yet` |
+| 7 | 1 | `RANGE with offset PRECEDING/FOLLOWING is not supported for these types` |
 
 ## All regression files
 
 | Test | Identical | Statements | Share | Most frequent error |
 |---|---|---:|---:|---|
-| test_setup | no | 77 / 82 | 93.9% | `could not access file "/nonexistent/regress.so": No such file or directory` |
+| test_setup | no | 78 / 82 | 95.1% | `could not access file "/nonexistent/regress.so": No such file or directory` |
 | boolean | no | 98 / 99 | 99.0% | `invalid input syntax for type boolean: "of"` |
 | char | no | 27 / 32 | 84.4% | different output |
 | name | yes | 40 / 40 | 100.0% |  |
@@ -184,18 +184,18 @@ This file is written by `tests/pg_regress/results.py` from the two `baseline.jso
 | pg_dependencies | yes | 93 / 93 | 100.0% |  |
 | oid8 | yes | 49 / 49 | 100.0% |  |
 | encoding | no | 3 / 3 | 100.0% | different output |
-| euc_kr | no | 4 / 5 | 80.0% | `invalid source encoding name "EUC_KR"` |
+| euc_kr | yes | 5 / 5 | 100.0% |  |
 | copy | no | 195 / 202 | 96.5% | `foreign-data wrapper "copytest_wrapper" has no handler` |
 | copyselect | no | 35 / 36 | 97.2% | `SELECT ... INTO is not allowed here` |
 | copydml | no | 58 / 62 | 93.5% | `COPY query must have a RETURNING clause` |
-| copyencoding | no | 28 / 36 | 77.8% | `argument to option "encoding" must be a valid encoding name` |
+| copyencoding | no | 34 / 36 | 94.4% | `function pg_read_binary_file(text) is not implemented yet` |
 | insert | no | 386 / 402 | 96.0% | `subfield "ifN" is of type text[] but expression is of type text` |
 | insert_conflict | no | 343 / 353 | 97.2% | `syntax error at or near "("` |
 | create_function_c | no | 6 / 10 | 60.0% | `syntax error at or near "LOAD"` |
 | create_misc | no | 87 / 88 | 98.9% | different output |
 | create_operator | yes | 120 / 120 | 100.0% |  |
 | create_procedure | no | 109 / 115 | 94.8% | `procedure cp_testfuncN(integer) does not exist` |
-| create_table | no | 305 / 348 | 87.6% | `aggregate functions are not allowed in partition bound expressions` |
+| create_table | no | 310 / 348 | 89.1% | `aggregate functions are not allowed in partition bound expressions` |
 | create_type | no | 53 / 98 | 54.1% | `type "widget" does not exist` |
 | create_schema | yes | 34 / 34 | 100.0% |  |
 | create_index | no | 666 / 721 | 92.4% | `relation "pg_toast.pg_toast_N" does not exist` |
@@ -212,15 +212,15 @@ This file is written by `tests/pg_regress/results.py` from the two `baseline.jso
 | inherit | no | 979 / 1,003 | 97.6% | different output |
 | typed_table | yes | 37 / 37 | 100.0% |  |
 | vacuum | no | 315 / 362 | 87.0% | `function pg_column_toast_chunk_id(text) is not implemented yet` |
-| drop_if_exists | no | 140 / 161 | 87.0% | `DROP CONVERSION is not implemented yet` |
-| updatable_views | no | 1,140 / 1,204 | 94.7% | `MERGE into a view with INSTEAD OF triggers is not implemented yet` |
+| drop_if_exists | no | 145 / 161 | 90.1% | `DROP DATABASE is not implemented yet` |
+| updatable_views | no | 1,141 / 1,204 | 94.8% | `MERGE into a view with INSTEAD OF triggers is not implemented yet` |
 | roleattributes | yes | 80 / 80 | 100.0% |  |
 | create_am | no | 42 / 143 | 29.4% | `ALTER TABLE ... SET is not implemented yet` |
 | hash_func | no | 30 / 44 | 68.2% | `function hash_record(hash_test_tN) is not implemented yet` |
 | errors | no | 82 / 87 | 94.3% | `DROP TUPLE is not implemented yet` |
 | infinite_recurse | yes | 8 / 8 | 100.0% |  |
 | sanity_check | no | 2 / 3 | 66.7% | different output |
-| select_into | no | 54 / 67 | 80.6% | `syntax error at or near "EXECUTE"` |
+| select_into | no | 65 / 67 | 97.0% | `DECLARE CURSOR can only be used in transaction blocks` |
 | select_distinct | no | 94 / 101 | 93.1% | different output |
 | select_distinct_on | no | 20 / 23 | 87.0% | different output |
 | select_implicit | no | 42 / 44 | 95.5% | different output |
@@ -248,10 +248,10 @@ This file is written by `tests/pg_regress/results.py` from the two `baseline.jso
 | init_privs | yes | 4 / 4 | 100.0% |  |
 | security_label | no | 20 / 28 | 71.4% | `syntax error at or near "SECURITY"` |
 | collate | no | 147 / 149 | 98.7% | different output |
-| matview | no | 182 / 191 | 95.3% | `EXPLAIN ANALYZE is only implemented for queries` |
+| matview | no | 185 / 191 | 96.9% | `type "unknown" does not exist` |
 | lock | no | 128 / 134 | 95.5% | `infinite recursion detected in rules for relation "lock_viewN"` |
 | replica_identity | yes | 86 / 86 | 100.0% |  |
-| rowsecurity | no | 1,300 / 1,329 | 97.8% | `syntax error at or near "BERNOULLI"` |
+| rowsecurity | no | 1,301 / 1,329 | 97.9% | `syntax error at or near "BERNOULLI"` |
 | object_address | no | 87 / 90 | 96.7% | `CREATE TRANSFORM is not implemented yet` |
 | tablesample | no | 10 / 60 | 16.7% | `syntax error at or near "SYSTEM"` |
 | groupingsets | no | 177 / 225 | 78.7% | different output |
@@ -263,18 +263,18 @@ This file is written by `tests/pg_regress/results.py` from the two `baseline.jso
 | brin_bloom | no | 38 / 40 | 95.0% | `ctid is not implemented here yet` |
 | brin_multi | no | 175 / 179 | 97.8% | `ctid is not implemented here yet` |
 | create_table_like | no | 200 / 209 | 95.7% | `primary key constraints are not supported on foreign tables` |
-| alter_generic | no | 300 / 336 | 89.3% | `ALTER CONVERSION is not implemented yet` |
+| alter_generic | no | 318 / 336 | 94.6% | `ALTER LANGUAGE is not implemented yet` |
 | alter_operator | yes | 70 / 70 | 100.0% |  |
 | misc | no | 61 / 69 | 88.4% | `LANGUAGE c is not implemented yet` |
 | async | yes | 12 / 12 | 100.0% |  |
 | dbsize | no | 22 / 25 | 88.0% | different output |
-| merge | no | 577 / 597 | 96.6% | `EXPLAIN ANALYZE is only implemented for queries` |
+| merge | no | 583 / 597 | 97.7% | `column t.xmin does not exist` |
 | misc_functions | no | 72 / 162 | 44.4% | `function test_canonicalize_path(unknown) does not exist` |
 | nls | no | 6 / 8 | 75.0% | `LANGUAGE c is not implemented yet` |
 | sysviews | no | 26 / 30 | 86.7% | different output |
 | tsrf | no | 66 / 76 | 86.8% | different output |
 | tid | no | 41 / 50 | 82.0% | `function currtidN(text, tid) is not implemented yet` |
-| tidscan | no | 33 / 49 | 67.3% | `EXPLAIN ANALYZE is only implemented for queries` |
+| tidscan | no | 39 / 49 | 79.6% | different output |
 | tidrangescan | no | 42 / 74 | 56.8% | `internal error: index out of bounds: the len is N but the index is N` |
 | collate.utf8 | yes | 62 / 62 | 100.0% |  |
 | collate.icu.utf8 | yes | 3 / 3 | 100.0% |  |
@@ -283,7 +283,7 @@ This file is written by `tests/pg_regress/results.py` from the two `baseline.jso
 | without_overlaps | yes | 674 / 674 | 100.0% |  |
 | generated_virtual | no | 503 / 519 | 96.9% | `relation "gtest_tableoid" does not exist` |
 | rules | no | 629 / 639 | 98.4% | different output |
-| psql | no | 1,226 / 1,275 | 96.2% | `there is no parameter $N` |
+| psql | no | 1,227 / 1,275 | 96.2% | `there is no parameter $N` |
 | psql_crosstab | yes | 40 / 40 | 100.0% |  |
 | psql_pipeline | no | 345 / 371 | 93.0% | `relation "psql_pipeline_defer" does not exist` |
 | amutils | no | 3 / 10 | 30.0% | `function pg_indexam_has_property(oid, text) is not implemented yet` |
@@ -291,10 +291,10 @@ This file is written by `tests/pg_regress/results.py` from the two `baseline.jso
 | collate.linux.utf8 | yes | 3 / 3 | 100.0% |  |
 | collate.windows.win1252 | yes | 3 / 3 | 100.0% |  |
 | select_parallel | no | 240 / 250 | 96.0% | different output |
-| write_parallel | no | 19 / 22 | 86.4% | `syntax error at or near "execute"` |
+| write_parallel | yes | 22 / 22 | 100.0% |  |
 | vacuum_parallel | no | 14 / 15 | 93.3% | different output |
 | maintain_every | yes | 16 / 16 | 100.0% |  |
-| publication | no | 939 / 945 | 99.4% | `type "xml" does not exist` |
+| publication | no | 940 / 945 | 99.5% | `type "xml" does not exist` |
 | subscription | no | 234 / 265 | 88.3% | `subscription "regress_testsubN" does not exist` |
 | select_views | no | 48 / 52 | 92.3% | `relation "iexit" does not exist` |
 | portals_p2 | yes | 41 / 41 | 100.0% |  |
@@ -331,10 +331,10 @@ This file is written by `tests/pg_regress/results.py` from the two `baseline.jso
 | temp | no | 165 / 211 | 78.2% | `syntax error at or near "'twophase_tab'"` |
 | domain | no | 471 / 486 | 96.9% | `function pg_basetype(regtype) is not implemented yet` |
 | rangefuncs | no | 401 / 428 | 93.7% | `function coalesce(record) does not exist` |
-| prepare | no | 24 / 33 | 72.7% | `syntax error at or near "EXECUTE"` |
-| conversion | no | 22 / 58 | 37.9% | `function test_enc_conversion(bytea, text, text, boolean) does not exist` |
+| prepare | no | 28 / 33 | 84.8% | `type "unknown" does not exist` |
+| conversion | no | 31 / 58 | 53.4% | `function test_enc_conversion(bytea, text, text, boolean) does not exist` |
 | truncate | no | 186 / 193 | 96.4% | different output |
-| alter_table | no | 1,762 / 1,850 | 95.2% | `"my_locks" is not a table` |
+| alter_table | no | 1,765 / 1,850 | 95.4% | `"my_locks" is not a table` |
 | sequence | no | 254 / 265 | 95.8% | `syntax error at or near "SET"` |
 | polymorphism | no | 407 / 439 | 92.7% | `syntax error at or near ":="` |
 | rowtypes | no | 253 / 294 | 86.1% | `could not identify column "fN" in record data type` |
@@ -344,7 +344,7 @@ This file is written by `tests/pg_regress/results.py` from the two `baseline.jso
 | xml | no | 1 / 7 | 14.3% | `relation "xmltest" does not exist` |
 | rowtypes_alter | no | 405 / 497 | 81.5% | `cached plan must not change result type` |
 | partition_join | no | 626 / 650 | 96.3% | `syntax error at or near "TABLESAMPLE"` |
-| partition_prune | no | 773 / 815 | 94.8% | `EXPLAIN of this statement is not implemented yet` |
+| partition_prune | no | 775 / 815 | 95.1% | `EXPLAIN of this statement is not implemented yet` |
 | reloptions | no | 64 / 72 | 88.9% | `relation "pg_class" does not exist` |
 | hash_part | no | 12 / 29 | 41.4% | `function satisfies_hash_partition(oid, integer, integer, integer[]) is not implemented yet` |
 | indexing | no | 621 / 654 | 95.0% | `relation "idxpartN_expr_idx" does not exist` |
@@ -353,7 +353,7 @@ This file is written by `tests/pg_regress/results.py` from the two `baseline.jso
 | tuplesort | no | 101 / 108 | 93.5% | different output |
 | explain | no | 34 / 63 | 54.0% | `EXPLAIN of this statement is not implemented yet` |
 | memoize | no | 85 / 96 | 88.5% | different output |
-| stats | no | 436 / 507 | 86.0% | `syntax error at or near ":"` |
+| stats | no | 439 / 507 | 86.6% | `syntax error at or near ":"` |
 | predicate | no | 135 / 137 | 98.5% | different output |
 | numa | no | 5 / 7 | 71.4% | `function pg_numa_available() is not implemented yet` |
 | eager_aggregate | no | 122 / 126 | 96.8% | different output |
@@ -367,7 +367,7 @@ This file is written by `tests/pg_regress/results.py` from the two `baseline.jso
 | event_trigger | no | 231 / 232 | 99.6% | `ALTER TABLE ... SET is not implemented yet` |
 | event_trigger_login | yes | 14 / 14 | 100.0% |  |
 | fast_default | no | 274 / 295 | 92.9% | `function set(unknown) does not exist` |
-| tablespace | no | 86 / 262 | 32.8% | `tablespace "regress_tblspace" does not exist` |
+| tablespace | no | 254 / 262 | 96.9% | `relation "pg_toast.pg_toast_N_index" does not exist` |
 
 ## All isolation tests
 
@@ -440,7 +440,7 @@ This file is written by `tests/pg_regress/results.py` from the two `baseline.jso
 | insert-conflict-serializable | yes | 7 / 7 | 100.0% |  |
 | merge-insert-update | no | 5 / 8 | 62.5% | different output |
 | merge-delete | yes | 25 / 25 | 100.0% |  |
-| merge-update | no | 8 / 17 | 47.1% | `EXPLAIN ANALYZE is only implemented for queries` |
+| merge-update | no | 9 / 17 | 52.9% | `MERGE command cannot affect row a second time` |
 | merge-match-recheck | no | 22 / 24 | 91.7% | `no partition of relation "target_pa" found for row` |
 | merge-join | no | 1 / 4 | 25.0% | different output |
 | delete-abort-savept | yes | 7 / 7 | 100.0% |  |
@@ -508,7 +508,7 @@ This file is written by `tests/pg_regress/results.py` from the two `baseline.jso
 | matview-write-skew | yes | 8 / 8 | 100.0% |  |
 | lock-nowait | yes | 1 / 1 | 100.0% |  |
 | ddl-dependency-locking | no | 2 / 17 | 11.8% | `cannot drop schema testschema because other objects depend on it` |
-| tablespace-dependency-locking | no | 0 / 6 | 0.0% | `setup failed: ERROR:  CREATE TABLESPACE is not implemented yet` |
+| tablespace-dependency-locking | no | 1 / 6 | 16.7% | `tablespace "regress_dependency_tablespace" does not exist` |
 | pub-concurrent-drop | no | 0 / 1 | 0.0% | different output |
 | type-ddl-locking | no | 0 / 11 | 0.0% | `type "testdom" does not exist` |
 | drop-owned-grant | yes | 1 / 1 | 100.0% |  |

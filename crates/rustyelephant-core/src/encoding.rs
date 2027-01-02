@@ -515,9 +515,9 @@ fn every_character_and_back() {
         }
         let m = map(enc);
         assert!(!m.to_unicode.is_empty() || matches!(enc, UTF8 | SQL_ASCII | LATIN1), "{}", name(enc));
-        for (c, u) in &m.from_unicode {
+        for (u, c) in &m.from_unicode {
             let u = char::from_u32(*u).unwrap().to_string();
-            let b = from_utf8(enc, &u).unwrap();
+            let b = from_utf8(enc, &u).unwrap_or_else(|e| panic!("{}: {u:?}: {}", name(enc), e.message));
             assert_eq!(b.iter().fold(0u32, |w, b| w << 8 | *b as u32), *c, "{} {u}", name(enc));
         }
     }

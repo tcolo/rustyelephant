@@ -128,7 +128,7 @@ place of memory contexts. Behavior, SQLSTATEs and messages follow PostgreSQL.
 - **What nobody reads is not computed:** the select list, `ORDER BY`, `GROUP BY` and `DISTINCT` of a subquery in `EXISTS`, and columns of a subquery in FROM that the query does not use (if they are not volatile), as in PostgreSQL. `EXISTS (SELECT 1/0)` is true.
 - **`WITHIN GROUP`:** the ordered-set aggregates `percentile_cont` (floats and intervals), `percentile_disc` and `mode`, the first two also with an array of percentiles, and the hypothetical-set aggregates `rank`, `dense_rank`, `percent_rank` and `cume_dist`. They work with `FILTER`, `GROUP BY` and grouping sets, in subqueries that refer to the query around them, in views (`pg_get_viewdef` and pg_dump print them) and in `EXPLAIN`. The rows of a group are sorted within `work_mem`, or on disk beyond it, and calls that sort the same input share it. As in PostgreSQL, they cannot be window functions.
 - **COPY:** `COPY table [(cols)] FROM / TO STDIN | STDOUT | 'file' | PROGRAM 'cmd'` and `COPY (query) TO`, also of INSERT, UPDATE, DELETE and MERGE with RETURNING, in the text and CSV formats; `COPY ... TO` also in the JSON format, one object for each row, with FORCE_ARRAY as one array.
-  - Options: the new and old option syntaxes, with DELIMITER, NULL, DEFAULT, HEADER (true, match or a line count), QUOTE, ESCAPE, FORCE_QUOTE / FORCE_NOT_NULL / FORCE_NULL, ENCODING (UTF8, LATIN1), FREEZE, ON_ERROR ignore / set_null with LOG_VERBOSITY and REJECT_LIMIT, and `COPY FROM ... WHERE`.
+  - Options: the new and old option syntaxes, with DELIMITER, NULL, DEFAULT, HEADER (true, match or a line count), QUOTE, ESCAPE, FORCE_QUOTE / FORCE_NOT_NULL / FORCE_NULL, ENCODING (see [Encodings](#encodings-and-conversions)), FREEZE, ON_ERROR ignore / set_null with LOG_VERBOSITY and REJECT_LIMIT, and `COPY FROM ... WHERE`.
   - Input: parsed as copyfromparse.c does, with newline-style detection, backslash and octal/hex escapes, quoted CSV fields across lines and the `\.` end marker.
   - Rows: they get their defaults, CHECK, NOT NULL, unique and foreign key checks. Errors carry PostgreSQL's `COPY t, line n[, column c]: "..."` context, including the line-number-only form for rows that PostgreSQL buffers for multi-insert.
   - Clients: psql's `\copy`, psycopg's `cursor.copy()` and `pg_dump`'s data sections work.
@@ -271,7 +271,7 @@ Parser, dictionaries, stemmers, ranking and headlines are ports of PostgreSQL's 
 
 - **Input and output:** the hex format (`'\x0102ff'`, white space between digit pairs allowed) and the traditional escape format (`\\`, `\nnn`), with PostgreSQL's errors; output follows `bytea_output` (`hex` or `escape`), including in COPY, casts to text and psql.
 - **Operators and functions:** comparison (byte-wise, then shorter first), `||`, `LIKE` / `NOT LIKE` (byte-wise, with `ESCAPE`), `length` / `octet_length` / `bit_length`, `substring` / `substr`, `overlay`, `position`, `btrim` / `ltrim` / `rtrim` and `trim(... FROM ...)`, `get_byte` / `set_byte`, `get_bit` / `set_bit`, `bit_count`, `reverse`, `min` / `max`, `string_agg(bytea, bytea)`.
-- **Encodings:** `encode` / `decode` with `hex`, `base64` (76-character lines), `base64url`, `base32hex` and `escape`; `convert_from`, `convert_to`, `convert` and `length(bytea, encoding)` for UTF8, LATIN1 and SQL_ASCII, with PostgreSQL's invalid-byte-sequence and untranslatable-character errors.
+- **Encodings:** `encode` / `decode` with `hex`, `base64` (76-character lines), `base64url`, `base32hex` and `escape`. For `convert()` and its relatives see [Encodings](#encodings-and-conversions).
 - **Hashes:** `md5`, `sha224`, `sha256`, `sha384`, `sha512`, `crc32`, `crc32c`.
 - **Casts:** to and from text (through the type's input and output), and to and from `int2` / `int4` / `int8` (big-endian bytes).
 - **Wire and storage:** binary parameters and results are the raw bytes (bytearecv / byteasend); text parameters go through byteain. Values are stored as their bytes, in tables, indexes (bytea primary keys) and arrays, and round-trip through COPY and pg_dump in every format.
@@ -303,7 +303,7 @@ Parser, dictionaries, stemmers, ranking and headlines are ports of PostgreSQL's 
 - **Dependencies:** as for views, in both directions, and RENAME and SET SCHEMA of what the query reads are followed.
 - **Catalogs:** `pg_class` (relkind `m`, `relispopulated`), `pg_matviews`, `pg_get_viewdef`, psql's `\dm` and `\d+`. pg_dump and pg_restore keep them, with or without their data, in every format.
 - **Slower than PostgreSQL:** a plain REFRESH deletes the old rows one by one. With 500,000 rows and one index it took 6.5 s, where PostgreSQL took 0.3 s; CONCURRENTLY took 0.8 s against 1.9 s (one run each, on the same machine). CONCURRENTLY holds the new rows in memory.
-- **Not yet:** `EXPLAIN ANALYZE CREATE MATERIALIZED VIEW` and `SET ACCESS METHOD`.
+- **Not yet:** `SET ACCESS METHOD`.
 
 ## UPDATE ... FROM and DELETE ... USING
 
@@ -328,7 +328,6 @@ Parser, dictionaries, stemmers, ranking and headlines are ports of PostgreSQL's 
 - **How often they run:** exactly once and to the end, even if nothing reads them or a LIMIT stops early.
 - **The same row in two parts:** the first change stays, and the other part skips the row. A query that something reads runs before its reader; one that nothing reads runs at the end. PostgreSQL mixes the parts row by row, so it can choose differently where the outcome depends on that.
 - **Constraints:** foreign keys are checked, and their actions run, after all parts.
-- **Not supported:** EXPLAIN ANALYZE of such statements.
 
 ## MERGE
 
@@ -374,6 +373,16 @@ Different from PostgreSQL, or not yet:
 - **Moves and crashes:** a file moves when the transaction has committed: it is copied, and then its link is replaced in one step. A server that stops in between puts every file where the catalog says when it starts again. With `allow_in_place_tablespaces`, `LOCATION ''` makes a tablespace inside the data directory.
 - **Shown in** `pg_tablespace`, `pg_class.reltablespace`, `pg_tables`, `pg_indexes`, `pg_shdepend`, and by `pg_tablespace_location()`, `pg_tablespace_size()` and `pg_tablespace_databases()`. `pg_dump` writes the same as for PostgreSQL.
 - **Limits:** the costs set for a tablespace are kept but the planner does not use them, `temp_tablespaces` uses its first entry, `REINDEX` does not change `relfilenode`, and there is no `ALTER DATABASE ... SET TABLESPACE`.
+
+## Encodings and conversions
+
+The database is always in UTF8. A client can have any of PostgreSQL's 41 encodings.
+
+- **`client_encoding`**, also as `SET NAMES` and as a parameter of the connection, applies to all that goes over the wire: statements, parameters and rows in text and binary format, names of columns, errors, notices, `NOTIFY` and `COPY`. Bytes that are not valid in the client's encoding are an error, with PostgreSQL's message, and so is a character that the client's encoding does not have.
+- **`convert()`, `convert_from()`, `convert_to()`, `length(bytea, encoding)` and `COPY ... ENCODING`** use the maps of PostgreSQL 19. `tests/driver/encoding_check.py` compares every character of every encoding, and all pairs that PostgreSQL converts directly, such as `EUC_JP` and `SJIS`. The maps are packed into 271 kB by `tools/gen_encodings.py`.
+- **`CREATE [DEFAULT] CONVERSION`**, `ALTER CONVERSION ... RENAME TO | OWNER TO | SET SCHEMA`, `DROP CONVERSION` and `COMMENT ON CONVERSION` work with PostgreSQL's conversion functions. All 98 built-in conversions are in `pg_conversion`.
+- **Clients are told** when a setting such as `client_encoding`, `TimeZone`, `DateStyle` or `search_path` changes (`ParameterStatus`).
+- **Limits:** conversion functions of one's own would have to be in C, and there are none. With `client_encoding = sql_ascii`, PostgreSQL stores bytes of a `COPY` that are not valid UTF8; here they are an error.
 
 ## Collations
 
@@ -880,6 +889,12 @@ EXPLAIN shows the plan that runs, in PostgreSQL's words, with conditions, sort a
 - **Several indexes for one scan:** a Bitmap Heap Scan can combine indexes with BitmapOr and BitmapAnd, for conditions with OR and AND, also with partial, GIN, GiST and BRIN indexes, for joins by an OR, and for the rows of UPDATE and DELETE. The bitmaps hold row keys, not pages, so EXPLAIN ANALYZE has no `Heap Blocks`. Arms of an OR with `<` or `>` become separate index scans rather than one with `ANY`.
 - **Differences from PostgreSQL's plans:** a join of a table with itself by a unique index on expressions stays. The subqueries of UPDATE and DELETE stay subplans. Grouping sets are always hashed. The estimates for a partition use its own statistics, not its parent's. An index is not used by a condition on its second key only (skip scans), and GROUP BY keeps columns that the primary key makes superfluous. The rows of a table with a primary key are stored in its order, so the correlation of a column, and with it the cost of an index scan, can differ from PostgreSQL's, whose rows are in the order they were inserted.
 
+### EXPLAIN ANALYZE of statements that change data
+
+`EXPLAIN ANALYZE` runs `INSERT`, `UPDATE`, `DELETE` and `MERGE`, also in `WITH` and with rules, and `CREATE TABLE AS`, `SELECT INTO` and `CREATE MATERIALIZED VIEW`. It shows what PostgreSQL shows: the rows of every node, `Tuples: inserted=... updated=... deleted=... skipped=...` of a `MERGE`, `Tuples Inserted` and `Conflicting Tuples` of `ON CONFLICT`, and the calls of triggers and foreign keys. The statement runs as it always does; its counts are then put into the plan that `EXPLAIN` shows (`observe.rs`).
+
+- **Not shown:** subqueries in the `SET` list of an `UPDATE`, and the `Storage` line of CTE scans.
+
 ## Statistics
 
 - **`ANALYZE`** looks at the rows of a table, or at a random sample of 300 for each unit of `default_statistics_target` if there are more, and keeps for each column what PostgreSQL's does: the fraction of nulls, the average width, the number of distinct values, the most common ones, a histogram and the correlation. With all rows in the sample the numbers are PostgreSQL's to the last digit. Tables with others below them get statistics of the whole family, too.
@@ -1243,7 +1258,7 @@ The server's allocator does the counting (`memory.rs`, over [mimalloc](https://g
   - values of more than 4 kB in an index, also if they could be compressed; lz4; `pg_column_compression()`, `pg_column_size()` of columns, and the `pg_toast` relations
   - primary keys that are INITIALLY DEFERRED
   - logical replication: publications and subscriptions are only objects of the catalog
-  - reading foreign tables, `CREATE TRANSFORM`, `CREATE CONVERSION`, `CREATE CAST`
+  - reading foreign tables, `CREATE TRANSFORM`
   - COPY of INSERT, UPDATE, DELETE or MERGE with RETURNING, system columns other than `tableoid`, COPY's BINARY and JSON formats; column statistics of `WITH` queries that run once (joins with them are planned by their number of rows)
 - **Sequences:** CACHE is stored and shown but values are handed out one at a time (as with CACHE 1), and a column can own only one sequence. `log_cnt` does not restart after a checkpoint as PostgreSQL's does.
 - **UPDATE and unique keys:** an UPDATE that changes several primary or unique keys succeeds whenever the result is unique (as the SQL standard says), while PostgreSQL checks each row as it goes and fails `UPDATE t SET id = id + 1` when the next key still exists.
