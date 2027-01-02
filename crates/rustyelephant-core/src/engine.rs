@@ -1384,6 +1384,7 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
             Statement::Comment { on: crate::ast::CommentOn::Cast(s, t), text } => crate::castcmds::comment(storage, txn, cat, info, s, t, text.clone().filter(|t| !t.is_empty())),
             Statement::CreateOperator { name, defs } => crate::operatorcmds::create(storage, txn, cat, info, name, defs),
             Statement::CreateTsObject { class, name, defs } => crate::tsearch::commands::create(storage, txn, cat, info, *class, name, defs),
+            Statement::CreateConversion { name, default, from, to, func } => crate::tsearch::commands::create_conversion(storage, txn, cat, info, name, *default, from, to, func),
             Statement::CreateCollation { name, defs, locs, if_not_exists } => crate::tsearch::commands::create_collation(storage, txn, cat, info, name, defs, locs, *if_not_exists),
             Statement::RefreshCollation { name } => crate::tsearch::commands::refresh_collation(storage, txn, cat, info, name),
             Statement::AlterTsDictionary { name, defs } => crate::tsearch::commands::alter_dictionary(storage, txn, cat, info, name, defs),
@@ -1930,6 +1931,7 @@ pub(crate) fn defines(stmt: &Statement) -> bool {
             | Statement::DropCast { .. }
             | Statement::CreateTsObject { .. }
             | Statement::CreateCollation { .. }
+            | Statement::CreateConversion { .. }
             | Statement::RefreshCollation { .. }
             | Statement::AlterTsDictionary { .. }
             | Statement::AlterTsConfig(_)
@@ -2040,6 +2042,13 @@ pub(crate) fn check_setting(name: &str, value: &str) -> PgResult<String> {
         "timezone" => {
             crate::datetime::zone_from_setting(value)?.name().to_string()
         }
+        // check_client_encoding()
+        "client_encoding" => match crate::encoding::number(value) {
+            -1 => return pg_err!(code::INVALID_PARAMETER_VALUE, "invalid value for parameter \"{name}\": \"{value}\""),
+            // (for old drivers)
+            _ if value == "UNICODE" => value.to_string(),
+            e => crate::encoding::name(e).to_string(),
+        },
         "datestyle" => {
             let now = crate::datetime::ctx();
             let (style, order) = crate::adt::datetime::parse_datestyle(value, (now.date_style, now.date_order))
@@ -2179,8 +2188,10 @@ pub(crate) fn writes(s: &Statement) -> Option<&'static str> {
             TsClass::Template => "CREATE TEXT SEARCH TEMPLATE",
             TsClass::Config => "CREATE TEXT SEARCH CONFIGURATION",
             TsClass::Collation => "CREATE COLLATION",
+            TsClass::Conversion => "CREATE CONVERSION",
         },
         Statement::CreateCollation { .. } => "CREATE COLLATION",
+        Statement::CreateConversion { .. } => "CREATE CONVERSION",
         Statement::RefreshCollation { .. } => "ALTER COLLATION",
         Statement::AlterTsDictionary { .. } => "ALTER TEXT SEARCH DICTIONARY",
         Statement::AlterTsConfig(_) => "ALTER TEXT SEARCH CONFIGURATION",
@@ -2190,6 +2201,7 @@ pub(crate) fn writes(s: &Statement) -> Option<&'static str> {
             TsClass::Template => "ALTER TEXT SEARCH TEMPLATE",
             TsClass::Config => "ALTER TEXT SEARCH CONFIGURATION",
             TsClass::Collation => "ALTER COLLATION",
+            TsClass::Conversion => "ALTER CONVERSION",
         },
         Statement::DropTsObject { class, .. } => match class {
             TsClass::Parser => "DROP TEXT SEARCH PARSER",
@@ -2197,6 +2209,7 @@ pub(crate) fn writes(s: &Statement) -> Option<&'static str> {
             TsClass::Template => "DROP TEXT SEARCH TEMPLATE",
             TsClass::Config => "DROP TEXT SEARCH CONFIGURATION",
             TsClass::Collation => "DROP COLLATION",
+            TsClass::Conversion => "DROP CONVERSION",
         },
         Statement::AlterOperator { .. } => "ALTER OPERATOR",
         Statement::DropOperator { .. } => "DROP OPERATOR",
@@ -2264,6 +2277,8 @@ pub struct Session {
     txn: Option<TxnState>,
     pub info: SessionInfo,
     settings: BTreeMap<String, String>,
+    /// those that the client was told of
+    reported: Option<Arc<BTreeMap<String, String>>>,
     /// session_timezone
     tz: crate::datetime::Tz,
     /// the transaction's deferred RI checks and SET CONSTRAINTS state
@@ -3017,7 +3032,7 @@ impl Session {
         let cursors: Arc<Mutex<Cursors>> = Default::default();
         let prepared: Arc<Mutex<PreparedStatements>> = Default::default();
         let info = SessionInfo { prepared: prepared.clone(), query: "".into(), portal: None, reset_to: Default::default(), counted: Default::default(), activity: Default::default(), user: user.to_string(), me: Default::default(), database: db.name.clone(), settings: Arc::new(settings.clone()), prng: Default::default(), seq: Some(Arc::new(crate::sequence::SeqSession::new(db.clone()))), pid: 0, set_config: Default::default(), txn_snapshot: None, fn_args: None, in_block: false, calls: Default::default(), cursors: cursors.clone(), temp_files: Default::default(), portals: Default::default(), transitions: Default::default(), temp: Arc::new(names::Temporary { schema: format!("pg_temp_{}", db.free_slot()), ..Default::default() }) };
-        Session { db, late_notices: vec![], interrupt: Default::default(), txn: None, info, settings, tz, ri: Default::default(), autocommit_stmt: false, procedure: None, renewed: None, pending_copy: None, after_copy: vec![], copy_buf: Vec::new(), copy_too_large: false, prepared, cursors, guc: None, identity: Default::default(), depth: 0, superuser: false, dest: None, source: None }
+        Session { db, late_notices: vec![], interrupt: Default::default(), txn: None, info, settings, reported: None, tz, ri: Default::default(), autocommit_stmt: false, procedure: None, renewed: None, pending_copy: None, after_copy: vec![], copy_buf: Vec::new(), copy_too_large: false, prepared, cursors, guc: None, identity: Default::default(), depth: 0, superuser: false, dest: None, source: None }
     }
 
     /// Is the role that logged in a superuser?
@@ -3153,6 +3168,10 @@ impl Session {
         Ok(())
     }
 
+    pub fn is_prepared(&self, name: &str) -> bool {
+        self.all_prepared().contains_key(name)
+    }
+
     pub fn client_closed(&mut self, name: &str) {
         self.all_prepared().remove(name);
     }
@@ -3236,6 +3255,38 @@ impl Session {
         }
     }
 
+    /// What this thread is to know of the session: its time zone and
+    /// styles, and the client's encoding
+    pub fn enter_context(&self) {
+        crate::datetime::set_ctx(self.datetime_ctx());
+        self.enter_encoding();
+    }
+
+    pub fn enter_encoding(&self) {
+        crate::encoding::set_client(match self.settings.get("client_encoding").map_or("UTF8", String::as_str) {
+            "UTF8" => crate::encoding::UTF8,
+            e => crate::encoding::number(e),
+        });
+    }
+
+    /// ReportChangedGUCOptions(): the settings a client is told of
+    /// (GUC_REPORT) that are not what it knows
+    pub fn settings_to_report(&mut self) -> Vec<(&'static str, String)> {
+        const REPORTED: [(&str, &str); 15] = [
+            ("application_name", "application_name"), ("client_encoding", "client_encoding"), ("DateStyle", "datestyle"), ("default_transaction_read_only", "default_transaction_read_only"),
+            ("in_hot_standby", "in_hot_standby"), ("integer_datetimes", "integer_datetimes"), ("IntervalStyle", "intervalstyle"), ("is_superuser", "is_superuser"), ("scram_iterations", "scram_iterations"),
+            ("search_path", "search_path"), ("server_encoding", "server_encoding"), ("server_version", "server_version"), ("session_authorization", "session_authorization"),
+            ("standard_conforming_strings", "standard_conforming_strings"), ("TimeZone", "timezone"),
+        ];
+        let now = self.info.settings.clone();
+        let before = self.reported.replace(now.clone());
+        if before.as_ref().is_some_and(|b| Arc::ptr_eq(b, &now)) {
+            return vec![];
+        }
+        let value = |s: &BTreeMap<String, String>, k: &str| s.get(k).cloned().unwrap_or_else(|| self.default_setting(k));
+        REPORTED.iter().map(|(n, k)| (*n, *k, value(&now, k))).filter(|(_, k, v)| before.as_ref().is_none_or(|b| value(b, k) != *v)).map(|(n, _, v)| (n, v)).collect()
+    }
+
     /// Date/time context for this session (time zone, transaction start).
     pub fn datetime_ctx(&self) -> crate::datetime::Ctx {
         let now = crate::datetime::now_usecs();
@@ -3298,7 +3349,7 @@ impl Session {
         self.interrupt.enter();
         let _memory = crate::memory::begin_statement();
         crate::scan::take_notices();
-        crate::datetime::set_ctx(self.datetime_ctx());
+        self.enter_context();
         let stmts = match crate::parser::parse_written(sql) {
             Ok(s) => s,
             Err(e) => {
@@ -3571,7 +3622,7 @@ impl Session {
         crate::stack::set_stack_base();
         self.interrupt.enter();
         let _memory = crate::memory::begin_statement();
-        crate::datetime::set_ctx(self.datetime_ctx());
+        self.enter_context();
         let db = self.db.clone();
         let txn = db.storage.begin_for(self.info.pid);
         txn.set_read_committed(true);
@@ -3648,7 +3699,7 @@ impl Session {
         crate::stack::set_stack_base();
         self.interrupt.enter();
         let _memory = crate::memory::begin_statement();
-        crate::datetime::set_ctx(self.datetime_ctx());
+        self.enter_context();
         // FETCH returns its cursor's columns; EXECUTE its statement's
         match stmt {
             Statement::Fetch { name, move_only: false, .. } => {
@@ -3918,7 +3969,7 @@ impl Session {
     fn apply_setting(&mut self, name: &str, value: &str, local: bool) -> PgResult<()> {
         if name == "datestyle" {
             // a new style keeps the old order, and the other way round
-            crate::datetime::set_ctx(self.datetime_ctx());
+            self.enter_context();
         }
         let value = check_setting(name, value)?;
         if name == "timezone" {
@@ -3974,7 +4025,7 @@ impl Session {
     }
 
     fn execute_stmt_guts(&mut self, stmt: &Statement, params: &[Datum], param_types: &[Option<DataType>]) -> PgResult<ExecResult> {
-        crate::datetime::set_ctx(self.datetime_ctx());
+        self.enter_context();
         crate::adt::bytea::set_output_escape(self.bytea_escape());
         let _noting = crate::literals::Noting::begin(writes(stmt).is_some_and(|w| w.starts_with("CREATE") || w.starts_with("ALTER")));
         let db = self.db.clone();
@@ -4252,6 +4303,7 @@ impl Session {
             None => self.new_txn(false),
         };
         crate::datetime::set_ctx(crate::datetime::Ctx { txn_start: state.start, ..self.datetime_ctx() });
+        self.enter_encoding();
         self.show_modes(state.modes);
         self.info.activity.change(|a| a.xact_start = state.start);
         if state.modes.read_only

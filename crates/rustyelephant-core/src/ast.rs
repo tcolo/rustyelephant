@@ -115,6 +115,7 @@ pub enum Statement {
     DropCast { source: TypeName, target: TypeName, if_exists: bool, cascade: bool },
     /// CREATE TEXT SEARCH PARSER, DICTIONARY, TEMPLATE, CONFIGURATION
     CreateTsObject { class: TsClass, name: String, defs: Vec<DefElem> },
+    CreateConversion { name: String, default: bool, from: String, to: String, func: String },
     CreateCollation { name: String, defs: Vec<DefElem>, locs: Vec<Loc>, if_not_exists: bool },
     RefreshCollation { name: String },
     AlterTsDictionary { name: String, defs: Vec<DefElem> },

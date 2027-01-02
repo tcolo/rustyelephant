@@ -24,9 +24,10 @@ use std::time::Duration;
 use bytes::{Buf, BytesMut};
 use pgwire::api::{ClientInfo, PgWireConnectionState};
 use pgwire::messages::response::NotificationResponse;
+use pgwire::messages::startup::ParameterStatus;
 use pgwire::messages::{PgWireBackendMessage, PgWireFrontendMessage};
 use pgwire::tokio::server::{MaybeTls, negotiate_tls, process_error, process_message};
-use rustyelephant_core::PgError;
+use rustyelephant_core::{PgError, encoding};
 use rustyelephant_core::interrupt::{Interrupt, check_for_interrupts, terminating};
 use tokio::io::{AsyncReadExt, AsyncWrite};
 use tokio::sync::Notify;
@@ -72,7 +73,14 @@ impl Out {
     }
 
     pub fn put(&self, m: PgWireBackendMessage) -> Result<(), PgError> {
-        m.encode(&mut self.buffer()).map_err(|e| PgError::new("XX000", e.to_string()))
+        let wrong = |e: pgwire::error::PgWireError| PgError::new("XX000", e.to_string());
+        if !encoding::client_differs() {
+            return m.encode(&mut self.buffer()).map_err(wrong);
+        }
+        let mut b = BytesMut::new();
+        m.encode(&mut b).map_err(wrong)?;
+        for_client(&b, &mut self.buffer());
+        Ok(())
     }
 
     /// internal_flush(): send everything. This waits if the client is slow,
@@ -111,6 +119,147 @@ impl Out {
     }
 }
 
+/// pg_server_to_client() for the texts of messages. The rows and the data of
+/// a COPY have been converted before
+fn for_client(mut messages: &[u8], out: &mut BytesMut) {
+    while let Some((kind, len)) = messages.first().zip(messages.get(1..5)) {
+        let len = u32::from_be_bytes(len.try_into().expect("four bytes")) as usize + 1;
+        let Some(m) = messages.get(..len) else { break };
+        messages = &messages[len..];
+        // before a text, in a field of RowDescription or of an error, or behind
+        // one there are bytes that are none
+        let (start, before, behind) = match kind {
+            b'T' => (7, 0, 18),
+            b'E' | b'N' => (5, 1, 0),
+            b'A' => (9, 0, 0),
+            b'S' | b'C' => (5, 0, 0),
+            _ => {
+                out.extend_from_slice(m);
+                continue;
+            }
+        };
+        if m.is_ascii() {
+            out.extend_from_slice(m);
+            continue;
+        }
+        let at = out.len();
+        // an error that cannot be sent is another one
+        if *kind == b'E'
+            && let Some(e) = m[start..].split(|c| *c == 0).find_map(|t| encoding::to_client(&String::from_utf8_lossy(t)).err())
+        {
+            let mut b = BytesMut::new();
+            let _ = PgWireBackendMessage::ErrorResponse(crate::to_wire_error(e).into()).encode(&mut b);
+            out.extend_from_slice(&b);
+            continue;
+        }
+        out.extend_from_slice(&m[..start]);
+        let mut rest = &m[start..];
+        while rest.len() > before {
+            let end = rest[before..].iter().position(|c| *c == 0).map_or(rest.len(), |i| i + before);
+            out.extend_from_slice(&rest[..before]);
+            // (of a notice, the statement is over)
+            let text = String::from_utf8_lossy(&rest[before..end]);
+            match encoding::to_client(&text) {
+                Ok(t) => out.extend_from_slice(&t),
+                Err(_) => {
+                    for c in text.chars() {
+                        let mut b = [0; 4];
+                        out.extend_from_slice(&encoding::to_client(c.encode_utf8(&mut b)).unwrap_or((b"?" as &[u8]).into()));
+                    }
+                }
+            }
+            let next = (end + 1 + behind).min(rest.len());
+            out.extend_from_slice(&rest[end..next]);
+            rest = &rest[next..];
+        }
+        out.extend_from_slice(rest);
+        let len = (out.len() - at - 1) as u32;
+        out[at + 1..at + 5].copy_from_slice(&len.to_be_bytes());
+    }
+}
+
+/// pq_getmsgstring(): the texts of the message that comes next, if all of it
+/// is there, as the server wants them. The message is gone if they are wrong
+fn for_server(input: &mut BytesMut) -> Result<(), PgError> {
+    let Some((kind, len)) = input.first().copied().zip(input.get(1..5)) else { return Ok(()) };
+    let len = u32::from_be_bytes(len.try_into().expect("four bytes")) as usize + 1;
+    // (before the texts, and how many there are)
+    let (start, count) = match kind {
+        b'Q' | b'E' | b'f' => (5, 1),
+        b'P' | b'B' => (5, 2),
+        b'D' | b'C' => (6, 1),
+        _ => return Ok(()),
+    };
+    let Some(m) = input.get(..len).filter(|m| m.len() > start) else { return Ok(()) };
+    let mut at = start;
+    for _ in 0..count {
+        at += m[at..].iter().position(|c| *c == 0).map_or(m.len() - at, |i| i + 1);
+    }
+    if kind == b'B'
+        && let Err(e) = check_parameters(&m[at..])
+    {
+        input.advance(len);
+        return Err(e);
+    }
+    let texts = &m[start..at];
+    if texts.is_ascii() {
+        return Ok(());
+    }
+    let mut converted = Vec::with_capacity(texts.len());
+    for t in texts.split_inclusive(|c| *c == 0) {
+        match encoding::from_client(t.strip_suffix(b"\0").unwrap_or(t)) {
+            Ok(s) => converted.extend_from_slice(s.as_bytes()),
+            Err(e) => {
+                input.advance(len);
+                return Err(e);
+            }
+        }
+        converted.push(0);
+    }
+    if converted == texts {
+        return Ok(());
+    }
+    let mut whole = BytesMut::with_capacity(input.len() + converted.len() - texts.len());
+    whole.extend_from_slice(&m[..start]);
+    whole.extend_from_slice(&converted);
+    whole.extend_from_slice(&m[at..]);
+    let now = (whole.len() - 1) as u32;
+    whole[1..5].copy_from_slice(&now.to_be_bytes());
+    whole.extend_from_slice(&input[len..]);
+    *input = whole;
+    Ok(())
+}
+
+/// exec_bind_message(): are the parameters of text in the client's encoding?
+/// (Of those in binary the types are not known yet)
+fn check_parameters(b: &[u8]) -> Result<(), PgError> {
+    let two = |at: usize| b.get(at..at + 2).map(|x| u16::from_be_bytes([x[0], x[1]]));
+    let n = two(0).unwrap_or(0) as usize;
+    let mut at = 2 * n + 4;
+    for i in 0..two(2 * n + 2).unwrap_or(0) as usize {
+        let Some(len) = b.get(at..at + 4).map(|l| i32::from_be_bytes(l.try_into().expect("four bytes"))) else { break };
+        at += 4;
+        let Some(v) = b.get(at..at + len.max(0) as usize) else { break };
+        at += v.len();
+        if !v.is_ascii() && two(2 + 2 * if n == 1 { 0 } else { i }).is_none_or(|f| n == 0 || f == 0) {
+            encoding::from_client(v)?;
+        }
+    }
+    Ok(())
+}
+
+/// ReportChangedGUCOptions(): right before the ReadyForQuery that waits
+fn report_settings(c: &Connection, changed: Vec<(&'static str, String)>) {
+    let mut b = c.out.buffer();
+    let n = b.len();
+    let ready = if n >= 6 && b[n - 6..n - 1] == [b'Z', 0, 0, 0, 5] { b.split_off(n - 6) } else { BytesMut::new() };
+    drop(b);
+    for (k, v) in changed {
+        let _ = c.out.put(PgWireBackendMessage::ParameterStatus(ParameterStatus::new(k.into(), v)));
+    }
+    c.out.buffer().extend_from_slice(&ready);
+}
+
 /// Until the socket takes more, but not longer than `limit`
 fn wait_writable(s: &TcpStream, limit: Duration) {
     #[cfg(unix)]
@@ -133,7 +282,12 @@ struct Wire(Arc<Connection>);
 impl AsyncWrite for Wire {
     fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
         let mut b = self.0.out.buffer();
-        b.extend_from_slice(data);
+        // (whole messages: pgwire's buffer is always taken as a whole)
+        if encoding::client_differs() {
+            for_client(data, &mut b);
+        } else {
+            b.extend_from_slice(data);
+        }
         let much = b.len() > MUCH;
         drop(b);
         if much {
@@ -226,11 +380,22 @@ async fn converse(socket: TcpStream, addr: SocketAddr, backend: &Arc<Backend>) {
                     Err(()) => return,
                 }
             } else {
-            match client.codec_mut().decode(&mut input) {
-                Ok(Some(m)) => break m,
-                Ok(None) => {}
-                Err(_) => return,
-            }
+                let busy = matches!(client.state(), PgWireConnectionState::ReadyForQuery | PgWireConnectionState::CopyInProgress(_));
+                let extended = !matches!(input.first(), Some(b'Q'));
+                if busy && let Err(e) = for_server(&mut input) {
+                    if let Some(s) = client.session_extensions().get::<ConnSession>() {
+                        lock(&s.session).fail();
+                    }
+                    if process_error(&mut client, crate::user_error(e), extended).await.is_err() || (!extended && c.out.send(false).is_err()) {
+                        return;
+                    }
+                    continue;
+                }
+                match client.codec_mut().decode(&mut input) {
+                    Ok(Some(m)) => break m,
+                    Ok(None) => {}
+                    Err(_) => return,
+                }
             }
             if c.out.send(false).is_err() {
                 return;
@@ -266,6 +431,7 @@ async fn converse(socket: TcpStream, addr: SocketAddr, backend: &Arc<Backend>) {
             _ => msg.is_extended_query(),
         };
         let last = matches!(msg, PgWireFrontendMessage::CancelRequest(_));
+        let ends = !extended || matches!(msg, PgWireFrontendMessage::Sync(_));
         // what is answered by a ReadyForQuery, and Flush
         let push = !extended || matches!(msg, PgWireFrontendMessage::Sync(_) | PgWireFrontendMessage::Flush(_));
         c.busy.store(input.is_empty(), SeqCst);
@@ -301,10 +467,19 @@ async fn converse(socket: TcpStream, addr: SocketAddr, backend: &Arc<Backend>) {
                 return;
             }
         }
-        if let Some(s) = client.session_extensions().get::<ConnSession>()
-            && s.state.load(SeqCst) == NEARLY
-        {
-            s.idle();
+        if let Some(s) = client.session_extensions().get::<ConnSession>() {
+            let changed = {
+                let mut session = lock(&s.session);
+                // (a ROLLBACK may have changed it)
+                session.enter_encoding();
+                if ends && matches!(client.state(), PgWireConnectionState::ReadyForQuery) { session.settings_to_report() } else { vec![] }
+            };
+            if !changed.is_empty() {
+                report_settings(&c, changed);
+            }
+            if s.state.load(SeqCst) == NEARLY {
+                s.idle();
+            }
         }
         if (push && c.out.send(false).is_err()) || last {
             return;

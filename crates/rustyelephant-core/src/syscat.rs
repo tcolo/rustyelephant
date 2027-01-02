@@ -1352,13 +1352,12 @@ fn shipped(def: &RelDef) -> &'static [Row] {
         ("pg_description", include_str!("pgcat/rows/pg_description.tsv")),
         // (the pseudo-types)
         ("pg_type", include_str!("pgcat/rows/pg_type.tsv")),
-        ("pg_conversion", include_str!("pgcat/rows/pg_conversion.tsv")),
         ("sql_features", include_str!("pgcat/rows/sql_features.tsv")),
         ("sql_implementation_info", include_str!("pgcat/rows/sql_implementation_info.tsv")),
         ("sql_parts", include_str!("pgcat/rows/sql_parts.tsv")),
         ("sql_sizing", include_str!("pgcat/rows/sql_sizing.tsv")),
     ];
-    static ROWS: [OnceLock<Vec<Row>>; 16] = [const { OnceLock::new() }; 16];
+    static ROWS: [OnceLock<Vec<Row>>; 15] = [const { OnceLock::new() }; 15];
     let Some(k) = FILES.iter().position(|f| f.0 == def.name) else { return &[] };
     ROWS[k].get_or_init(|| {
         let cols = columns(def);
@@ -1394,6 +1393,10 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
     }
     let cols = columns(def);
     let mut out = if def.kind == 'r' { shipped(def).to_vec() } else { vec![] };
+    if def.oid == 2609 && !cat.tsearch.is_empty() {
+        // (a built-in object that was changed has its comment with it)
+        out.retain(|r| !cat.tsearch.iter().any(|x| r[0] == Datum::Oid(x.oid) && r[1] == Datum::Oid(x.class().oid())));
+    }
     let mut push = |vals: Vec<(&str, Datum)>| out.push(row(cols, vals));
     let user = cat.sec.role_name(ROLE_OID);
     let db = sess.database.clone();
@@ -2691,7 +2694,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 ]);
             }
         }
-        (PC, "pg_collation" | "pg_ts_parser" | "pg_ts_template" | "pg_ts_dict" | "pg_ts_config" | "pg_ts_config_map") => crate::tsearch::objects::rows(cat, def.name, &mut push),
+        (PC, "pg_collation" | "pg_conversion" | "pg_ts_parser" | "pg_ts_template" | "pg_ts_dict" | "pg_ts_config" | "pg_ts_config_map") => crate::tsearch::objects::rows(cat, def.name, &mut push),
         (PC, "pg_opfamily") => {
             for f in &cat.opclasses.families {
                 push(vec![("oid", o(f.oid)), ("opfmethod", o(f.method)), ("opfname", t(names::bare(&f.key))), ("opfnamespace", o(ns_oid(cat, &f.key))), ("opfowner", o(ROLE_OID))]);
@@ -4417,6 +4420,9 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
                 value = crate::roles::check_identity(cat, sess, &name, &value)?;
             } else if value != "default" && !name.eq_ignore_ascii_case("search_path") && !name.to_lowercase().starts_with("transaction_") {
                 value = crate::engine::check_setting(&name.to_lowercase(), &value)?;
+            }
+            if name == "client_encoding" {
+                crate::encoding::set_client(crate::encoding::number(&value));
             }
             sess.set_config.lock().unwrap_or_else(|e| e.into_inner()).push((name, value.clone(), args.get(2) == Some(&Datum::Bool(true))));
             t(value)

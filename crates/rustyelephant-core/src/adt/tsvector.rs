@@ -426,15 +426,15 @@ pub fn tsvector_out(v: &TsVector) -> String {
 }
 
 /// tsvectorsend()
-pub fn send(v: &TsVector) -> Vec<u8> {
+pub fn send(v: &TsVector) -> PgResult<Vec<u8>> {
     let mut out = (v.len() as i32).to_be_bytes().to_vec();
     for (w, pos) in v.iter() {
-        out.extend_from_slice(w.as_bytes());
+        out.extend_from_slice(&crate::encoding::to_client(w)?);
         out.push(0);
         out.extend_from_slice(&(pos.len() as u16).to_be_bytes());
         pos.iter().for_each(|p| out.extend_from_slice(&p.to_be_bytes()));
     }
-    out
+    Ok(out)
 }
 
 /// tsvectorrecv()
@@ -449,7 +449,7 @@ pub fn recv(b: &[u8]) -> PgResult<TsVector> {
     let mut all: Vec<(String, Vec<Pos>)> = Vec::new();
     for _ in 0..n {
         let end = b[at..].iter().position(|c| *c == 0).ok_or_else(|| PgError::new("08P01", "invalid string in message"))?;
-        let w = std::str::from_utf8(&b[at..at + end]).map_err(|_| PgError::new("22021", "invalid byte sequence for encoding \"UTF8\""))?;
+        let w = &*crate::encoding::from_client(&b[at..at + end])?;
         at += end + 1;
         let int2 = |at: &mut usize| -> PgResult<u16> {
             let v = b.get(*at..*at + 2).ok_or_else(short)?;

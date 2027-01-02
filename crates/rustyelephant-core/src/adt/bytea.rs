@@ -4,8 +4,7 @@
 //! base32hex, escape), and the bytea functions: concatenation, substring,
 //! overlay, position, get/set_byte, get/set_bit, bit_count, reverse, the
 //! integer casts, btrim/ltrim/rtrim (oracle_compat.c), LIKE (like.c),
-//! convert / convert_from / convert_to (mbutils.c, for UTF8, LATIN1 and
-//! SQL_ASCII), and the hash functions md5, sha224..sha512 (cryptohashfuncs.c)
+//! convert / convert_from / convert_to (mbutils.c), and the hash functions md5, sha224..sha512 (cryptohashfuncs.c)
 //! and crc32 / crc32c.
 //!
 //! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
@@ -14,6 +13,7 @@
 use std::cell::Cell;
 use std::sync::Arc;
 
+use crate::encoding;
 use crate::error::{PgError, PgResult, code};
 use crate::types::Datum;
 
@@ -390,7 +390,7 @@ pub fn encode(data: &[u8], name: &str) -> PgResult<String> {
         "base64url" => base64_encode(data, true),
         "base32hex" => base32hex_encode(data),
         // the escaped bytes are ASCII except where the input was
-        "escape" => String::from_utf8(esc_encode(data)).map_err(|e| invalid_utf8(e.as_bytes(), e.utf8_error().valid_up_to()))?,
+        "escape" => encoding::to_utf8(encoding::UTF8, &esc_encode(data))?,
         _ => return Err(unknown_encoding(name)),
     })
 }
@@ -408,137 +408,36 @@ pub fn decode(data: &str, name: &str) -> PgResult<Vec<u8>> {
 }
 
 // ----------------------------------------------------------------------
-// mbutils.c: the conversions between UTF8, LATIN1 and SQL_ASCII
+// mbutils.c: the functions; encoding.rs does the work
 // ----------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Encoding {
-    Utf8,
-    Latin1,
-    SqlAscii,
-}
-
-impl Encoding {
-    /// pg_char_to_encoding(): case and punctuation are ignored
-    fn from_name(name: &str) -> Option<Encoding> {
-        let clean: String = name.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase();
-        Some(match clean.as_str() {
-            "utf8" | "unicode" => Encoding::Utf8,
-            "latin1" | "iso88591" => Encoding::Latin1,
-            "sqlascii" => Encoding::SqlAscii,
-            _ => return None,
-        })
-    }
-
-}
-
-/// pg_utf_mblen()
-fn utf8_mblen(c: u8) -> usize {
-    if c & 0x80 == 0 {
-        1
-    } else if c & 0xe0 == 0xc0 {
-        2
-    } else if c & 0xf0 == 0xe0 {
-        3
-    } else if c & 0xf8 == 0xf0 {
-        4
-    } else {
-        1
-    }
-}
-
-fn byte_list(b: &[u8]) -> String {
-    b.iter().map(|c| format!("0x{c:02x}")).collect::<Vec<_>>().join(" ")
-}
-
-/// report_invalid_encoding()
-fn invalid_utf8(b: &[u8], at: usize) -> PgError {
-    let n = utf8_mblen(b[at]).min(b.len() - at);
-    PgError::new(code::CHARACTER_NOT_IN_REPERTOIRE, format!("invalid byte sequence for encoding \"UTF8\": {}", byte_list(&b[at..at + n])))
-}
-
-/// pg_verify_mbstr() for UTF8: valid UTF-8 with no NUL
-fn verify_utf8(b: &[u8]) -> PgResult<String> {
-    if let Some(at) = b.iter().position(|&c| c == 0) {
-        let valid = std::str::from_utf8(&b[..at]).map(|_| at).unwrap_or_else(|e| e.valid_up_to());
-        return Err(invalid_utf8(b, valid));
-    }
-    match std::str::from_utf8(b) {
-        Ok(s) => Ok(s.to_string()),
-        Err(e) => Err(invalid_utf8(b, e.valid_up_to())),
-    }
-}
-
-fn source_encoding(name: &str) -> PgResult<Encoding> {
-    Encoding::from_name(name).ok_or_else(|| PgError::new(code::INVALID_PARAMETER_VALUE, format!("invalid source encoding name \"{name}\"")))
-}
-
-fn dest_encoding(name: &str) -> PgResult<Encoding> {
-    Encoding::from_name(name).ok_or_else(|| PgError::new(code::INVALID_PARAMETER_VALUE, format!("invalid destination encoding name \"{name}\"")))
-}
-
-/// Bytes in `from` to the database encoding (UTF8)
-fn to_utf8(b: &[u8], from: Encoding) -> PgResult<String> {
-    match from {
-        Encoding::Utf8 | Encoding::SqlAscii => verify_utf8(b),
-        Encoding::Latin1 => {
-            if let Some(at) = b.iter().position(|&c| c == 0) {
-                return Err(PgError::new(code::CHARACTER_NOT_IN_REPERTOIRE, format!("invalid byte sequence for encoding \"LATIN1\": {}", byte_list(&b[at..at + 1]))));
-            }
-            Ok(b.iter().map(|&c| c as char).collect())
-        }
-    }
-}
-
-/// UTF8 text to bytes in `to`
-fn from_utf8(s: &str, to: Encoding) -> PgResult<Vec<u8>> {
-    match to {
-        Encoding::Utf8 | Encoding::SqlAscii => Ok(s.as_bytes().to_vec()),
-        Encoding::Latin1 => {
-            let mut out = Vec::with_capacity(s.len());
-            for c in s.chars() {
-                if (c as u32) < 256 {
-                    out.push(c as u32 as u8);
-                } else {
-                    let mut buf = [0u8; 4];
-                    let seq = c.encode_utf8(&mut buf).as_bytes();
-                    return Err(PgError::new(
-                        code::UNTRANSLATABLE_CHARACTER,
-                        format!("character with byte sequence {} in encoding \"UTF8\" has no equivalent in encoding \"LATIN1\"", byte_list(seq)),
-                    ));
-                }
-            }
-            Ok(out)
-        }
+/// An encoding by its name, or the error that says which one is wrong
+fn encoding(name: &str, which: &str) -> PgResult<i32> {
+    match encoding::number(name) {
+        -1 => Err(PgError::new(code::INVALID_PARAMETER_VALUE, format!("invalid {which}encoding name \"{name}\""))),
+        e => Ok(e),
     }
 }
 
 /// convert_from(bytea, name) -> text
 pub fn convert_from(b: &[u8], from: &str) -> PgResult<String> {
-    to_utf8(b, source_encoding(from)?)
+    encoding::to_utf8(encoding(from, "source ")?, b)
 }
 
 /// convert_to(text, name) -> bytea
 pub fn convert_to(s: &str, to: &str) -> PgResult<Vec<u8>> {
-    from_utf8(s, dest_encoding(to)?)
+    encoding::from_utf8(encoding(to, "destination ")?, s)
 }
 
 /// convert(bytea, name, name) -> bytea
 pub fn convert(b: &[u8], from: &str, to: &str) -> PgResult<Vec<u8>> {
-    let (f, t) = (source_encoding(from)?, dest_encoding(to)?);
-    if f == t || f == Encoding::SqlAscii || t == Encoding::SqlAscii {
-        return Ok(b.to_vec());
-    }
-    from_utf8(&to_utf8(b, f)?, t)
+    let (f, t) = (encoding(from, "source ")?, encoding(to, "destination ")?);
+    Ok(encoding::convert(b, f, t)?.into_owned())
 }
 
 /// length(bytea, name): the characters of the bytes in that encoding
 pub fn length_in_encoding(b: &[u8], enc: &str) -> PgResult<i32> {
-    let e = Encoding::from_name(enc).ok_or_else(|| PgError::new(code::INVALID_PARAMETER_VALUE, format!("invalid encoding name \"{enc}\"")))?;
-    Ok(match e {
-        Encoding::Utf8 => verify_utf8(b)?.chars().count() as i32,
-        Encoding::Latin1 | Encoding::SqlAscii => b.len() as i32,
-    })
+    Ok(encoding::length(encoding(enc, "")?, b)? as i32)
 }
 
 // ----------------------------------------------------------------------

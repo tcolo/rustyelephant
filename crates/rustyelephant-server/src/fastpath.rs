@@ -58,8 +58,8 @@ fn arguments(c: &Call, types: &[DataType]) -> PgResult<Vec<Datum>> {
         let Some(v) = v else { return Ok(Datum::Null) };
         match c.formats.get(k).or(c.formats.first()).copied().unwrap_or(0) {
             0 => {
-                let s = std::str::from_utf8(v).map_err(|_| PgError::new("22021", "invalid byte sequence for encoding \"UTF8\""))?;
-                datum_from_text(s, ty)
+                let s = rustyelephant_core::encoding::from_client(v)?;
+                datum_from_text(&s, ty)
             }
             1 => match ty {
                 DataType::Bytea => Some(Datum::Bytea(Arc::new(v.clone()))),
@@ -75,8 +75,8 @@ fn arguments(c: &Call, types: &[DataType]) -> PgResult<Vec<Datum>> {
 /// SendFunctionResult(): FunctionCallResponse
 fn answer(d: &Datum, format: i16, out: &mut BytesMut) -> PgResult<()> {
     let value = match format {
-        0 => d.to_text().map(String::into_bytes),
-        1 => datum_send(d),
+        0 => d.to_text().map(|s| rustyelephant_core::encoding::to_client(&s).map(|b| b.into_owned())).transpose()?,
+        1 => datum_send(d)?,
         f => return Err(PgError::new("22023", format!("unsupported format code: {f}"))),
     };
     out.put_u8(b'V');

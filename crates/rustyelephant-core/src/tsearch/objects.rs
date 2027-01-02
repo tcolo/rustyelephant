@@ -31,6 +31,7 @@ pub enum Class {
     Template,
     Config,
     Collation,
+    Conversion,
 }
 
 impl Class {
@@ -45,6 +46,7 @@ impl Class {
             Class::Template => Kind::TsTemplate,
             Class::Config => Kind::TsConfig,
             Class::Collation => Kind::Collation,
+            Class::Conversion => Kind::Conversion,
         }
     }
 
@@ -56,16 +58,17 @@ impl Class {
             Class::Template => CLASS_TSTEMPLATE,
             Class::Config => CLASS_TSCONFIG,
             Class::Collation => CLASS_COLLATION,
+            Class::Conversion => crate::acl::CLASS_CONVERSION,
         }
     }
 
     pub fn of(oid: u32) -> Option<Class> {
-        [Class::Parser, Class::Dictionary, Class::Template, Class::Config, Class::Collation].into_iter().find(|c| c.oid() == oid)
+        [Class::Parser, Class::Dictionary, Class::Template, Class::Config, Class::Collation, Class::Conversion].into_iter().find(|c| c.oid() == oid)
     }
 
     /// Do they belong to a role?
     pub fn owned(self) -> bool {
-        matches!(self, Class::Dictionary | Class::Config | Class::Collation)
+        matches!(self, Class::Dictionary | Class::Config | Class::Collation | Class::Conversion)
     }
 
     fn stored(self) -> &'static str {
@@ -75,6 +78,7 @@ impl Class {
             Class::Template => "tstemplate",
             Class::Config => "tsconfig",
             Class::Collation => "collation",
+            Class::Conversion => "conversion",
         }
     }
 }
@@ -90,6 +94,8 @@ pub enum Body {
     /// dictionary, in this order
     Config { parser: u32, map: Vec<(i32, i32, u32)> },
     Collation(crate::collate::Collation),
+    /// (between two encodings)
+    Conversion { from: i32, to: i32, func: u32, default: bool },
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -108,6 +114,7 @@ impl Object {
             Body::Dictionary { .. } => Class::Dictionary,
             Body::Config { .. } => Class::Config,
             Body::Collation(_) => Class::Collation,
+            Body::Conversion { .. } => Class::Conversion,
         }
     }
 }
@@ -129,18 +136,22 @@ fn builtin() -> &'static Vec<Object> {
         }
         all.extend(rows(include_str!("../pgcat/rows/pg_ts_config.tsv")).map(|r| object(&r, Body::Config { parser: n(r[2]), map: maps.remove(&n(r[0])).unwrap_or_default() })));
         all.extend(crate::collate::builtin().map(|(oid, name, c)| Object { oid, key: names::key("pg_catalog", name), comment: None, body: Body::Collation(c) }));
+        let conversion = |r: &[&str]| Body::Conversion { from: n(r[4]) as i32, to: n(r[5]) as i32, func: n(r[6]), default: r[7] == "t" };
+        all.extend(rows(include_str!("../pgcat/rows/pg_conversion.tsv")).map(|r| object(&r, conversion(&r))));
+        let comments: HashMap<(u32, u32), &str> = rows(include_str!("../pgcat/rows/pg_description.tsv")).map(|r| ((n(r[0]), n(r[1])), r[3])).collect();
+        all.iter_mut().for_each(|o| o.comment = comments.get(&(o.oid, o.class().oid())).map(|c| c.to_string()));
         all
     })
 }
 
 /// All: a built-in one that was changed is among those of users
-fn all_of(user: &[Object]) -> impl Iterator<Item = &Object> {
+pub fn user_and_builtin(user: &[Object]) -> impl Iterator<Item = &Object> {
     user.iter().chain(builtin().iter().filter(|b| !user.iter().any(|u| u.oid == b.oid)))
 }
 
 impl Catalog {
     pub fn ts_objects(&self) -> impl Iterator<Item = &Object> {
-        all_of(&self.tsearch)
+        user_and_builtin(&self.tsearch)
     }
     pub fn ts_object(&self, class: Class, oid: u32) -> Option<&Object> {
         find(&self.tsearch, oid).filter(|o| o.class() == class)
@@ -177,6 +188,7 @@ pub fn store(storage: &Storage, txn: &Txn, o: &Object) -> PgResult<()> {
             v.extend(map.iter().map(|m| format!("{} {} {}", m.0, m.1, m.2)));
         }
         Body::Collation(c) => v.extend(c.pack()),
+        Body::Conversion { from, to, func, default } => v.extend([from.to_string(), to.to_string(), func.to_string(), default.to_string()]),
     }
     crate::engine::catalog_insert(storage, txn, &catalog_key(o.oid), o.oid, &pack(&v), o.class().stored())
 }
@@ -195,7 +207,7 @@ pub fn replace(storage: &Storage, txn: &Txn, cat: &Catalog, o: &Object) -> PgRes
 }
 
 pub fn is_ours(kind: &str) -> bool {
-    matches!(kind, "tsparser" | "tsdict" | "tstemplate" | "tsconfig" | "collation")
+    matches!(kind, "tsparser" | "tsdict" | "tstemplate" | "tsconfig" | "collation" | "conversion")
 }
 
 /// A row of the catalog tree
@@ -206,6 +218,7 @@ pub fn load(oid: u32, kind: &str, text: &str) -> Option<Object> {
         "tsparser" => Body::Parser([n(2)?, n(3)?, n(4)?, n(5)?, n(6)?]),
         "tstemplate" => Body::Template { init: n(2)?, lexize: n(3)? },
         "collation" => Body::Collation(crate::collate::Collation::unpack(v.get(2..)?)?),
+        "conversion" => Body::Conversion { from: n(2)? as i32, to: n(3)? as i32, func: n(4)?, default: v.get(5)? == "true" },
         "tsdict" => Body::Dictionary { template: n(2)?, options: v.get(3).cloned() },
         _ => {
             let entry = |s: &String| {
@@ -237,7 +250,7 @@ pub fn existing<'c>(cat: &'c Catalog, class: Class, name: &str) -> PgResult<&'c 
 /// A collation by its name, for the session's current catalog
 pub fn collation_named(name: &str) -> PgResult<Option<u32>> {
     let user = user();
-    Ok(crate::opclasscmds::find(all_of(&user).filter(|o| o.class() == Class::Collation), |o| &o.key, name)?.map(|o| o.oid))
+    Ok(crate::opclasscmds::find(user_and_builtin(&user).filter(|o| o.class() == Class::Collation), |o| &o.key, name)?.map(|o| o.oid))
 }
 
 /// A collation, and its name
@@ -352,7 +365,7 @@ pub fn build(template: Template, options: &[DefElem]) -> PgResult<Dictionary> {
     Dictionary::new(template, options, &mut |name| {
         let user = user();
         let name = names::from_text(name)?;
-        let found = crate::opclasscmds::find(all_of(&user).filter(|o| o.class() == Class::Dictionary), |o| &o.key, &name)?;
+        let found = crate::opclasscmds::find(user_and_builtin(&user).filter(|o| o.class() == Class::Dictionary), |o| &o.key, &name)?;
         match found {
             Some(o) => dictionary(o.oid),
             None => pg_err!(code::UNDEFINED_OBJECT, "text search dictionary \"{}\" does not exist", names::dotted(&name)),
@@ -522,6 +535,16 @@ pub fn rows(cat: &Catalog, table: &str, push: &mut dyn FnMut(Vec<(&str, Datum)>)
         let owner = || oid(if o.oid < crate::pgcat::FIRST_NORMAL_OID { crate::acl::BOOTSTRAP } else { cat.sec.owner(o.class().oid(), o.oid) });
         match (&o.body, table) {
             (Body::Collation(c), "pg_collation") => push(c.row(oid(o.oid), name, schema, owner())),
+            (Body::Conversion { from, to, func, default }, "pg_conversion") => push(vec![
+                ("oid", oid(o.oid)),
+                ("conname", name),
+                ("connamespace", schema),
+                ("conowner", owner()),
+                ("conforencoding", Datum::Int4(*from)),
+                ("contoencoding", Datum::Int4(*to)),
+                ("conproc", proc(*func)),
+                ("condefault", Datum::Bool(*default)),
+            ]),
             (Body::Parser(f), "pg_ts_parser") => push(vec![
                 ("oid", oid(o.oid)),
                 ("prsname", name),

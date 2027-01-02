@@ -127,6 +127,7 @@ pub const CLASS_TSPARSER: u32 = 3601;
 pub const CLASS_TSCONFIG: u32 = 3602;
 pub const CLASS_TSTEMPLATE: u32 = 3764;
 pub const CLASS_COLLATION: u32 = 3456;
+pub const CLASS_CONVERSION: u32 = 2607;
 
 /// ObjectType, as far as privileges go
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,6 +165,7 @@ pub enum Kind {
     Parameter,
     EventTrigger,
     Collation,
+    Conversion,
     /// constraints, triggers: "relation"
     Relation,
 }
@@ -204,6 +206,7 @@ impl Kind {
             Kind::Parameter => "parameter",
             Kind::EventTrigger => "event trigger",
             Kind::Collation => "collation",
+            Kind::Conversion => "conversion",
             Kind::Relation => "relation",
         }
     }
@@ -219,7 +222,7 @@ impl Kind {
             Kind::Tablespace => CREATE,
             Kind::LargeObject => SELECT | UPDATE,
             Kind::Parameter => SET | ALTER_SYSTEM,
-            Kind::Operator | Kind::OpClass | Kind::OpFamily | Kind::Statistics | Kind::Publication | Kind::Subscription | Kind::TsParser | Kind::TsDictionary | Kind::TsTemplate | Kind::TsConfig | Kind::EventTrigger | Kind::Collation => 0,
+            Kind::Operator | Kind::OpClass | Kind::OpFamily | Kind::Statistics | Kind::Publication | Kind::Subscription | Kind::TsParser | Kind::TsDictionary | Kind::TsTemplate | Kind::TsConfig | Kind::EventTrigger | Kind::Collation | Kind::Conversion => 0,
             Kind::Aggregate => EXECUTE,
             Kind::Language | Kind::Type | Kind::Domain | Kind::ForeignServer | Kind::ForeignDataWrapper => USAGE,
         }

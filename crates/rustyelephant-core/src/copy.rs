@@ -66,8 +66,8 @@ pub struct Options {
     pub reject_limit: i64,
     /// the rows of JSON as the elements of one array
     pub force_array: bool,
-    /// LATIN1 file encoding (else UTF8)
-    pub latin1: bool,
+    /// file_encoding
+    pub encoding: i32,
 }
 
 fn opt_err(c: &'static str, m: impl Into<String>, o: &CopyOption) -> PgError {
@@ -122,7 +122,7 @@ pub fn process_options(opts: &[CopyOption], is_from: bool) -> PgResult<Options> 
     let mut fq: Option<(Option<Vec<String>>, bool)> = None;
     let mut fnn: Option<(Option<Vec<String>>, bool)> = None;
     let mut fnl: Option<(Option<Vec<String>>, bool)> = None;
-    let mut encoding: Option<bool> = None;
+    let mut encoding: Option<i32> = None;
     let mut on_error: Option<OnError> = None;
     let mut verbosity: Option<bool> = None;
     let mut reject_limit: Option<i64> = None;
@@ -207,12 +207,10 @@ pub fn process_options(opts: &[CopyOption], is_from: bool) -> PgResult<Options> 
                 if encoding.is_some() {
                     return Err(conflict(o));
                 }
-                let e = def_string(o)?.to_ascii_lowercase().replace(['-', '_'], "");
-                encoding = Some(match e.as_str() {
-                    "utf8" | "unicode" | "sqlascii" => false,
-                    "latin1" | "iso88591" => true,
-                    _ => return Err(opt_err(code::INVALID_PARAMETER_VALUE, format!("argument to option \"{}\" must be a valid encoding name", o.name), o)),
-                });
+                encoding = match crate::encoding::number(&def_string(o)?) {
+                    -1 => return Err(opt_err(code::INVALID_PARAMETER_VALUE, format!("argument to option \"{}\" must be a valid encoding name", o.name), o)),
+                    e => Some(e),
+                };
             }
             "force_array" => {
                 if force_array.is_some() {
@@ -401,7 +399,7 @@ pub fn process_options(opts: &[CopyOption], is_from: bool) -> PgResult<Options> 
         verbose: verbosity.unwrap_or(false),
         reject_limit: reject_limit.unwrap_or(0),
         force_array: force_array.unwrap_or(false),
-        latin1: encoding.unwrap_or(false),
+        encoding: encoding.unwrap_or_else(crate::encoding::client),
     })
 }
 
@@ -557,22 +555,10 @@ fn out_csv(buf: &mut Vec<u8>, s: &str, mut use_quote: bool, o: &Options, single_
 }
 
 fn encode_out(o: &Options, line: Vec<u8>) -> PgResult<Vec<u8>> {
-    if !o.latin1 {
+    if line.is_ascii() || matches!(o.encoding, crate::encoding::UTF8 | crate::encoding::SQL_ASCII) {
         return Ok(line);
     }
-    let s = String::from_utf8_lossy(&line);
-    let mut out = Vec::with_capacity(s.len());
-    for ch in s.chars() {
-        let c = ch as u32;
-        if c > 0xff {
-            let mut b = [0u8; 4];
-            let bytes = ch.encode_utf8(&mut b).as_bytes();
-            let hex: Vec<String> = bytes.iter().map(|x| format!("0x{x:02x}")).collect();
-            return Err(PgError::new("22P05", format!("character with byte sequence {} in encoding \"UTF8\" has no equivalent in encoding \"LATIN1\"", hex.join(" "))));
-        }
-        out.push(c as u8);
-    }
-    Ok(out)
+    crate::encoding::from_utf8(o.encoding, &String::from_utf8_lossy(&line))
 }
 
 /// What COPY TO writes, line by line
@@ -806,11 +792,13 @@ struct LineReader<'d> {
     /// cur_lineno
     lineno: u64,
     done: bool,
+    /// what comes after the data could not be converted
+    broken: Option<PgError>,
 }
 
 impl LineReader<'_> {
     fn next_line(&mut self) -> PgResult<Option<Vec<u8>>> {
-        if self.done || self.pos >= self.data.len() {
+        if self.done || (self.pos >= self.data.len() && self.broken.is_none()) {
             return Ok(None);
         }
         self.lineno += 1;
@@ -822,6 +810,10 @@ impl LineReader<'_> {
         let escapec = if self.quote == self.escape { None } else { Some(self.escape) };
         loop {
             if i >= d.len() {
+                // CopyConversionError()
+                if let Some(e) = self.broken.take() {
+                    return Err(e);
+                }
                 // EOF without a newline: the last line
                 self.pos = i;
                 return Ok(Some(d[start..i].to_vec()));
@@ -1065,29 +1057,13 @@ fn split_csv(line: &[u8], o: &Options) -> PgResult<Vec<Field>> {
     Ok(out)
 }
 
-/// pg_verifymbstr(): a field's bytes as UTF-8 (after LATIN1 conversion)
-fn decode(bytes: Vec<u8>, latin1: bool) -> PgResult<String> {
-    if latin1 {
-        return Ok(bytes.iter().map(|&b| b as char).collect());
+/// pg_verifymbstr(): a field's bytes as UTF-8
+fn decode(bytes: Vec<u8>) -> PgResult<String> {
+    match String::from_utf8(bytes) {
+        Ok(s) if !s.contains('\0') => Ok(s),
+        Ok(s) => crate::encoding::to_utf8(crate::encoding::UTF8, s.as_bytes()),
+        Err(e) => crate::encoding::to_utf8(crate::encoding::UTF8, e.as_bytes()),
     }
-    if bytes.contains(&0) {
-        return Err(PgError::new("22021", "invalid byte sequence for encoding \"UTF8\": 0x00"));
-    }
-    String::from_utf8(bytes).map_err(|e| {
-        let b = e.as_bytes();
-        let at = e.utf8_error().valid_up_to();
-        let n = e.utf8_error().error_len().unwrap_or(b.len() - at).max(1);
-        // report_invalid_encoding(): the bytes of the bad character
-        let want = match b[at] {
-            0xc0..=0xdf => 2,
-            0xe0..=0xef => 3,
-            0xf0..=0xf7 => 4,
-            _ => 1,
-        };
-        let take = want.max(n).min(b.len() - at);
-        let hex: Vec<String> = b[at..at + take].iter().map(|x| format!("0x{x:02x}")).collect();
-        PgError::new("22021", format!("invalid byte sequence for encoding \"UTF8\": {}", hex.join(" ")))
-    })
 }
 
 /// CopyLimitPrintoutLength()
@@ -1144,7 +1120,16 @@ pub fn parse_rows(
     let names: Vec<String> = cols.iter().map(|&c| t.columns[c].name.clone()).collect();
     let fnn = force_flags(Some(t), &names, cols, &o.force_notnull, o.force_notnull_all, "FORCE_NOT_NULL")?;
     let fnl = force_flags(Some(t), &names, cols, &o.force_null, o.force_null_all, "FORCE_NULL")?;
-    let mut rd = LineReader { data, pos: 0, eol: Eol::Unknown, csv, quote: o.quote, escape: o.escape, lineno: 0, done: false };
+    // CopyConvertBuf(): the data in the server's encoding
+    let mut broken = None;
+    let converted;
+    let data = if data.is_ascii() || matches!(o.encoding, crate::encoding::UTF8 | crate::encoding::SQL_ASCII) {
+        data
+    } else {
+        (converted, broken) = crate::encoding::to_utf8_until(o.encoding, data);
+        converted.as_bytes()
+    };
+    let mut rd = LineReader { broken, data, pos: 0, eol: Eol::Unknown, csv, quote: o.quote, escape: o.escape, lineno: 0, done: false };
     let relname = t.name.clone();
     let line_ctx = |lineno: u64, line: Option<&str>| match line {
         Some(l) => format!("COPY {}, line {lineno}: \"{}\"", crate::names::bare(&relname), limit_printout(l)),
@@ -1177,7 +1162,7 @@ pub fn parse_rows(
                         ))));
                     }
                     Some(v) => {
-                        let got = decode(v, o.latin1).map_err(ctx)?;
+                        let got = decode(v).map_err(ctx)?;
                         if &got != want {
                             return Err(ctx(bad_format(format!("column name mismatch in header line field {}: got \"{got}\", expected \"{want}\"", k + 1))));
                         }
@@ -1193,7 +1178,7 @@ pub fn parse_rows(
     loop {
         let Some(line) = rd.next_line().map_err(|e| with_context(e, line_ctx(rd.lineno, None)))? else { break };
         let lineno = rd.lineno;
-        let text = match decode(line.clone(), o.latin1) {
+        let text = match decode(line.clone()) {
             Ok(s) => s,
             Err(e) => return Err(with_context(e, line_ctx(lineno, None))),
         };
@@ -1216,7 +1201,7 @@ pub fn parse_rows(
                 return Err(ctx(bad_format(format!("missing data for column \"{}\"", col.name))));
             };
             let mut value = match f.value {
-                Some(v) => Some(decode(v, o.latin1).map_err(ctx)?),
+                Some(v) => Some(decode(v).map_err(ctx)?),
                 None => None,
             };
             if csv {

@@ -30,6 +30,7 @@ pub mod conflict;
 pub mod constraint_exclusion;
 pub mod copy;
 pub mod costsize;
+pub mod encoding;
 pub mod engine;
 pub mod error;
 pub mod collate;

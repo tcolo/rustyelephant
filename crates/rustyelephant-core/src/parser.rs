@@ -1198,6 +1198,15 @@ impl<'a> Parser<'a> {
             };
             return Ok(Statement::Set { name: "timezone".into(), value });
         }
+        // SET NAMES ['name' | DEFAULT]
+        if self.is_kw("names") && !matches!(self.peek_at(1), Token::Op(o) if o == "=") && !matches!(self.peek_at(1), Token::Dot) && !self.is_kw_at(1, "to") {
+            self.next();
+            if matches!(self.peek(), Token::String(_)) {
+                return Ok(Statement::Set { name: "client_encoding".into(), value: self.sconst()? });
+            }
+            self.eat_kw("default");
+            return Ok(Statement::Reset { name: Some("client_encoding".into()) });
+        }
         // SET SCHEMA 'name'
         if self.is_kw("schema") && matches!(self.peek_at(1), Token::String(_)) {
             self.next();
@@ -1389,6 +1398,18 @@ impl<'a> Parser<'a> {
         }
         if let Some(class) = self.op_object() {
             return self.create_op_object(class);
+        }
+        // CreateConversionStmt
+        if self.is_kw("conversion") || (self.is_kw("default") && self.is_kw_at(1, "conversion")) {
+            let default = self.eat_kw("default");
+            self.next();
+            let name = self.qualified_name()?;
+            self.expect_kw("for")?;
+            let from = self.sconst()?;
+            self.expect_kw("to")?;
+            let to = self.sconst()?;
+            self.expect_kw("from")?;
+            return Ok(Statement::CreateConversion { name, default, from, to, func: self.function_name()? });
         }
         if self.eat_kw("collation") {
             let if_not_exists = self.eat_kw("if");
@@ -3909,6 +3930,9 @@ impl<'a> Parser<'a> {
     fn text_search(&mut self) -> PgResult<Option<TsClass>> {
         if self.eat_kw("collation") {
             return Ok(Some(TsClass::Collation));
+        }
+        if self.eat_kw("conversion") {
+            return Ok(Some(TsClass::Conversion));
         }
         if !self.is_kw("text") || !self.is_kw_at(1, "search") {
             return Ok(None);
