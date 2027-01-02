@@ -86,6 +86,10 @@ impl Database {
         if !left.is_empty() {
             s.drop_schemas(left)?;
         }
+        s.with_read_txn(|db, txn, info| {
+            crate::tablespace::settle(&db.storage, &*db.catalog(txn, info)?);
+            Ok(())
+        })?;
         drop(s);
         db.stats.begin(kept, db.storage.stats().counters());
         Ok(db)
@@ -377,6 +381,13 @@ impl Database {
                 continue;
             }
             if crate::foreign::load(&mut cat.foreign, &kind, &r) {
+                continue;
+            }
+            if kind == "tablespace" {
+                match crate::tablespace::Tablespace::load(oid, sql) {
+                    Some(t) => cat.tablespaces.push(t),
+                    None => eprintln!("catalog: the definition of a tablespace (oid {oid}) cannot be read; stored as: {sql}"),
+                }
                 continue;
             }
             if kind == "evttrigger" {
@@ -1253,6 +1264,11 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
     if !defines(stmt) {
         return None;
     }
+    let placed = match crate::tablespace::chosen(cat, info, stmt) {
+        Ok(s) => s,
+        Err(e) => return Some(Err(e)),
+    };
+    let stmt = placed.as_ref().unwrap_or(stmt);
     let ps = planner_settings(&info.settings);
     let part = Part { storage, cat, info, params, param_types, ps: &ps, checked: false, client: None, rewritten: false, keep: None };
     Some((|| {
@@ -1390,10 +1406,17 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
                 }
                 let there = cat.relation_exists(&c.name);
                 let (expanded, (indexes, statistics)) = if c.likes.is_empty() || (there && c.if_not_exists) { (None, (vec![], vec![])) } else { crate::like::expand(cat, info, c).map(|(c, i, s)| (Some(c), (i, s)))? };
-                let c = expanded.as_ref().unwrap_or(c);
+                // (the keys that came from there have a tablespace, too)
+                let expanded = match expanded.map(Statement::CreateTable) {
+                    Some(s) => crate::tablespace::chosen(cat, info, &s)?.or(Some(s)),
+                    None => None,
+                };
+                let c = if let Some(Statement::CreateTable(x)) = &expanded { x } else { c };
                 let r = create_table(storage, txn, cat, info, c)?;
                 for i in &indexes {
                     let cat = db.catalog(txn, info)?;
+                    let i = crate::tablespace::chosen(&cat, info, &Statement::CreateIndex(i.clone()))?.unwrap_or_else(|| Statement::CreateIndex(i.clone()));
+                    let Statement::CreateIndex(i) = &i else { unreachable!("it was one") };
                     create_index(db, txn, &cat, info, i)?;
                 }
                 for s in &statistics {
@@ -1404,7 +1427,7 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
                 }
                 Ok(r)
             }
-            Statement::CreateTableAs { name, if_not_exists, columns, query, with_data, select_into, on_commit, options } => {
+            Statement::CreateTableAs { name, if_not_exists, columns, query, with_data, select_into, on_commit, options, tablespace } => {
                 // ExecCreateTableAs(): the table takes the query's output
                 // columns, then INSERT INTO name query fills it
                 let tag = if *select_into { "SELECT" } else { "CREATE TABLE AS" };
@@ -1446,6 +1469,10 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
                 }
                 c.on_commit = *on_commit;
                 c.options = options.clone();
+                c.tablespace = tablespace.clone();
+                if c.tablespace.is_some() {
+                    c.source.clear();
+                }
                 create_table(storage, txn, cat, info, &c)?;
                 if !*with_data {
                     return Ok(ExecResult::command("CREATE TABLE AS"));
@@ -1495,6 +1522,8 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
             Statement::DropStats { names, if_exists, cascade } => crate::statext::drop(db, txn, cat, info, names, *if_exists, *cascade, ri),
             Statement::Comment { on: crate::ast::CommentOn::Statistics(name), text } => crate::statext::comment(storage, txn, cat, info, name, text.clone().filter(|t| !t.is_empty())),
             Statement::Policy(s) => crate::policy::run(storage, txn, cat, info, s),
+            Statement::Tablespace(s) => crate::tablespace::run(db, txn, cat, info, s),
+            Statement::MoveAll { kind, from, roles, to, nowait } => crate::tablespace::move_all(db, txn, cat, info, *kind, from, roles, to, *nowait),
             Statement::EventTrigger(s) => crate::event_trigger::run(db, txn, cat, info, s),
             Statement::Foreign(s) => crate::foreign::run(db, txn, cat, info, s, ri),
             Statement::Publication(s) => crate::publication::run(storage, txn, cat, info, s),
@@ -1544,7 +1573,7 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
                 }
                 Ok(r)
             }
-            Statement::AlterIndexOptions { name, if_exists, actions } => alter_index_options(storage, txn, cat, name, *if_exists, actions),
+            Statement::AlterIndexOptions { name, if_exists, actions } => alter_index_options(storage, txn, cat, info, name, *if_exists, actions),
             Statement::AlterIndexRename { name, to, if_exists } => alter_index_rename(storage, txn, cat, info, name, to, *if_exists),
             Statement::DropIndex { names, if_exists } => {
                 let mut notices = vec![];
@@ -1735,7 +1764,7 @@ fn table_of_columns(name: &str, columns: &[(String, DataType)]) -> PgResult<Crea
 
 /// The table of a materialized view, without rows
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn create_matview_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, name: &str, columns: &[(String, DataType)], options: &[crate::reloptions::RelOption], query: crate::ast::CreateViewStmt) -> PgResult<()> {
+pub(crate) fn create_matview_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, name: &str, columns: &[(String, DataType)], options: &[crate::reloptions::RelOption], tablespace: &Option<String>, query: crate::ast::CreateViewStmt) -> PgResult<()> {
     let mut c = table_of_columns(name, columns)?;
     let names: Vec<String> = columns.iter().map(|x| x.0.clone()).collect();
     let q = Binder::plain(cat, info).bind_select(&query.query)?;
@@ -1743,6 +1772,7 @@ pub(crate) fn create_matview_table(storage: &Storage, txn: &Txn, cat: &Catalog, 
         x.collate = own;
     }
     c.options = options.to_vec();
+    c.tablespace = tablespace.clone();
     c.matview = Some(Box::new((query.query, query.query_sql, false)));
     // (the text of the statement does not have the query)
     c.source.clear();
@@ -1867,6 +1897,8 @@ pub(crate) fn defines(stmt: &Statement) -> bool {
             | Statement::RenameRule { .. }
             | Statement::Policy(_)
             | Statement::EventTrigger(_)
+            | Statement::Tablespace(_)
+            | Statement::MoveAll { .. }
             | Statement::Foreign(_)
             | Statement::Publication(_)
             | Statement::Subscription(_)
@@ -1986,6 +2018,12 @@ pub(crate) fn check_setting(name: &str, value: &str) -> PgResult<String> {
             None => return pg_err!(code::INVALID_PARAMETER_VALUE, "parameter \"{name}\" requires a Boolean value"),
         },
         // an empty path shows as ""
+        "default_tablespace" | "temp_tablespaces" => {
+            if let Some(cat) = crate::syscat::current_catalog() {
+                crate::tablespace::check_setting(name, value, &cat, None)?;
+            }
+            value.to_string()
+        }
         // check_default_text_search_config()
         "default_text_search_config" => match crate::syscat::current_catalog() {
             Some(cat) if !value.is_empty() => {
@@ -2182,6 +2220,9 @@ pub(crate) fn writes(s: &Statement) -> Option<&'static str> {
         Statement::Publication(_) => "ALTER PUBLICATION",
         Statement::DropPublication { .. } => "DROP PUBLICATION",
         Statement::EventTrigger(s) => crate::event_trigger::tag(s),
+        Statement::Tablespace(s) => crate::tablespace::tag(s),
+        Statement::CreateAsExecute { .. } => "CREATE TABLE AS",
+        Statement::MoveAll { kind, .. } => crate::tablespace::move_tag(*kind),
         Statement::Grant(g) => if g.grant { "GRANT" } else { "REVOKE" },
         Statement::DefaultPrivileges { .. } => "ALTER DEFAULT PRIVILEGES",
         Statement::DropOwned { .. } => "DROP OWNED",
@@ -3004,6 +3045,22 @@ impl Session {
             }
         }
         self.guc = None;
+    }
+
+    /// CREATE TABLE ... AS EXECUTE: the same with the query of the prepared
+    /// statement, and its parameters
+    fn create_as_execute(&mut self, into: &Statement, stmt: &Statement) -> PgResult<(Statement, Vec<Datum>, Vec<Option<DataType>>)> {
+        let Statement::Execute { name, args } = stmt else { unreachable!("what the parser makes") };
+        let (inner, vals, types) = self.evaluate_params(name, args)?;
+        self.planned(name);
+        let Statement::Select(q) = &inner.stmt else {
+            return pg_err!(code::WRONG_OBJECT_TYPE, "prepared statement is not a SELECT");
+        };
+        let mut made = into.clone();
+        if let Statement::CreateTableAs { query, .. } = &mut made {
+            *query = q.clone();
+        }
+        Ok((made, vals, types))
     }
 
     /// EventTriggerOnLogin(): what the event triggers for it say
@@ -3968,6 +4025,15 @@ impl Session {
                 self.planned(name);
                 return self.execute_source(&inner, &vals, &types);
             }
+            Statement::CreateAsExecute { into, stmt } => {
+                let (made, vals, types) = self.create_as_execute(into, stmt)?;
+                return self.execute_stmt(&made, &vals, &types);
+            }
+            Statement::Explain { options, stmt } if matches!(**stmt, Statement::CreateAsExecute { .. }) => {
+                let Statement::CreateAsExecute { into, stmt } = &**stmt else { unreachable!() };
+                let (made, vals, types) = self.create_as_execute(into, stmt)?;
+                return self.execute_stmt(&Statement::Explain { options: options.clone(), stmt: Box::new(made) }, &vals, &types);
+            }
             Statement::Explain { options, stmt } if matches!(**stmt, Statement::Execute { .. }) => {
                 // ExplainExecuteQuery(): the plan for these parameter values
                 let Statement::Execute { name, args } = &**stmt else { unreachable!() };
@@ -4136,6 +4202,9 @@ impl Session {
             }
             Statement::AlterTable(a) if self.txn.as_ref().is_some_and(|t| !t.implicit) && a.actions.iter().any(|x| matches!(x, AlterAction::DetachPartition { concurrently: true, .. })) => {
                 return Err(self.not_in_block("ALTER TABLE ... DETACH CONCURRENTLY"));
+            }
+            Statement::Tablespace(s) if self.txn.as_ref().is_some_and(|t| !t.implicit) && matches!(s.cmd, crate::ast::TablespaceCmd::Create { .. } | crate::ast::TablespaceCmd::Drop { .. }) => {
+                return Err(self.not_in_block(crate::tablespace::tag(s)));
             }
             Statement::Cluster(c) if c.table.is_none() && self.txn.as_ref().is_some_and(|t| !t.implicit) => {
                 return Err(self.not_in_block(if c.repack { "REPACK" } else { "CLUSTER" }));
@@ -5279,7 +5348,7 @@ fn build_table(c: &CreateTableStmt, oid: u32, info: &SessionInfo, validate: bool
             }
         }
     }
-    let mut t = Table { name: c.name.clone(), oid, columns, unique, indexes: vec![], checks: inherited_checks, fkeys: vec![], comments: c.comments.iter().cloned().collect(), parents: c.parents.clone(), of_type: c.typed, partition_by: c.partition_by.clone().map(Arc::new), bound: c.bound.clone().map(Arc::new), pk_invalid: c.constraints.iter().any(|t| t.invalid), options: c.options.clone(), replident: c.replident.unwrap_or('d'), unlogged: c.unlogged, foreign: c.foreign.as_ref().and_then(|f| f.stored.clone()).map(Arc::new), matview: None };
+    let mut t = Table { name: c.name.clone(), oid, columns, unique, indexes: vec![], checks: inherited_checks, fkeys: vec![], comments: c.comments.iter().cloned().collect(), parents: c.parents.clone(), of_type: c.typed, partition_by: c.partition_by.clone().map(Arc::new), bound: c.bound.clone().map(Arc::new), pk_invalid: c.constraints.iter().any(|t| t.invalid), options: c.options.clone(), replident: c.replident.unwrap_or('d'), unlogged: c.unlogged, tablespace: crate::tablespace::of_token(&c.tablespace), foreign: c.foreign.as_ref().and_then(|f| f.stored.clone()).map(Arc::new), matview: None };
     if let Some(m) = &c.matview {
         let view = crate::catalog::View {
             name: t.name.clone(),
@@ -5375,6 +5444,7 @@ fn key_index(columns: &[Column], cols: &[usize], tc: &TableConstraint, check: bo
         crate::reloptions::check_index_options(if more.method == 0 { crate::opclasscmds::BTREE } else { more.method }, &tc.tail.with)?;
     }
     (more.nulls_not_distinct, more.with, more.replident, more.clustered) = (tc.tail.nulls_not_distinct, tc.tail.with.clone(), tc.tail.replident, tc.tail.clustered);
+    more.tablespace = crate::tablespace::of_token(&tc.tail.tablespace);
     Ok(more.settled())
 }
 
@@ -6944,6 +7014,7 @@ pub(crate) fn build_index(storage: &Storage, txn: &Txn, by: By, t: &Table, mut i
     storage.mark_ddl_index(txn, t.oid)?;
     idx.oid = storage.alloc_oid();
     storage.create_tree(txn, idx.oid)?;
+    crate::tablespace::place_index(storage, txn, t, &idx);
     catalog_insert(storage, txn, &names::beside(&t.name, &idx.name), idx.oid, &index_sql(t, &idx), "index")?;
     // build from the rows this transaction sees; concurrent writers are
     // caught at commit (see Storage::commit)
@@ -8946,7 +9017,7 @@ pub(crate) fn table_sql(t: &Table) -> String {
     }
     let query = t.matview.as_ref().map_or(String::new(), |m| format!(" MATERIALIZED {}AS {}", if m.populated { "" } else { "EMPTY " }, m.view.query_sql));
     let foreign = t.foreign.as_ref().map_or(String::new(), |f| format!(" FOREIGN {}", crate::sequence::quote_literal(&f.stored())));
-    sql + &options + &foreign + &query
+    sql + &options + &foreign + &crate::tablespace::clause(t.tablespace) + &query
 }
 
 fn inherited_sql(i: &crate::ast::Inherited) -> String {
@@ -9247,13 +9318,13 @@ fn alter_index_as_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Sess
         };
         return Err(PgError::new(code::WRONG_OBJECT_TYPE, format!("ALTER action {what} cannot be performed on relation \"{}\"", names::bare(&a.table))).with_detail("This operation is not supported for indexes."));
     }
-    let mut r = alter_index_options(storage, txn, cat, &a.table, a.if_exists, &actions)?;
+    let mut r = alter_index_options(storage, txn, cat, info, &a.table, a.if_exists, &actions)?;
     r.tag = "ALTER TABLE".into();
     r.notices.splice(0..0, notices);
     Ok(r)
 }
 
-fn alter_index_options(storage: &Storage, txn: &Txn, cat: &Catalog, name: &str, if_exists: bool, actions: &[crate::ast::AlterIndexAction]) -> PgResult<ExecResult> {
+fn alter_index_options(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, name: &str, if_exists: bool, actions: &[crate::ast::AlterIndexAction]) -> PgResult<ExecResult> {
     use crate::ast::AlterIndexAction as A;
     let Some(t) = cat.index_owner(name) else {
         if cat.relation_exists(name) {
@@ -9299,11 +9370,15 @@ fn alter_index_options(storage: &Storage, txn: &Txn, cat: &Catalog, name: &str, 
                 m.options.resize(m.options.len().max(keys), Default::default());
                 m.options[k].target = target;
             }
-            A::Tablespace(n) => match n.as_str() {
-                "pg_default" => {}
-                "pg_global" => return pg_err!(code::INVALID_PARAMETER_VALUE, "only shared relations can be placed in pg_global tablespace"),
-                _ => return pg_err!(code::UNDEFINED_OBJECT, "tablespace \"{n}\" does not exist"),
-            },
+            A::Tablespace(n) => {
+                let to = crate::tablespace::destination(cat, info, n)?;
+                if let Some(space) = crate::tablespace::moves(m.tablespace, to)? {
+                    m.tablespace = space;
+                    if !partitioned && index.oid & 0xF000_0000 == 0 {
+                        storage.place(txn, index.oid, space);
+                    }
+                }
+            }
         }
         }
         *more = m.settled();
@@ -10070,11 +10145,18 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                 crate::reloptions::check_column_options(&new)?;
                 t.columns[i].tuning.options = new;
             }
-            AlterAction::SetTablespace(n) => match n.as_str() {
-                "pg_default" => {}
-                "pg_global" => return pg_err!(code::INVALID_PARAMETER_VALUE, "only shared relations can be placed in pg_global tablespace"),
-                _ => return pg_err!(code::UNDEFINED_OBJECT, "tablespace \"{n}\" does not exist"),
-            },
+            AlterAction::SetTablespace(n) => {
+                let to = crate::tablespace::destination(cat, info, n)?;
+                if a.actions.iter().filter(|x| matches!(x, AlterAction::SetTablespace(_))).count() > 1 {
+                    return pg_err!(code::SYNTAX_ERROR, "cannot have multiple SET TABLESPACE subcommands");
+                }
+                if let Some(space) = crate::tablespace::moves(t.tablespace, to)? {
+                    t.tablespace = space;
+                    if !t.partitioned() {
+                        storage.place(txn, t.oid, space);
+                    }
+                }
+            }
             AlterAction::SetCompression { column, method } => {
                 let i = col_of(&t, column)?;
                 t.columns[i].large.compression = crate::catalog::compression_of(&t.columns[i].ty, method)?;
@@ -10385,6 +10467,7 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
         storage.create_tree(txn, oid)?;
         t.indexes[k].oid = oid;
         let idx = t.indexes[k].clone();
+        crate::tablespace::place_index(storage, txn, &t, &idx);
         fill_index(storage, txn, (cat, info), &t, &idx, &rows).map_err(|e| if retype { PgError { position: None, ..e } } else { e })?;
     }
 
@@ -10781,6 +10864,9 @@ fn create_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo,
         let oid = storage.alloc_oid();
         storage.create_tree(txn, oid)?;
         t.oid = oid;
+        if t.tablespace != 0 && !t.partitioned() {
+            storage.place(txn, oid, t.tablespace);
+        }
         // serial and identity columns' sequences (generateSerialSequence)
         crate::sequence::create_column_sequences(storage, &mut t);
         // constraint names and sequences chosen here are stored with the definition
@@ -10797,6 +10883,7 @@ fn create_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo,
             let sql = index_sql(&t, &index);
             let ioid = storage.alloc_oid();
             storage.create_tree(txn, ioid)?;
+            crate::tablespace::place_index(storage, txn, &t, &Index { oid: ioid, ..index.clone() });
             catalog_insert(storage, txn, &names::beside(&t.name, &u.name), ioid, &sql, "constraint")?;
         }
         if matches!(c.on_commit, OnCommit::Delete | OnCommit::Drop) {

@@ -800,8 +800,9 @@ static CAT_TABLE: &[(&str, CatFunc, ArgMode)] = &[
     ("makeaclitem", C::MakeAclItem, Declared),
     ("aclcontains", C::AclContains, Declared),
     ("pg_export_snapshot", C::ExportSnapshot, Declared),
-    // no tablespaces besides the built-in ones
-    ("pg_tablespace_location", C::AlwaysNull, Declared),
+    ("pg_tablespace_location", C::Tablespace { size: false }, Declared),
+    ("pg_tablespace_size_oid", C::Tablespace { size: true }, Declared),
+    ("pg_tablespace_size_name", C::Tablespace { size: true }, Declared),
     // sequence.c
     ("nextval_oid", C::NextVal, Declared),
     ("currval_oid", C::CurrVal, Declared),

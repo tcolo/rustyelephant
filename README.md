@@ -216,7 +216,7 @@ A function in an index can be called more often for a row than PostgreSQL calls 
 - **`INCLUDE (...)`** in btree, GiST and SP-GiST indexes and in key and exclusion constraints. The entries hold the values, so an index-only scan reads them there.
 - **`NULLS NOT DISTINCT`** for unique indexes and constraints, also as the target of `ON CONFLICT`.
 - **`WITH (...)`** for indexes, constraints and tables, with `ALTER TABLE` and `ALTER INDEX ... SET / RESET (...)`. The options are checked, stored, shown and dumped as in PostgreSQL, but they tune its heap and its page layout, so they change nothing in this storage.
-- **`ALTER INDEX`** also has `ALTER COLUMN n SET STATISTICS` for the expressions of an index, which `ANALYZE` uses, `SET TABLESPACE pg_default`, and several actions in one command. `ALTER TABLE` with the name of an index does the same, and `ALTER INDEX ... RENAME TO` also renames tables and views, as in PostgreSQL. Not yet: `ALTER INDEX ALL IN TABLESPACE`.
+- **`ALTER INDEX`** also has `ALTER COLUMN n SET STATISTICS` for the expressions of an index, which `ANALYZE` uses, and several actions in one command. `ALTER TABLE` with the name of an index does the same, and `ALTER INDEX ... RENAME TO` also renames tables and views, as in PostgreSQL.
 - **`ADD PRIMARY KEY | UNIQUE USING INDEX`** makes a constraint of a unique index. For a primary key the rows are written again, because the table is stored in the order of its key.
 - **`REPLICA IDENTITY`** `DEFAULT | FULL | NOTHING | USING INDEX` is stored, shown and dumped; there is no logical replication yet that would use it.
 
@@ -303,7 +303,7 @@ Parser, dictionaries, stemmers, ranking and headlines are ports of PostgreSQL's 
 - **Dependencies:** as for views, in both directions, and RENAME and SET SCHEMA of what the query reads are followed.
 - **Catalogs:** `pg_class` (relkind `m`, `relispopulated`), `pg_matviews`, `pg_get_viewdef`, psql's `\dm` and `\d+`. pg_dump and pg_restore keep them, with or without their data, in every format.
 - **Slower than PostgreSQL:** a plain REFRESH deletes the old rows one by one. With 500,000 rows and one index it took 6.5 s, where PostgreSQL took 0.3 s; CONCURRENTLY took 0.8 s against 1.9 s (one run each, on the same machine). CONCURRENTLY holds the new rows in memory.
-- **Not yet:** `EXPLAIN ANALYZE CREATE MATERIALIZED VIEW`, `SET TABLESPACE` and `SET ACCESS METHOD`.
+- **Not yet:** `EXPLAIN ANALYZE CREATE MATERIALIZED VIEW` and `SET ACCESS METHOD`.
 
 ## UPDATE ... FROM and DELETE ... USING
 
@@ -365,6 +365,15 @@ Different from PostgreSQL, or not yet:
 - **One place in an enum** takes about 50 insertions with `BEFORE` or `AFTER` next to each other; then `ADD VALUE` there fails with an error. PostgreSQL renumbers the labels.
 - **Renaming an attribute** that a view or a table's CHECK constraint uses is refused. Domains' constraints follow it.
 - **Changing a type** that a table uses rewrites the values at once, so `ALTER TYPE ... ADD ATTRIBUTE` takes time on large tables. PostgreSQL leaves old values as they are.
+
+## Tablespaces
+
+`CREATE TABLESPACE` with `OWNER`, `LOCATION` and options, `ALTER TABLESPACE ... RENAME TO | OWNER TO | SET | RESET`, `DROP TABLESPACE`, `GRANT CREATE ON TABLESPACE`, and the `TABLESPACE` clause of tables, indexes, constraints and materialized views. `ALTER TABLE | INDEX | MATERIALIZED VIEW ... SET TABLESPACE` and `... ALL IN TABLESPACE ... [OWNED BY ...] SET TABLESPACE` move what is there, and so does `REINDEX (TABLESPACE ...)`. `default_tablespace` and `temp_tablespaces` apply as in PostgreSQL.
+
+- **On disk:** every table and index is a file of its own. In another tablespace it is at `LOCATION/PG_19_rustyelephant/`, with a link in the data directory. The TOAST data goes with its table.
+- **Moves and crashes:** a file moves when the transaction has committed: it is copied, and then its link is replaced in one step. A server that stops in between puts every file where the catalog says when it starts again. With `allow_in_place_tablespaces`, `LOCATION ''` makes a tablespace inside the data directory.
+- **Shown in** `pg_tablespace`, `pg_class.reltablespace`, `pg_tables`, `pg_indexes`, `pg_shdepend`, and by `pg_tablespace_location()`, `pg_tablespace_size()` and `pg_tablespace_databases()`. `pg_dump` writes the same as for PostgreSQL.
+- **Limits:** the costs set for a tablespace are kept but the planner does not use them, `temp_tablespaces` uses its first entry, `REINDEX` does not change `relfilenode`, and there is no `ALTER DATABASE ... SET TABLESPACE`.
 
 ## Collations
 

@@ -50,7 +50,7 @@ pub enum Statement {
     CreateTable(CreateTableStmt),
     /// CREATE TABLE name [(columns)] AS query [WITH [NO] DATA], and
     /// SELECT ... INTO name
-    CreateTableAs { name: String, if_not_exists: bool, columns: Vec<String>, query: Box<SelectStmt>, with_data: bool, select_into: bool, on_commit: OnCommit, options: Vec<crate::reloptions::RelOption> },
+    CreateTableAs { name: String, if_not_exists: bool, columns: Vec<String>, query: Box<SelectStmt>, with_data: bool, select_into: bool, on_commit: OnCommit, options: Vec<crate::reloptions::RelOption>, tablespace: Option<String> },
     /// `foreign`: written DROP FOREIGN TABLE
     DropTable { names: Vec<String>, if_exists: bool, cascade: bool, foreign: bool },
     /// SET CONSTRAINTS { ALL | name, ... } { DEFERRED | IMMEDIATE }
@@ -173,6 +173,12 @@ pub enum Statement {
     DropOwned { roles: Vec<RoleSpec>, cascade: bool },
     AlterDatabaseOwner { database: String, owner: RoleSpec },
     EventTrigger(Box<EventTriggerStmt>),
+    Tablespace(Box<TablespaceStmt>),
+    /// CREATE TABLE ... AS EXECUTE: a CreateTableAs whose query is still to
+    /// come, and the Execute
+    CreateAsExecute { into: Box<Statement>, stmt: Box<Statement> },
+    /// ALTER TABLE ALL IN TABLESPACE ... SET TABLESPACE: kind is r, i or m
+    MoveAll { kind: char, from: String, roles: Vec<RoleSpec>, to: String, nowait: bool },
     /// no command: the event triggers for a login
     Login,
     /// ALTER LARGE OBJECT ... OWNER TO
@@ -852,6 +858,8 @@ pub struct CreateTableStmt {
     pub parents: Vec<u32>,
     /// WITH (...)
     pub options: Vec<crate::reloptions::RelOption>,
+    /// TABLESPACE; once it is known which one, its oid as a token
+    pub tablespace: Option<String>,
     /// stored definitions: REPLICA IDENTITY FULL, NOTHING or by an INDEX
     pub replident: Option<char>,
     /// stored definitions: MATERIALIZED [EMPTY] AS query, the query and its
@@ -939,6 +947,8 @@ pub struct IndexTail {
     pub nulls_not_distinct: bool,
     /// WITH (...)
     pub with: Vec<crate::reloptions::RelOption>,
+    /// as of a table
+    pub tablespace: Option<String>,
     /// stored definitions: the table's replica identity
     pub replident: bool,
     /// and is the table clustered by it?
@@ -1027,6 +1037,7 @@ pub struct CreateMatViewStmt {
     pub query_sql: String,
     pub with_data: bool,
     pub options: Vec<crate::reloptions::RelOption>,
+    pub tablespace: Option<String>,
 }
 
 /// ViewStmt
@@ -1104,6 +1115,22 @@ pub enum CommentOn {
 }
 
 /// The commands about event triggers
+#[derive(Debug, Clone, PartialEq)]
+pub struct TablespaceStmt {
+    pub name: String,
+    pub cmd: TablespaceCmd,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TablespaceCmd {
+    Create { owner: Option<RoleSpec>, location: String, options: Vec<crate::reloptions::RelOption> },
+    Drop { if_exists: bool },
+    Rename(String),
+    Owner(RoleSpec),
+    Options { options: Vec<crate::reloptions::RelOption>, reset: bool },
+    Comment(Option<String>),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct EventTriggerStmt {
     pub name: String,

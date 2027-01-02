@@ -87,7 +87,7 @@ pub fn table(name: &str) -> Option<&'static Table> {
                 pk_invalid: false,
                 options: vec![],
                 replident: 'n',
-                unlogged: false,
+                unlogged: false, tablespace: 0,
                 foreign: None,
                 matview: None,
             }

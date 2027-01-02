@@ -94,6 +94,7 @@ mod stats_import;
 mod cursors;
 mod large;
 mod event_trigger;
+mod tablespace;
 pub mod storage;
 pub mod syscat;
 pub mod trigger;

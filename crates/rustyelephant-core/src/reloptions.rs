@@ -90,6 +90,12 @@ pub fn check_index_options(method: u32, options: &[RelOption]) -> PgResult<()> {
     check(of_index(method), options)
 }
 
+/// tablespace_reloptions()
+pub fn check_space_options(options: &[RelOption]) -> PgResult<()> {
+    let (cost, depth) = (|| Kind::Real(0.0, f64::MAX), || Kind::Int(0, 1000));
+    check(&[("random_page_cost", cost()), ("seq_page_cost", cost()), ("effective_io_concurrency", depth()), ("maintenance_io_concurrency", depth())], options)
+}
+
 /// attribute_reloptions()
 pub fn check_column_options(options: &[RelOption]) -> PgResult<()> {
     check(&[("n_distinct", Kind::Real(-1.0, f64::MAX)), ("n_distinct_inherited", Kind::Real(-1.0, f64::MAX))], options)

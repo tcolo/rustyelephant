@@ -1414,6 +1414,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("relowner", o(ROLE_OID)),
                     ("relam", o(if tb.partitioned() || tb.foreign.is_some() { 0 } else { AM_HEAP })),
                     ("relfilenode", o(if tb.partitioned() || tb.foreign.is_some() { 0 } else { tb.oid })),
+                    ("reltablespace", o(tb.tablespace)),
                     ("relispartition", b(tb.bound.is_some())),
                     ("relhassubclass", b(cat.children.contains_key(&tb.oid))),
                     ("relpartbound", if tb.bound.is_some() { t(format!("{{PARTITIONBOUND :relid {}}}", tb.oid)) } else { Datum::Null }),
@@ -1450,6 +1451,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                         ("relallvisible", i4(cat.stats.get(&ix.oid).map_or(0, |s| s.visible) as i64)),
                         ("relallfrozen", i4(cat.stats.get(&ix.oid).map_or(0, |s| s.frozen) as i64)),
                         ("relfilenode", o(if tb.partitioned() { 0 } else { ix.oid })),
+                        ("reltablespace", o(ix.more.as_ref().map_or(0, |m| m.tablespace))),
                         ("relpersistence", if tb.unlogged { t("u") } else { persistence(&tb.name) }),
                         ("relkind", t(if tb.partitioned() { "I" } else { "i" })),
                         ("relnatts", i2(ix.all().len() as i64)),
@@ -2789,12 +2791,14 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             ]);
         }
         (PC, "pg_tablespace") => {
-            push(vec![("oid", o(1663)), ("spcname", t("pg_default")), ("spcowner", o(ROLE_OID))]);
-            push(vec![("oid", o(1664)), ("spcname", t("pg_global")), ("spcowner", o(ROLE_OID))]);
+            for x in &crate::tablespace::all(cat) {
+                let options = if x.options.is_empty() { Datum::Null } else { ArrayVal::new(crate::tablespace::options(x).into_iter().map(t).collect(), &DataType::Text) };
+                push(vec![("oid", o(x.oid)), ("spcname", t(&x.name)), ("spcowner", o(ROLE_OID)), ("spcoptions", options)]);
+            }
         }
         (PC, "pg_tables") => {
             for tb in cat.tables.values().filter(|x| x.matview.is_none() && x.foreign.is_none()) {
-                push(vec![("schemaname", t(names::schema_of(&tb.name))), ("tablename", t(names::bare(&tb.name))), ("tableowner", t(&user)), ("tablespace", Datum::Null), ("hasindexes", b(!table_indexes(tb).is_empty())), ("hastriggers", b(has_triggers(cat, tb.oid, Some(tb)))), ("rowsecurity", b(crate::policy::flags(cat, tb.oid).0))]);
+                push(vec![("schemaname", t(names::schema_of(&tb.name))), ("tablename", t(names::bare(&tb.name))), ("tableowner", t(&user)), ("tablespace", crate::tablespace::shown(cat, tb.tablespace)), ("hasindexes", b(!table_indexes(tb).is_empty())), ("hastriggers", b(has_triggers(cat, tb.oid, Some(tb)))), ("rowsecurity", b(crate::policy::flags(cat, tb.oid).0))]);
             }
             for d in rels().iter().filter(|d| d.kind == 'r') {
                 push(vec![("schemaname", t(d.schema)), ("tablename", t(d.name)), ("tableowner", t(&user)), ("tablespace", Datum::Null)]);
@@ -2841,7 +2845,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("schemaname", t(names::schema_of(&tb.name))),
                     ("matviewname", t(names::bare(&tb.name))),
                     ("matviewowner", t(&user)),
-                    ("tablespace", Datum::Null),
+                    ("tablespace", crate::tablespace::shown(cat, tb.tablespace)),
                     ("hasindexes", b(!table_indexes(tb).is_empty())),
                     ("ispopulated", b(m.populated)),
                     ("definition", t(crate::viewdef::viewdef(cat, sess, &m.view, false))),
@@ -2895,7 +2899,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
         (PC, "pg_indexes") => {
             for tb in cat.tables.values() {
                 for ix in table_indexes(tb) {
-                    push(vec![("schemaname", t(names::schema_of(&tb.name))), ("tablename", t(names::bare(&tb.name))), ("indexname", t(&ix.name)), ("tablespace", Datum::Null), ("indexdef", t(index_def(tb, &ix, false)))]);
+                    push(vec![("schemaname", t(names::schema_of(&tb.name))), ("tablename", t(names::bare(&tb.name))), ("indexname", t(&ix.name)), ("tablespace", crate::tablespace::shown(cat, ix.more.as_ref().map_or(0, |m| m.tablespace))), ("indexdef", t(index_def(tb, &ix, false)))]);
                 }
             }
         }
@@ -3953,6 +3957,8 @@ pub enum CatFunc {
     FloatCombine(usize),
     /// of the relation ('r'), its indexes ('i') or all ('a')
     RelationSize(char),
+    /// pg_tablespace_location() or pg_tablespace_size()
+    Tablespace { size: bool },
     GinCleanPendingList,
     SizePretty,
     QuoteIdent,
@@ -4528,6 +4534,19 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
             }
             _ => Datum::Null,
         },
+        F::Tablespace { size } => {
+            if args[0].is_null() {
+                return Ok(Datum::Null);
+            }
+            let oid = match &args[0] {
+                Datum::Text(n) => crate::tablespace::named(cat, n)?,
+                _ => oid_arg(0),
+            };
+            match size {
+                true => crate::tablespace::size(cat, sess, sess.seq.as_ref().map(|s| &*s.db.storage), oid)?,
+                false => Datum::Text(crate::tablespace::location(cat, oid)?),
+            }
+        }
         F::RelationSize(which) => {
             let fork = args.get(1).map_or("main".to_string(), |d| d.to_text().unwrap_or_default());
             if args.iter().any(Datum::is_null) {

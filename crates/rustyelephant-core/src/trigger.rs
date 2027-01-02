@@ -270,7 +270,7 @@ pub fn view_table(v: &View) -> Table {
         not_null_name: None,
         inh: Default::default(), large: Default::default(), tuning: Default::default(),
     };
-    Table { name: v.name.clone(), oid: v.oid, columns: v.columns.iter().map(column).collect(), unique: vec![], indexes: vec![], checks: vec![], fkeys: vec![], comments: Default::default(), parents: vec![], of_type: 0, partition_by: None, bound: None, pk_invalid: false, options: vec![], replident: 'd', unlogged: false, foreign: None, matview: None }
+    Table { name: v.name.clone(), oid: v.oid, columns: v.columns.iter().map(column).collect(), unique: vec![], indexes: vec![], checks: vec![], fkeys: vec![], comments: Default::default(), parents: vec![], of_type: 0, partition_by: None, bound: None, pk_invalid: false, options: vec![], replident: 'd', unlogged: false, tablespace: 0, foreign: None, matview: None }
 }
 
 /// The columns a condition refers to: is it NEW, the column's name (None:

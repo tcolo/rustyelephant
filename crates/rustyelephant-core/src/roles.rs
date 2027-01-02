@@ -1304,7 +1304,7 @@ fn target(cat: &Catalog, class: u32, oid: u32) -> Option<Target> {
         CLASS_LANGUAGE => of(Kind::Language, crate::syscat::language(oid)?),
         crate::event_trigger::CLASS => of(Kind::EventTrigger, &cat.event_triggers.iter().find(|t| t.oid == oid)?.name),
         crate::large::CLASS => of(Kind::LargeObject, &oid.to_string()),
-        CLASS_TABLESPACE => of(Kind::Tablespace, if oid == 1663 { "pg_default" } else { "pg_global" }),
+        CLASS_TABLESPACE => of(Kind::Tablespace, &crate::tablespace::name(cat, oid)?),
         _ => None,
     }
 }
@@ -1409,11 +1409,7 @@ fn objects(cat: &Catalog, info: &SessionInfo, g: &GrantStmt) -> PgResult<Vec<Tar
                     }
                     Kind::ForeignDataWrapper => (CLASS_WRAPPER, cat.foreign.wrapper_named(n)?.oid),
                     Kind::ForeignServer => (CLASS_SERVER, cat.foreign.server_named(n)?.oid),
-                    Kind::Tablespace => match n.as_str() {
-                        "pg_default" => (CLASS_TABLESPACE, 1663),
-                        "pg_global" => (CLASS_TABLESPACE, 1664),
-                        _ => return pg_err!(code::UNDEFINED_OBJECT, "tablespace \"{n}\" does not exist"),
-                    },
+                    Kind::Tablespace => (CLASS_TABLESPACE, crate::tablespace::named(cat, n)?),
                     Kind::LargeObject => {
                         // ExecGrant_Largeobject()
                         let oid = crate::adt::basic::oidin(n)?;
@@ -2216,6 +2212,7 @@ pub fn clean(db: &Database, txn: &Txn, info: &SessionInfo) -> PgResult<()> {
             CLASS_OPFAMILY => new.opclasses.families.iter().any(|o| o.oid == *oid),
             CLASS_SCHEMA => schemas.contains(oid),
             crate::event_trigger::CLASS => new.event_triggers.iter().any(|t| t.oid == *oid),
+            CLASS_TABLESPACE => new.tablespaces.iter().any(|t| t.oid == *oid),
             _ => continue,
         };
         if there && r.columns.is_empty() {

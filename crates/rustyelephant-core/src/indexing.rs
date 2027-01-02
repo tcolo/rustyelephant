@@ -210,6 +210,7 @@ pub fn stored(t: &Table, ci: &CreateIndexStmt) -> Option<(Vec<usize>, Option<Arc
         more.include.push(t.column_index(e.name.as_ref()?)?);
     }
     (more.nulls_not_distinct, more.with, more.replident, more.clustered) = (ci.tail.nulls_not_distinct, ci.tail.with.clone(), ci.tail.replident, ci.tail.clustered);
+    more.tablespace = crate::tablespace::of_token(&ci.tail.tablespace);
     for e in &ci.elems {
         match (&e.name, &e.expr) {
             (Some(n), _) => columns.push(t.column_index(n)?),
@@ -400,6 +401,7 @@ pub fn define(cat: &Catalog, info: &SessionInfo, t: &Table, ci: &CreateIndexStmt
     more.nulls_not_distinct = ci.tail.nulls_not_distinct && ci.unique;
     crate::reloptions::check_index_options(method, &ci.tail.with)?;
     more.with = ci.tail.with.clone();
+    more.tablespace = crate::tablespace::of_token(&ci.tail.tablespace);
     crate::generated::check_index(t, &all_columns(&columns, Some(&more)), "indexes")?;
     if more.exprs.iter().chain(&more.pred).any(|e| crate::generated::reference(t, e, "v", crate::generated::has(t, crate::generated::VIRTUAL)).is_some()) {
         return Err(not_yet("indexes on virtual generated columns are not supported"));
@@ -509,6 +511,7 @@ pub fn tail_sql(t: &Table, more: Option<&IndexMore>, stored: bool) -> String {
     }
     if stored {
         s.push_str(&crate::reloptions::stored(&m.with));
+        s.push_str(&crate::tablespace::clause(m.tablespace));
     } else if !m.with.is_empty() {
         s.push_str(&format!(" WITH ({})", crate::reloptions::flat(&m.with)));
     }

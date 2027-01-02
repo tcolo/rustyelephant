@@ -155,6 +155,11 @@ fn catalog_index(key: &str) -> Option<u32> {
     crate::syscat::lookup(&names::qualified("pg_catalog", t)).map(|d| d.oid)
 }
 
+/// An index of a system catalog cannot move
+fn system(name: &str) -> PgError {
+    PgError::new(code::FEATURE_NOT_SUPPORTED, format!("cannot move system relation \"{}\"", names::bare(name)))
+}
+
 fn qualified(key: &str) -> String {
     format!("{}.{}", names::schema_of(key), names::bare(key))
 }
@@ -185,13 +190,8 @@ pub fn exec(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, s: 
     if s.concurrently {
         alone(in_block, "REINDEX CONCURRENTLY")?;
     }
-    if let Some(ts) = &s.tablespace {
-        match ts.as_str() {
-            "pg_default" => {}
-            "pg_global" => return pg_err!(code::INVALID_PARAMETER_VALUE, "cannot move non-shared relation to tablespace \"pg_global\""),
-            _ => return pg_err!(code::UNDEFINED_OBJECT, "tablespace \"{ts}\" does not exist"),
-        }
-    }
+    let to = s.tablespace.as_ref().map(|n| crate::tablespace::destination(cat, info, n)).transpose()?;
+    let moved = to.is_some_and(|t| t != crate::tablespace::DEFAULT);
     let catalogs = || PgError::new(code::FEATURE_NOT_SUPPORTED, "cannot reindex system catalogs concurrently");
     let role = info.me.role;
     let name = s.name.as_deref().unwrap_or("");
@@ -211,7 +211,7 @@ pub fn exec(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, s: 
                     if !cat.sec.allows(Kind::Table, CLASS_REL, rel, role, MAINTAIN) {
                         return Err(acl::denied(Kind::Index, names::bare(name)));
                     }
-                    return if s.concurrently { Err(catalogs()) } else { Ok(r) };
+                    return if s.concurrently { Err(catalogs()) } else if moved { Err(system(name)) } else { Ok(r) };
                 }
                 return Err(cat.missing(name));
             };
@@ -253,7 +253,12 @@ pub fn exec(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, s: 
             }
             acl::check_relation(cat, info, name, MAINTAIN)?;
             let Some(t) = cat.tables.values().find(|t| t.oid == oid) else {
-                return if s.concurrently { Err(catalogs()) } else { Ok(r) };
+                let first = CATALOG_INDEXES.iter().find(|x| x.1 == names::bare(name));
+                return match first {
+                    _ if s.concurrently => Err(catalogs()),
+                    Some((i, _)) if moved => Err(system(i)),
+                    _ => Ok(r),
+                };
             };
             if t.partitioned() {
                 alone(in_block, "REINDEX TABLE").map_err(|e| e.with_context(format!("while reindexing partitioned table \"{}\"", qualified(name))))?;
@@ -301,9 +306,20 @@ pub fn exec(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, s: 
             }
         }
     }
+    if to == Some(crate::tablespace::GLOBAL) && !todo.is_empty() {
+        return match s.concurrently {
+            true => pg_err!(code::INVALID_PARAMETER_VALUE, "cannot move non-shared relation to tablespace \"pg_global\""),
+            false => pg_err!(code::INVALID_PARAMETER_VALUE, "only shared relations can be placed in pg_global tablespace"),
+        };
+    }
+    let mut moved = Vec::new();
     for (t, idx) in todo {
         if let Some(i) = idx {
             rebuild(storage, txn, cat, info, t, i)?;
+        }
+        if let Some(to) = to {
+            let primary = || t.unique.iter().find(|u| u.primary).map(|u| u.name.clone());
+            moved.extend(idx.map(|i| i.name.clone()).or_else(primary).map(|n| (t.oid, n, to)));
         }
         let primary = || t.unique.iter().find(|u| u.primary).and_then(|u| crate::inherit::indexes(t).into_iter().find(|i| i.name == u.name)).map(|i| i.oid);
         if let Some(oid) = idx.map(|i| i.oid).or_else(primary) {
@@ -316,6 +332,16 @@ pub fn exec(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, s: 
             };
             r.notices.push(("INFO", format!("index \"{n}\" was reindexed")));
         }
+    }
+    let mut tables: std::collections::HashMap<u32, Table> = Default::default();
+    for (oid, n, to) in moved {
+        // (with what the ones before it have changed)
+        let Some(t) = cat.table_by_oid(oid) else { continue };
+        let t = tables.entry(oid).or_insert_with(|| t.clone());
+        crate::tablespace::set_index(storage, txn, t, &n, to)?;
+        let mut new = t.clone();
+        crate::tablespace::move_index(storage, txn, &mut new, &n, to)?;
+        *t = new;
     }
     Ok(r)
 }

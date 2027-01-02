@@ -43,7 +43,7 @@ DRIVER = {
 ALONE = {
     "cancel_check": [O], "connection_check": [O], "ddl_race_check": [O], "concurrent_dml_check": [O], "deep_query_check": [O],
     "temporal_race": [O, "1"], "validate_race": [O, "1"], "gin_race": ["race", O, "1"], "toast_race": ["race", O, "1"], "tsearch_race": ["race", O, "1"],
-    "autoanalyze_check": [BIN], "space_check": [BIN], "checkpoint_check": [BIN], "large_transaction_check": [BIN], "restart_check": [BIN], "role_check": [BIN], "memory_check": [BIN], "stream_check": [BIN],
+    "autoanalyze_check": [BIN], "space_check": [BIN], "tablespace_check": [BIN], "checkpoint_check": [BIN], "large_transaction_check": [BIN], "restart_check": [BIN], "role_check": [BIN], "memory_check": [BIN], "stream_check": [BIN],
     "crash_and_concurrency": [BIN],
 }
 GROUPS = {"compat": ["compat"], "driver": list(DRIVER), "alone": list(ALONE), "dump": ["dump"], "regress": ["regress"], "isolation": ["isolation"]}

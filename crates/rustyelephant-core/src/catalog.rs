@@ -316,6 +316,8 @@ pub struct IndexMore {
     pub nulls_not_distinct: bool,
     /// WITH (...)
     pub with: Vec<crate::reloptions::RelOption>,
+    /// reltablespace
+    pub tablespace: u32,
     /// the replica identity of the table (indisreplident)
     pub replident: bool,
     /// the index that the table was clustered by last (indisclustered)
@@ -356,7 +358,7 @@ impl IndexMore {
     }
 
     fn has_tail(&self) -> bool {
-        !self.include.is_empty() || self.nulls_not_distinct || !self.with.is_empty() || self.replident || self.clustered
+        !self.include.is_empty() || self.nulls_not_distinct || !self.with.is_empty() || self.tablespace != 0 || self.replident || self.clustered
     }
 
     pub fn each_expr(&self) -> impl Iterator<Item = &ast::Expr> {
@@ -433,6 +435,8 @@ pub struct Table {
     pub replident: char,
     /// UNLOGGED: relpersistence only, the storage makes no difference
     pub unlogged: bool,
+    /// reltablespace; 0: the database's
+    pub tablespace: u32,
     /// it is a foreign table
     pub foreign: Option<std::sync::Arc<crate::foreign::ForeignTable>>,
     /// it is a materialized view
@@ -616,6 +620,7 @@ pub struct Catalog {
     pub foreign: crate::foreign::Foreign,
     /// by name
     pub event_triggers: Vec<crate::event_trigger::EventTrigger>,
+    pub tablespaces: Vec<crate::tablespace::Tablespace>,
     /// the comments on large objects
     pub large_comments: BTreeMap<u32, String>,
     /// by age

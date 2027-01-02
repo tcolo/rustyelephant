@@ -744,6 +744,7 @@ impl Btrees {
         let root = self.alloc_page(Page::new(Body::Leaf(vec![]), None));
         let mut file = TreeFile::default();
         if let Some(dir) = &self.dir {
+            super::space::beside(dir, id);
             let path = Self::tree_path(dir, id);
             let f = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path).map_err(io_err)?;
             file.path = Some(path);
