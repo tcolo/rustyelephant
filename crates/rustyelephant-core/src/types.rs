@@ -105,6 +105,7 @@ pub enum RegKind {
     /// regconfig, regdictionary
     Config,
     Dictionary,
+    Collation,
 }
 
 /// What a reg* value prints as
@@ -131,10 +132,11 @@ impl RegKind {
             RegKind::Operator => 8,
             RegKind::Config => 9,
             RegKind::Dictionary => 10,
+            RegKind::Collation => 11,
         }
     }
     pub fn of_code(c: u8) -> Option<RegKind> {
-        [RegKind::Class, RegKind::Type, RegKind::Proc, RegKind::Procedure, RegKind::Namespace, RegKind::Role, RegKind::Oper, RegKind::Operator, RegKind::Config, RegKind::Dictionary].into_iter().find(|k| k.code() == c)
+        [RegKind::Class, RegKind::Type, RegKind::Proc, RegKind::Procedure, RegKind::Namespace, RegKind::Role, RegKind::Oper, RegKind::Operator, RegKind::Config, RegKind::Dictionary, RegKind::Collation].into_iter().find(|k| k.code() == c)
     }
 }
 
@@ -151,6 +153,7 @@ impl RegKind {
             RegKind::Operator => "regoperator",
             RegKind::Config => "regconfig",
             RegKind::Dictionary => "regdictionary",
+            RegKind::Collation => "regcollation",
         }
     }
 }
@@ -212,6 +215,7 @@ impl DataType {
                 RegKind::Oper => 2203,
                 RegKind::Operator => 2204,
                 RegKind::Config => 3734,
+                RegKind::Collation => 4191,
                 RegKind::Dictionary => 3769,
             },
             DataType::Name => 19,
@@ -269,6 +273,7 @@ impl DataType {
             2203 => DataType::Reg(RegKind::Oper),
             2204 => DataType::Reg(RegKind::Operator),
             3734 => DataType::Reg(RegKind::Config),
+            4191 => DataType::Reg(RegKind::Collation),
             3769 => DataType::Reg(RegKind::Dictionary),
             19 => DataType::Name,
             18 => DataType::QChar,
@@ -342,6 +347,7 @@ impl DataType {
                 RegKind::Oper => 2208,
                 RegKind::Operator => 2209,
                 RegKind::Config => 3735,
+                RegKind::Collation => 4192,
                 RegKind::Dictionary => 3770,
             },
             DataType::Name => 1003,
@@ -548,6 +554,7 @@ impl DataType {
             "regoper" => DataType::Reg(RegKind::Oper),
             "regoperator" => DataType::Reg(RegKind::Operator),
             "regconfig" => DataType::Reg(RegKind::Config),
+            "regcollation" => DataType::Reg(RegKind::Collation),
             "regdictionary" => DataType::Reg(RegKind::Dictionary),
             "name" => DataType::Name,
             "\"char\"" => DataType::QChar,
@@ -708,6 +715,7 @@ fn array_typname(e: &DataType) -> &'static str {
         DataType::Reg(RegKind::Oper) => "_regoper",
         DataType::Reg(RegKind::Operator) => "_regoperator",
         DataType::Reg(RegKind::Config) => "_regconfig",
+        DataType::Reg(RegKind::Collation) => "_regcollation",
         DataType::Reg(RegKind::Dictionary) => "_regdictionary",
         DataType::Name => "_name",
         DataType::QChar => "_char",

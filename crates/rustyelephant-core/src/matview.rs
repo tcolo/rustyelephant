@@ -92,6 +92,7 @@ pub fn create(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, c: &C
         or_replace: false,
         columns: c.columns.clone(),
         col_types: vec![],
+        col_collations: vec![],
         query: c.query.clone(),
         query_sql: c.query_sql.clone(),
         check_option: None,

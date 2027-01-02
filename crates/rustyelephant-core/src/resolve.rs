@@ -28,6 +28,7 @@ pub trait Names {
     /// a literal that names a relation: 'name'::regclass
     fn regclass(&mut self, _text: &mut String) {}
     fn type_name(&mut self, _name: &mut TypeName) {}
+    fn collation(&mut self, _name: &mut String) {}
     /// where the next name is
     fn at(&mut self, _loc: Loc) {}
 }
@@ -348,6 +349,15 @@ impl<'n> Walk<'n> {
             Expr::BinaryOp { op, loc, .. } | Expr::UnaryOp { op, loc, .. } | Expr::AnyAll { op, loc, .. } => self.operator(op, *loc),
             Expr::Cast { type_name, .. } if !matches!(type_name.name.as_str(), "regclass" | "pg_catalog.regclass") => self.type_name(type_name),
             Expr::Cast { expr, type_name, .. } if matches!(type_name.name.as_str(), "regclass" | "pg_catalog.regclass") => self.regclass(expr),
+            Expr::Collate { collation, name_loc, .. } => {
+                let old = collation.clone();
+                self.names.collation(collation);
+                if *collation != old
+                    && let (Some(e), Some(at)) = (&mut self.edits, name_loc.get())
+                {
+                    e.push((at, Edit::Name(names::stored(collation), None)));
+                }
+            }
             Expr::Json(j, _) => {
                 j.for_each_type_mut(&mut |y| self.type_name(y));
                 if let crate::sqljson::JsonExpr::ArrayQuery { query, .. } = &mut **j {
@@ -654,6 +664,10 @@ impl Names for Finder<'_> {
         type_name(self.cat, self.path, t);
     }
 
+    fn collation(&mut self, name: &mut String) {
+        collation(self.cat, name);
+    }
+
     fn regclass(&mut self, text: &mut String) {
         if !self.stored || text.trim().bytes().all(|b| b.is_ascii_digit()) {
             return;
@@ -687,6 +701,22 @@ pub fn system(cat: &Catalog, q: &mut SelectStmt) {
 pub fn kept(cat: &Catalog, info: &SessionInfo, walk: impl FnOnce(&mut Walk)) {
     let path = names::enter(cat, info);
     walk(&mut Walk::new(&mut Finder { cat, path: &path, transitions: &[], stored: true }));
+}
+
+/// LookupCollation(): one that somebody made gets the oid for a name. (One
+/// that is not there stays, for the error when it is used)
+pub fn collation(cat: &Catalog, name: &mut String) {
+    if pgtype::token_oid(name).is_none()
+        && let Ok(Some(o)) = crate::tsearch::objects::named(cat, crate::tsearch::objects::Class::Collation, name)
+    {
+        *name = crate::collate::stored(o.oid);
+    }
+}
+
+fn collate(cat: &Catalog, c: &mut Option<crate::ast::Collate>) {
+    if let Some(c) = c {
+        collation(cat, &mut c.name);
+    }
 }
 
 /// LookupTypeName(): a type that somebody made gets the oid for a name
@@ -850,8 +880,12 @@ pub fn statement(cat: &Catalog, info: &SessionInfo, s: &mut Statement) -> PgResu
                 }
             };
             c.columns.iter_mut().flat_map(|c| &mut c.constraints).chain(&mut c.constraints).for_each(&mut reference);
+            for k in c.partition_by.iter_mut().flat_map(|p| &mut p.keys).filter_map(|k| k.collation.as_mut()) {
+                collation(cat, k);
+            }
             for col in &mut c.columns {
                 type_name(cat, path, &mut col.type_name);
+                collate(cat, &mut col.collate);
                 col.default.iter_mut().for_each(|d| Walk::new(&mut kept).expr(d));
                 if let Some(i) = &mut col.identity {
                     sequence_options(cat, path, &mut i.options);
@@ -1120,6 +1154,7 @@ pub fn statement(cat: &Catalog, info: &SessionInfo, s: &mut Statement) -> PgResu
                     AlterAction::RenameTable { to } => *to = names::beside(&a.table, to),
                     AlterAction::AddColumn { col, .. } => {
                         type_name(cat, path, &mut col.type_name);
+                        collate(cat, &mut col.collate);
                         col.default.iter_mut().for_each(|d| Walk::new(&mut kept).expr(d));
                         for tc in &mut col.constraints {
                             constraint(cat, path, tc);
@@ -1130,8 +1165,9 @@ pub fn statement(cat: &Catalog, info: &SessionInfo, s: &mut Statement) -> PgResu
                     }
                     AlterAction::AddConstraint(tc) => constraint(cat, path, tc),
                     AlterAction::SetDefault { default: Some(d), .. } | AlterAction::SetExpression { expr: d, .. } => Walk::new(&mut kept).expr(d),
-                    AlterAction::AlterType { type_name: t, using, .. } => {
+                    AlterAction::AlterType { type_name: t, collate: c, using, .. } => {
                         type_name(cat, path, t);
+                        collate(cat, c);
                         using.iter_mut().for_each(|e| Walk::new(&mut live()).expr(e));
                     }
                     AlterAction::OfType(t) => type_name(cat, path, t),
@@ -1153,7 +1189,10 @@ pub fn statement(cat: &Catalog, info: &SessionInfo, s: &mut Statement) -> PgResu
                         }
                     }
                 }
-                TypeDef::Composite(attrs) => attrs.iter_mut().for_each(|a| type_name(cat, path, &mut a.ty)),
+                TypeDef::Composite(attrs) => attrs.iter_mut().for_each(|a| {
+                    type_name(cat, path, &mut a.ty);
+                    collate(cat, &mut a.collate);
+                }),
                 TypeDef::Domain { ty, constraints, .. } => {
                     type_name(cat, path, ty);
                     for c in constraints {
@@ -1176,6 +1215,7 @@ pub fn statement(cat: &Catalog, info: &SessionInfo, s: &mut Statement) -> PgResu
                     for c in cmds {
                         if let AttrCmd::Add { attr, .. } | AttrCmd::Alter { attr, .. } = c {
                             type_name(cat, path, &mut attr.ty);
+                            collate(cat, &mut attr.collate);
                         }
                     }
                 }

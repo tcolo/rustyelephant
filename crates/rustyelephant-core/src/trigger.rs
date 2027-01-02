@@ -258,7 +258,7 @@ pub fn of(cat: &Catalog, rel: u32) -> &[Trigger] {
 
 /// A view as the target of its INSTEAD OF triggers
 pub fn view_table(v: &View) -> Table {
-    let column = |(name, ty): &(String, DataType)| crate::catalog::Column {
+    let column = |(name, ty): &(String, DataType)| crate::catalog::Column { collation: 0,
         name: name.clone(),
         ty: ty.clone(),
         not_null: false,

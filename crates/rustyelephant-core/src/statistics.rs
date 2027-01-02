@@ -680,6 +680,7 @@ fn expressions(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
         let share = if rows.is_empty() { 0.0 } else { found.len() as f64 / rows.len() as f64 };
         for k in (0..i.columns.len()).filter(|&k| i.columns[k] == crate::catalog::EXPR && !found.is_empty()) {
             crate::interrupt::check_for_interrupts()?;
+            let target = i.more.as_ref().and_then(|m| m.options.get(k)?.target).map_or(target, |n| n as usize);
             out.extend(column(&index_column(i.oid, k), &rule.types[k], found.iter().map(|r| &r[k]), found.len(), total * share, target, false, true));
         }
     }
@@ -701,7 +702,8 @@ pub fn analyze(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
     crate::names::enter(cat, info);
     let target = target(info);
     // (std_typanalyze() asks for 300 rows for each value to keep)
-    let most = t.columns.iter().map(|c| c.tuning.target.map_or(target, |n| n as usize)).max().unwrap_or(target);
+    let of_indexes = t.indexes.iter().filter_map(|i| i.more.as_ref()).flat_map(|m| m.options.iter().filter_map(|o| o.target));
+    let most = t.columns.iter().map(|c| c.tuning.target.map_or(target, |n| n as usize)).chain(of_indexes.map(|n| n as usize)).max().unwrap_or(target);
     let wanted = (300 * most.max(crate::statext::largest_target(cat, t.oid, target))).max(100);
     let mut found: Vec<ColumnStats> = Vec::new();
     let old = of(storage, txn, t.oid)?;

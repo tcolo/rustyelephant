@@ -1382,6 +1382,31 @@ impl<'a> Parser<'a> {
         if let Some(class) = self.op_object() {
             return self.create_op_object(class);
         }
+        if self.eat_kw("collation") {
+            let if_not_exists = self.eat_kw("if");
+            if if_not_exists {
+                self.expect_kw("not")?;
+                self.expect_kw("exists")?;
+            }
+            let name = self.qualified_name()?;
+            let (mut defs, mut locs) = (vec![], vec![]);
+            if self.eat_kw("from") {
+                defs.push(DefElem { name: "from".into(), arg: Some(DefArg::String(self.qualified_name()?)) });
+            } else {
+                self.expect(&Token::LParen)?;
+                loop {
+                    locs.push(self.loc());
+                    let name = self.label()?;
+                    let arg = if self.eat_op("=") { Some(self.def_arg()?) } else { None };
+                    defs.push(DefElem { name, arg });
+                    if !self.eat(&Token::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&Token::RParen)?;
+            }
+            return Ok(Statement::CreateCollation { name, defs, locs, if_not_exists });
+        }
         if let Some(class) = self.text_search()? {
             return Ok(Statement::CreateTsObject { class, name: self.qualified_name()?, defs: self.definition()? });
         }
@@ -1717,7 +1742,7 @@ impl<'a> Parser<'a> {
                     expr = Some(e);
                 }
             }
-            let collation = if self.eat_kw("collate") { Some(self.any_name()?.join(".")) } else { None };
+            let collation = self.collate()?.map(|c| c.name);
             let opclass = if matches!(self.peek(), Token::Comma | Token::RParen) { None } else { Some(self.qualified_name()?) };
             keys.push(PartElem { name, expr, collation, opclass, loc });
             if !self.eat(&Token::Comma) {
@@ -1811,6 +1836,61 @@ impl<'a> Parser<'a> {
         let options = self.rel_options()?;
         crate::reloptions::check_table_options(&options)?;
         Ok(options)
+    }
+
+    /// COLLATE any_name, if that comes next
+    fn collate(&mut self) -> PgResult<Option<Collate>> {
+        let loc = self.loc();
+        Ok(if self.eat_kw("collate") { Some(Collate { name: self.qualified_name()?, loc }) } else { None })
+    }
+
+    /// What follows SET STATISTICS (None: DEFAULT)
+    fn index_action(&mut self) -> PgResult<Option<AlterIndexAction>> {
+        if (self.is_kw("set") || self.is_kw("reset")) && self.peek_at(1) == &Token::LParen {
+            let reset = self.is_kw("reset");
+            self.next();
+            return Ok(Some(AlterIndexAction::Options { options: self.rel_options()?, reset }));
+        }
+        if self.is_kw("set") && self.is_kw_at(1, "tablespace") {
+            self.next();
+            self.next();
+            return Ok(Some(AlterIndexAction::Tablespace(self.ident()?)));
+        }
+        if !self.eat_kw("alter") {
+            return Ok(None);
+        }
+        self.eat_kw("column");
+        let column = if matches!(self.peek(), Token::Integer(_)) { Ok(self.column_number()?) } else { Err(self.ident()?) };
+        self.expect_kw("set")?;
+        self.expect_kw("statistics")?;
+        Ok(Some(AlterIndexAction::Statistics { column, target: self.statistics_target()? }))
+    }
+
+    /// The column of an index, by its number
+    fn column_number(&mut self) -> PgResult<i64> {
+        let loc = self.loc();
+        let Token::Integer(n) = self.next() else {
+            self.i -= 1;
+            return Err(self.syntax_error());
+        };
+        let column: i64 = n.parse().unwrap_or(0);
+        if !(1..=32767).contains(&column) {
+            return Err(crate::analyze::errpos(PgError::new(code::INVALID_PARAMETER_VALUE, "column number must be in range from 1 to 32767"), loc.get()));
+        }
+        Ok(column)
+    }
+
+    fn statistics_target(&mut self) -> PgResult<Option<i64>> {
+        if self.eat_kw("default") {
+            return Ok(None);
+        }
+        let minus = self.eat_op("-");
+        let Token::Integer(n) = self.next() else {
+            self.i -= 1;
+            return Err(self.syntax_error());
+        };
+        let n: i64 = n.parse().map_err(|_| self.syntax_error())?;
+        Ok(Some(if minus { -n } else { n }))
     }
 
     /// reloptions: '(' reloption_list ')'
@@ -2572,12 +2652,14 @@ impl<'a> Parser<'a> {
                 let to = self.ident()?;
                 return Ok(Statement::AlterIndexRename { name: table, to, if_exists });
             }
-            if (self.is_kw("set") || self.is_kw("reset")) && self.peek_at(1) == &Token::LParen {
-                let reset = self.is_kw("reset");
-                self.next();
-                return Ok(Statement::AlterIndexOptions { name: table, if_exists, options: self.rel_options()?, reset });
+            let mut actions = Vec::new();
+            while let Some(action) = self.index_action()? {
+                actions.push(action);
+                if !self.eat(&Token::Comma) {
+                    return Ok(Statement::AlterIndexOptions { name: table, if_exists, actions });
+                }
             }
-            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "only RENAME TO, SET (...), RESET (...) and ATTACH PARTITION of ALTER INDEX are implemented yet"));
+            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "only RENAME TO, SET (...), RESET (...), SET TABLESPACE, ALTER COLUMN n SET STATISTICS and ATTACH PARTITION of ALTER INDEX are implemented yet"));
         }
         if self.eat_kw("rename") {
             let action = if self.eat_kw("to") {
@@ -2812,6 +2894,12 @@ impl<'a> Parser<'a> {
         if self.eat_kw("alter") {
             self.eat_kw("column");
             let loc = self.loc();
+            if matches!(self.peek(), Token::Integer(_)) && self.is_kw_at(1, "set") && self.is_kw_at(2, "statistics") {
+                let column = format!("\u{1}{}", self.column_number()?);
+                self.next();
+                self.next();
+                return Ok(AlterAction::SetStatistics { column, target: self.statistics_target()? });
+            }
             let column = self.ident()?;
             if self.eat_kw("options") {
                 return Ok(AlterAction::ForeignOptions { column: Some(column), options: self.changed_options()? });
@@ -2824,11 +2912,9 @@ impl<'a> Parser<'a> {
             if set_data || self.is_kw("type") {
                 self.expect_kw("type")?;
                 let type_name = self.type_name()?;
-                if self.is_kw("collate") {
-                    return not_impl("ALTER COLUMN TYPE ... COLLATE");
-                }
+                let collate = self.collate()?;
                 let using = if self.eat_kw("using") { Some(self.expr()?) } else { None };
-                return Ok(AlterAction::AlterType { column, type_name, using, loc });
+                return Ok(AlterAction::AlterType { column, type_name, collate, using, loc });
             }
             // ADD GENERATED { ALWAYS | BY DEFAULT } AS IDENTITY [ ( options ) ]
             if self.is_kw("add") && self.is_kw_at(1, "generated") {
@@ -2867,16 +2953,7 @@ impl<'a> Parser<'a> {
             if self.is_kw("set") && self.is_kw_at(1, "statistics") {
                 self.next();
                 self.next();
-                if self.eat_kw("default") {
-                    return Ok(AlterAction::SetStatistics { column, target: None });
-                }
-                let minus = self.eat_op("-");
-                let Token::Integer(n) = self.next() else {
-                    self.i -= 1;
-                    return Err(self.syntax_error());
-                };
-                let n: i64 = n.parse().map_err(|_| self.syntax_error())?;
-                return Ok(AlterAction::SetStatistics { column, target: Some(if minus { -n } else { n }) });
+                return Ok(AlterAction::SetStatistics { column, target: self.statistics_target()? });
             }
             if (self.is_kw("set") || self.is_kw("reset")) && self.peek_at(1) == &Token::LParen {
                 let reset = self.is_kw("reset");
@@ -3014,7 +3091,7 @@ impl<'a> Parser<'a> {
             tuning.target = f.first().and_then(|t| t.parse().ok());
             tuning.options = f.get(1..).unwrap_or(&[]).chunks(2).map(|c| crate::reloptions::RelOption { namespace: None, name: c[0].clone(), value: c.get(1).cloned() }).collect();
         }
-        let mut col = ColumnDef { tuning, storage, compression, name, type_name, not_null: serial, primary_key: false, unique: false, default: None, serial, pk_name: None, unique_name: None, key_defer: Default::default(), key_tail: Default::default(), seq_name: None, generated: None, identity: None, owned_seq: None, owned_seq_comment: None, not_null_name: None, constraints: vec![], typeless, loc, inherited: self.inherited()?, not_null_inherited: Default::default(), not_null_no_inherit: false, not_null_not_valid: false };
+        let mut col = ColumnDef { collate: None, tuning, storage, compression, name, type_name, not_null: serial, primary_key: false, unique: false, default: None, serial, pk_name: None, unique_name: None, key_defer: Default::default(), key_tail: Default::default(), seq_name: None, generated: None, identity: None, owned_seq: None, owned_seq_comment: None, not_null_name: None, constraints: vec![], typeless, loc, inherited: self.inherited()?, not_null_inherited: Default::default(), not_null_no_inherit: false, not_null_not_valid: false };
         // rustyelephant extension, used in stored definitions: the name of a
         // serial column's sequence after a rename
         if serial && self.is_kw("sequence") && self.is_kw_at(1, "name") {
@@ -3066,8 +3143,11 @@ impl<'a> Parser<'a> {
         // the first NOT NULL constraint: its name, is it NO INHERIT?
         let mut not_null: Option<bool> = None;
         loop {
-            if self.eat_kw("collate") {
-                self.any_name()?;
+            if let Some(c) = self.collate()? {
+                if col.collate.is_some() {
+                    return Err(crate::analyze::errpos(PgError::new(code::SYNTAX_ERROR, "multiple COLLATE clauses not allowed"), c.loc.get()));
+                }
+                col.collate = Some(c);
                 continue;
             }
             let cname = if self.eat_kw("constraint") { Some(self.ident()?) } else { None };
@@ -3477,29 +3557,26 @@ impl<'a> Parser<'a> {
         let loc = self.loc();
         let name = self.ident()?;
         let ty = self.type_name()?;
-        let collation = self.eat_kw("collate");
-        if collation {
-            self.any_name()?;
-        }
-        Ok(TypeAttr { name, ty, collation, loc })
+        Ok(TypeAttr { name, ty, collate: self.collate()?, loc })
     }
 
     fn create_domain(&mut self) -> PgResult<Statement> {
         let name = self.qualified_name()?;
         self.eat_kw("as");
         let ty = self.type_name()?;
-        let mut collation = false;
+        let mut collate = None;
         let mut constraints = Vec::new();
         loop {
-            if self.eat_kw("collate") {
-                self.any_name()?;
-                collation = true;
+            if let Some(c) = self.collate()? {
+                if collate.replace(c).is_some() {
+                    return Err(PgError::new(code::SYNTAX_ERROR, "multiple COLLATE clauses not allowed"));
+                }
                 continue;
             }
             let Some(c) = self.domain_constraint(false)? else { break };
             constraints.push(c);
         }
-        Ok(Statement::CreateType { name, def: TypeDef::Domain { ty, collation, constraints } })
+        Ok(Statement::CreateType { name, def: TypeDef::Domain { ty, collate, constraints } })
     }
 
     /// ColConstraint of a domain, or DomainConstraint (`added`: of ALTER
@@ -3688,11 +3765,8 @@ impl<'a> Parser<'a> {
                 }
                 self.expect_kw("type")?;
                 let ty = self.type_name()?;
-                let collation = self.eat_kw("collate");
-                if collation {
-                    self.any_name()?;
-                }
-                AttrCmd::Alter { attr: TypeAttr { name, ty, collation, loc }, cascade: self.drop_behavior() }
+                let collate = self.collate()?;
+                AttrCmd::Alter { attr: TypeAttr { name, ty, collate, loc }, cascade: self.drop_behavior() }
             };
             cmds.push(cmd);
             if !self.eat(&Token::Comma) {
@@ -3746,6 +3820,9 @@ impl<'a> Parser<'a> {
 
     /// TEXT SEARCH and the class of object, if that comes next
     fn text_search(&mut self) -> PgResult<Option<TsClass>> {
+        if self.eat_kw("collation") {
+            return Ok(Some(TsClass::Collation));
+        }
         if !self.is_kw("text") || !self.is_kw_at(1, "search") {
             return Ok(None);
         }
@@ -3772,6 +3849,10 @@ impl<'a> Parser<'a> {
     /// RenameStmt, AlterObjectSchemaStmt and AlterOwnerStmt is about them
     fn alter_text_search(&mut self, class: TsClass) -> PgResult<Statement> {
         let name = self.qualified_name()?;
+        if class == TsClass::Collation && self.eat_kw("refresh") {
+            self.expect_kw("version")?;
+            return Ok(Statement::RefreshCollation { name });
+        }
         if class == TsClass::Dictionary && self.peek() == &Token::LParen {
             return Ok(Statement::AlterTsDictionary { name, defs: self.definition()? });
         }
@@ -4411,9 +4492,9 @@ impl<'a> Parser<'a> {
             } else {
                 name = Some(self.ident()?);
             }
-            let collation = if self.eat_kw("collate") { Some(self.any_name()?.join(".")) } else { None };
+            let collation = self.collate()?.map(|c| c.name);
             // opt_qualified_name: the operator class
-            let opclass = if matches!(self.peek(), Token::Comma | Token::RParen) || ["asc", "desc", "nulls", "with"].iter().any(|k| self.is_kw(k)) { None } else { Some(self.qualified_name()?) };
+            let opclass = if matches!(self.peek(), Token::Comma | Token::RParen) || ["asc", "desc", "nulls", "with"].iter().any(|k| self.is_kw(k)) || self.is_kw("statistics") && matches!(self.peek_at(1), Token::Integer(_)) { None } else { Some(self.qualified_name()?) };
             let params = if opclass.is_some() && self.peek() == &Token::LParen { self.rel_options()? } else { vec![] };
             let desc = !self.eat_kw("asc") && self.eat_kw("desc");
             let mut nulls_first = None;
@@ -4442,7 +4523,15 @@ impl<'a> Parser<'a> {
                 false if exclude => return Err(self.syntax_error()),
                 false => None,
             };
-            elems.push(IndexElem { name, expr, collation, opclass, params, desc, nulls_first, excl, loc });
+            let target = match (self.is_kw("statistics"), self.peek_at(1).clone()) {
+                (true, Token::Integer(n)) => {
+                    self.next();
+                    self.next();
+                    n.parse().ok()
+                }
+                _ => None,
+            };
+            elems.push(IndexElem { name, expr, collation, opclass, params, desc, nulls_first, excl, loc, target });
             if !self.eat(&Token::Comma) {
                 break;
             }
@@ -4653,6 +4742,7 @@ impl<'a> Parser<'a> {
         let name = self.qualified_name()?;
         let mut columns = Vec::new();
         let mut col_types = Vec::new();
+        let mut col_collations = Vec::new();
         if recursive && self.peek() != &Token::LParen {
             return Err(self.syntax_error());
         }
@@ -4662,6 +4752,7 @@ impl<'a> Parser<'a> {
                 // rustyelephant extension, in stored definitions: the type
                 if !matches!(self.peek(), Token::Comma | Token::RParen) {
                     col_types.push(self.type_name()?);
+                    col_collations.push(self.collate()?.map(|c| c.name));
                 }
                 if !self.eat(&Token::Comma) {
                     break;
@@ -4735,7 +4826,7 @@ impl<'a> Parser<'a> {
         if self.eat_kw("comments") {
             comments = self.view_comments()?;
         }
-        Ok(Statement::CreateView(Box::new(CreateViewStmt { name, temp_on: None, or_replace, columns, col_types, query, query_sql, check_option, invoker, barrier, defaults, comments })))
+        Ok(Statement::CreateView(Box::new(CreateViewStmt { name, temp_on: None, or_replace, columns, col_types, col_collations, query, query_sql, check_option, invoker, barrier, defaults, comments })))
     }
 
     /// CreateMatViewStmt, after CREATE [UNLOGGED] MATERIALIZED VIEW
@@ -6977,14 +7068,8 @@ impl<'a> Parser<'a> {
             }
             Infix::Collate => {
                 self.next();
-                let mut name = self.label()?;
-                if self.eat(&Token::Dot) {
-                    if name != "pg_catalog" {
-                        return Err(PgError::new(code::UNDEFINED_TABLE, format!("schema \"{name}\" does not exist")));
-                    }
-                    name = self.label()?;
-                }
-                Ok(Expr::Collate { expr: Box::new(left), collation: name, loc: at })
+                let name_loc = self.loc();
+                Ok(Expr::Collate { expr: Box::new(left), collation: self.qualified_name()?, loc: at, name_loc })
             }
             Infix::Bin => {
                 let Token::Op(op) = self.next() else { unreachable!() };
@@ -7404,7 +7489,7 @@ impl<'a> Parser<'a> {
             // typed literal: int4 '42', text 'x', boolean 't' ...
             "int" | "int2" | "int4" | "int8" | "integer" | "smallint" | "bigint" | "text" | "boolean" | "bool"
             | "real" | "float4" | "float8" | "varchar" | "numeric" | "double" | "varbit" | "json" | "jsonb" | "bytea"
-            | "regclass" | "regtype" | "regproc" | "regprocedure" | "regoper" | "regoperator" | "regnamespace" | "regrole"
+            | "regclass" | "regtype" | "regproc" | "regprocedure" | "regoper" | "regoperator" | "regnamespace" | "regrole" | "regcollation"
                 if matches!(self.peek_at(1), Token::String(_))
                     || (w == "double" && self.is_kw_at(1, "precision") && matches!(self.peek_at(2), Token::String(_))) =>
             {
@@ -7425,6 +7510,15 @@ impl<'a> Parser<'a> {
                 }
                 self.i = save;
                 self.column_or_func()
+            }
+            "collation" if self.is_kw_at(1, "for") && self.peek_at(2) == &Token::LParen => {
+                let loc = self.loc();
+                (0..3).for_each(|_| {
+                    self.next();
+                });
+                let args = vec![self.expr()?];
+                self.expect(&Token::RParen)?;
+                Ok(Expr::Func { name: "pg_collation_for".into(), args, star: false, distinct: false, filter: None, order_by: vec![], sql_syntax: true, within: false, loc })
             }
             "substring" | "position" | "overlay" if self.peek_at(1) == &Token::LParen => {
                 let save = self.i;

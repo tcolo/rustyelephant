@@ -4850,7 +4850,7 @@ impl<'a> Planner<'a> {
                     Some((sort, presorted)) => {
                         let place = |k: &Key| {
                             let c = (0..*keys).find(|i| self.classes[k.class].members.iter().any(|m| m.0 == BExpr::Column(columns[*i]))).expect("a key");
-                            SortKey { expr: BExpr::Column(c), desc: false, nulls_first: false }
+                            SortKey { expr: BExpr::Column(c), desc: false, nulls_first: false, collation: Default::default() }
                         };
                         let p = if sort.is_empty() { p } else { Plan::Sort { input: Box::new(p), keys: sort.iter().map(place).collect(), presorted: *presorted, keep: None } };
                         Plan::DistinctOn { input: Box::new(p), keys: (0..*keys).collect(), sorted: true }
@@ -4912,7 +4912,7 @@ impl<'a> Planner<'a> {
                         Arc::make_mut(&mut rel).tlist = self.tlist(bit(l.leaf), &own(l.leaf));
                         let scan = Plan::IndexScan { table: table.clone(), index: String::new(), ranges: vec![], rel, order: ScanOrder::Table, only: false, tree: Some(l.tree.clone()) };
                         let scan = optimizer::filter(scan, t.local.iter().cloned().chain(asked).collect());
-                        let names = columns[left_width..].iter().map(|c| crate::plan::OutputColumn { name: String::new(), ty: self.types[*c].clone(), table_oid: None, attnum: None }).collect();
+                        let names = columns[left_width..].iter().map(|c| crate::plan::OutputColumn { name: String::new(), ty: self.types[*c].clone(), table_oid: None, attnum: None, collation: Default::default() }).collect();
                         Plan::PartNestLoop(Box::new(crate::plan::PartNestLoop {
                             join: j.join,
                             left,
@@ -4929,7 +4929,7 @@ impl<'a> Planner<'a> {
                         }))
                     }
                     How::Lateral { memo } => {
-                        let names = columns[left_width..].iter().map(|c| crate::plan::OutputColumn { name: String::new(), ty: self.types[*c].clone(), table_oid: None, attnum: None }).collect();
+                        let names = columns[left_width..].iter().map(|c| crate::plan::OutputColumn { name: String::new(), ty: self.types[*c].clone(), table_oid: None, attnum: None, collation: Default::default() }).collect();
                         Plan::PartNestLoop(Box::new(crate::plan::PartNestLoop {
                             join: j.join,
                             left,
@@ -5017,7 +5017,7 @@ impl<'a> Planner<'a> {
                                     }
                                     let key = |k: &Key| {
                                         let e = member(k, side);
-                                        SortKey { expr: if right { local(&e) } else { here(&e) }, desc: k.desc, nulls_first: k.nulls_first }
+                                        SortKey { expr: if right { local(&e) } else { here(&e) }, desc: k.desc, nulls_first: k.nulls_first, collation: Default::default() }
                                     };
                                     {
                                         // (what the join or a plan above reads)

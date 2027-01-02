@@ -32,6 +32,8 @@ pub mod copy;
 pub mod costsize;
 pub mod engine;
 pub mod error;
+pub mod collate;
+pub mod collationcmds;
 pub mod tsearch;
 pub mod exec;
 pub mod explain;

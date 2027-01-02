@@ -85,6 +85,8 @@ pub struct NotNull {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Domain {
     pub base: DataType,
+    /// 0: that of the base type
+    pub collation: u32,
     pub default: Option<Expr>,
     pub not_null: Option<NotNull>,
     pub checks: Vec<DomainCheck>,
@@ -104,6 +106,8 @@ pub struct Composite {
     pub parents: Vec<u32>,
     /// comments on the attributes
     pub comments: Vec<(String, String)>,
+    /// attributes whose collation is not that of their type
+    pub collations: Vec<(String, u32)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -155,7 +159,7 @@ fn shipped() -> &'static [Arc<UserType>] {
         let domain = |k: u32, name: &str, base: DataType, default: Option<&str>, check: Option<(&str, &str)>| {
             let expr = |s: &str| crate::parser::parse_expr(s).expect("an expression");
             let checks = check.iter().map(|(name, sql)| DomainCheck { name: name.to_string(), oid: SHIPPED.start + 6 + k, expr: expr(sql), valid: true, comment: None }).collect();
-            let kind = Kind::Domain(Domain { base, default: default.map(expr), not_null: None, checks });
+            let kind = Kind::Domain(Domain { base, collation: 0, default: default.map(expr), not_null: None, checks });
             Arc::new(UserType { oid: SHIPPED.start + k, key: names::key("information_schema", name), array_oid: 0, array_name: String::new(), comment: None, kind })
         };
         vec![
@@ -548,9 +552,9 @@ pub fn row(oid: u32) -> Option<&'static PgType> {
         (None, Kind::Composite(_)) => PgType { typtype: 'c', category: 'C', array: t.array_oid, input: "record_in", output: "record_out", ..plain },
         (None, Kind::Range(_)) => PgType { typtype: 'r', category: 'R', array: t.array_oid, input: "range_in", output: "range_out", align, ..plain },
         (None, Kind::Multirange { .. }) => PgType { typtype: 'm', category: 'R', array: t.array_oid, input: "multirange_in", output: "multirange_out", align, ..plain },
-        (None, Kind::Domain(_)) => {
+        (None, Kind::Domain(d)) => {
             let b = base?;
-            PgType { len: b.len, byval: b.byval, typtype: 'd', category: b.category, delim: b.delim, array: t.array_oid, input: "domain_in", output: b.output, align: b.align, storage: b.storage, collation: b.collation, ..plain }
+            PgType { len: b.len, byval: b.byval, typtype: 'd', category: b.category, delim: b.delim, array: t.array_oid, input: "domain_in", output: b.output, align: b.align, storage: b.storage, collation: if d.collation != 0 { d.collation } else { b.collation }, ..plain }
         }
     };
     let r: &'static PgType = Box::leak(Box::new(r));
@@ -695,6 +699,10 @@ pub fn save(t: &UserType) -> String {
             for c in &d.checks {
                 v.extend([c.name.clone(), c.oid.to_string(), c.expr.to_sql(), c.valid.to_string(), opt(&c.comment)]);
             }
+            // (a constraint has a name)
+            if d.collation != 0 {
+                v.extend([String::new(), d.collation.to_string(), String::new(), String::new(), String::new()]);
+            }
         }
         Kind::Base(b) => {
             v.push(b.form.stored());
@@ -712,6 +720,10 @@ pub fn save(t: &UserType) -> String {
                 let comment = c.comments.iter().find(|x| x.0 == *n).map(|x| x.1.clone());
                 v.extend([n.clone(), ty.stored(), opt(&comment)]);
             }
+            // (an attribute has a name)
+            for (n, oid) in &c.collations {
+                v.extend([String::new(), oid.to_string(), n.clone()]);
+            }
         }
     }
     pack(&v)
@@ -722,12 +734,12 @@ fn sketch(oid: u32, v: &[String]) -> Option<UserType> {
     let kind = match v.first()?.as_str() {
         "p" => Kind::Shell,
         "e" => Kind::Enum(vec![]),
-        "d" => Kind::Domain(Domain { base: DataType::Text, default: None, not_null: None, checks: vec![] }),
+        "d" => Kind::Domain(Domain { base: DataType::Text, collation: 0, default: None, not_null: None, checks: vec![] }),
         "b" => Kind::Base(Box::new(Base { form: DataType::from_sql_name(v.get(5)?, None).ok()?, oids: [0; 7], len: -1, byval: false, align: 'i', storage: 'p', category: 'U', preferred: false, delim: ',', collation: 0, default: None })),
         // (what these are of is needed to read values, so it comes at once)
         "r" => Kind::Range(Range { subtype: DataType::Void, multirange: v.get(6)?.parse().ok()?, collation: 0, opclass: 0, diff: 0, make: [0; 2] }),
         "m" => Kind::Multirange { range: v.get(5)?.parse().ok()?, make: [0; 3] },
-        "c" => Kind::Composite(Composite { relid: 0, desc: Default::default(), alone: true, of_type: 0, parents: vec![], comments: vec![] }),
+        "c" => Kind::Composite(Composite { relid: 0, desc: Default::default(), alone: true, of_type: 0, parents: vec![], comments: vec![], collations: vec![] }),
         _ => return None,
     };
     let given = |s: &String| s.strip_prefix('=').map(str::to_string);
@@ -755,6 +767,10 @@ fn whole(mut t: UserType, v: &[String]) -> PgResult<UserType> {
             d.not_null = (!name.is_empty()).then(|| num(oid)).transpose()?.map(|oid| NotNull { name: name.clone(), oid, comment: given(comment) });
             for c in checks.chunks(5) {
                 let [name, oid, expr, valid, comment] = c else { return Err(bad()) };
+                if name.is_empty() {
+                    d.collation = num(oid)?;
+                    continue;
+                }
                 d.checks.push(DomainCheck { name: name.clone(), oid: num(oid)?, expr: crate::parser::parse_expr(expr)?, valid: valid == "true", comment: given(comment) });
             }
         }
@@ -781,6 +797,10 @@ fn whole(mut t: UserType, v: &[String]) -> PgResult<UserType> {
             let mut desc = Vec::new();
             for c in attrs.chunks(3) {
                 let [name, t, comment] = c else { return Err(bad()) };
+                if name.is_empty() {
+                    k.collations.push((comment.clone(), num(t)?));
+                    continue;
+                }
                 desc.push((name.clone(), ty(t)?));
                 k.comments.extend(given(comment).map(|c| (name.clone(), c)));
             }
@@ -819,7 +839,7 @@ pub fn load(rows: &[(u32, &str)], report: &mut dyn FnMut(u32, &PgError)) -> Type
 
 /// The row type of a table or view
 pub fn of_table(t: &crate::catalog::Table) -> UserType {
-    let mut new = of_relation(t.oid, &t.name, t.columns.iter().map(|c| (c.name.clone(), c.ty.clone())).collect());
+    let mut new = of_relation(t.oid, &t.name, t.columns.iter().map(|c| (c.name.clone(), c.ty.clone())).collect(), t.columns.iter().map(|c| c.collation).collect());
     if let Kind::Composite(c) = &mut new.kind {
         c.of_type = t.of_type;
         c.parents = t.parents.iter().map(|p| row_type(*p)).collect();
@@ -833,13 +853,20 @@ pub fn is_row_of(row: u32, ty: u32) -> bool {
     get(row).is_some_and(|t| t.composite().is_some_and(|c| c.of_type != 0 && c.of_type == ty || c.parents.iter().any(|p| *p == ty || is_row_of(*p, ty))))
 }
 
-pub fn of_relation(rel: u32, key: &str, columns: Vec<(String, DataType)>) -> UserType {
+/// attcollation of an attribute of a composite type
+pub fn attribute_collation(ty: u32, name: &str, of: &DataType) -> u32 {
+    let own = get(ty).and_then(|t| t.composite()?.collations.iter().find(|c| c.0 == name).map(|c| c.1));
+    crate::collate::effective(of, own.unwrap_or(0))
+}
+
+pub fn of_relation(rel: u32, key: &str, columns: Vec<(String, DataType)>, collations: Vec<u32>) -> UserType {
+    let collations = columns.iter().zip(collations).filter(|x| x.1 != 0).map(|(c, o)| (c.0.clone(), o)).collect();
     UserType {
         oid: row_type(rel),
         key: key.to_string(),
         array_oid: ROW_ARRAY | rel,
         array_name: format!("_{}", names::bare(key)),
         comment: None,
-        kind: Kind::Composite(Composite { relid: rel, desc: Arc::new(columns), alone: false, of_type: 0, parents: vec![], comments: vec![] }),
+        kind: Kind::Composite(Composite { relid: rel, desc: Arc::new(columns), alone: false, of_type: 0, parents: vec![], comments: vec![], collations }),
     }
 }

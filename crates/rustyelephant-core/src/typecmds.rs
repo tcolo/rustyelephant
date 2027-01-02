@@ -61,6 +61,9 @@ pub fn check_relation(storage: &Storage, txn: &Txn, cat: &Catalog, key: &str) ->
     if cat.types.named(key).and_then(|o| cat.types.get(o)).is_some_and(|t| !t.own()) || make_room(storage, txn, &cat.types, key)? {
         return Ok(());
     }
+    if cat.composite_named(key) {
+        return pg_err!(code::DUPLICATE_TABLE, "relation \"{}\" already exists", names::bare(key));
+    }
     Err(exists(key).with_hint("A relation has an associated type of the same name, so you must use a name that doesn't conflict with any existing type."))
 }
 
@@ -103,17 +106,22 @@ pub fn create(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, key: 
                 return pg_err!(code::DUPLICATE_TABLE, "relation \"{key}\" already exists");
             }
             let mut desc: Vec<(String, DataType)> = Vec::new();
+            let mut collations = vec![];
             for a in attrs {
                 let ty = attribute_type(a)?;
                 if desc.iter().any(|d| d.0 == a.name) {
                     return pg_err!(code::DUPLICATE_COLUMN, "column \"{}\" specified more than once", a.name);
                 }
+                let c = crate::collate::of_column(&ty, a.collate.as_ref()).map_err(|e| if e.sqlstate == code::DATATYPE_MISMATCH { PgError { position: a.ty.loc.get().map(|p| p + 1), ..e } } else { e })?;
+                if c != 0 {
+                    collations.push((a.name.clone(), c));
+                }
                 desc.push((a.name.clone(), ty));
             }
-            Kind::Composite(Composite { relid: storage.alloc_oid(), desc: Arc::new(desc), alone: true, of_type: 0, parents: vec![], comments: vec![] })
+            Kind::Composite(Composite { relid: storage.alloc_oid(), desc: Arc::new(desc), alone: true, of_type: 0, parents: vec![], comments: vec![], collations })
         }
         TypeDef::Range(_) | TypeDef::Base(_) => unreachable!("made above"),
-        TypeDef::Domain { ty, collation, constraints } => Kind::Domain(define_domain(storage, cat, info, key, ty, *collation, constraints)?),
+        TypeDef::Domain { ty, collate, constraints } => Kind::Domain(define_domain(storage, cat, info, key, ty, collate.as_ref(), constraints)?),
     };
     let array = kind != Kind::Shell;
     let t = UserType {
@@ -354,12 +362,7 @@ fn create_range(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo,
     };
     let collation = match collation {
         Some(_) if sub.collation == 0 => return pg_err!(code::WRONG_OBJECT_TYPE, "range collation specified but subtype does not support collation"),
-        Some(c) => match names::bare(&c.name) {
-            "default" => 100,
-            "C" => 950,
-            "POSIX" => 951,
-            n => return pg_err!(code::UNDEFINED_OBJECT, "collation \"{n}\" for encoding \"UTF8\" does not exist"),
-        },
+        Some(c) => crate::collate::existing(&c.name)?,
         None => sub.collation,
     };
     // findRangeCanonicalFunction() and findRangeSubtypeDiffFunction()
@@ -439,9 +442,6 @@ fn attribute_type(a: &TypeAttr) -> PgResult<DataType> {
     if matches!(ty, DataType::Void | DataType::Unknown | DataType::Record) {
         return pg_err!("42P16", "column \"{}\" has pseudo-type {}", a.name, ty.name());
     }
-    if a.collation && pgcat::type_row(ty.oid()).is_some_and(|r| r.collation == 0) {
-        return Err(errpos(PgError::new(code::DATATYPE_MISMATCH, format!("collations are not supported by type {}", ty.name())), a.ty.loc.get()));
-    }
     Ok(ty)
 }
 
@@ -456,17 +456,15 @@ fn check_label(l: &str) -> PgResult<()> {
 // Domains
 // ----------------------------------------------------------------------
 
-fn define_domain(storage: &Storage, cat: &Catalog, info: &SessionInfo, key: &str, tn: &TypeName, collation: bool, constraints: &[DomainConstraint]) -> PgResult<Domain> {
+fn define_domain(storage: &Storage, cat: &Catalog, info: &SessionInfo, key: &str, tn: &TypeName, collate: Option<&crate::ast::Collate>, constraints: &[DomainConstraint]) -> PgResult<Domain> {
     use DomainConstraintKind as K;
     let pseudo = pgcat::type_named(&tn.name).is_some_and(|t| t.typtype == 'p');
     if pseudo {
         return Err(errpos(PgError::new(code::DATATYPE_MISMATCH, format!("\"{}\" is not a valid base type for a domain", tn.name)), tn.loc.get()));
     }
     let base = tn.resolve().map_err(|e| errpos(e, tn.loc.get()))?;
-    if collation && pgcat::type_row(base.oid()).is_some_and(|r| r.collation == 0) {
-        return Err(errpos(PgError::new(code::DATATYPE_MISMATCH, format!("collations are not supported by type {}", format_type_be(base.oid()))), tn.loc.get()));
-    }
-    let mut d = Domain { base: base.clone(), default: None, not_null: None, checks: vec![] };
+    let collation = crate::collate::of_column(&base, collate).map_err(|e| if e.sqlstate == code::DATATYPE_MISMATCH { PgError { position: tn.loc.get().map(|p| p + 1), ..e } } else { e })?;
+    let mut d = Domain { base: base.clone(), collation, default: None, not_null: None, checks: vec![] };
     let (mut saw_default, mut null) = (false, None);
     let mut not_null_name = None;
     for c in constraints {
@@ -721,6 +719,7 @@ pub fn alter(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, domain
             desc[i].0 = to.clone();
             c.desc = Arc::new(desc);
             c.comments.iter_mut().filter(|x| x.0 == *from).for_each(|x| x.0 = to.clone());
+            c.collations.iter_mut().filter(|x| x.0 == *from).for_each(|x| x.0 = to.clone());
             follow_rename(storage, txn, cat, info, &t, from, to)?;
             change_typed_tables(db, txn, cat, info, &old, &[], Some((from, to, *cascade)))?;
         }
@@ -1047,6 +1046,7 @@ fn alter_attributes(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo,
     let Some(c) = t.composite().filter(|c| c.alone) else { return Err(not_composite(t)) };
     let mut desc = (*c.desc).clone();
     let mut comments = c.comments.clone();
+    let mut collations = c.collations.clone();
     // what each new attribute was
     let mut from: Vec<Option<usize>> = (0..desc.len()).map(Some).collect();
     let me = names::bare(&t.key);
@@ -1059,6 +1059,8 @@ fn alter_attributes(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo,
                 if desc.iter().any(|d| d.0 == attr.name) {
                     return pg_err!(code::DUPLICATE_COLUMN, "column \"{}\" of relation \"{me}\" already exists", attr.name);
                 }
+                let c = crate::collate::of_column(&ty, attr.collate.as_ref())?;
+                collations.extend((c != 0).then(|| (attr.name.clone(), c)));
                 desc.push((attr.name.clone(), ty));
                 from.push(None);
             }
@@ -1067,6 +1069,7 @@ fn alter_attributes(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo,
                     desc.remove(i);
                     from.remove(i);
                     comments.retain(|x| x.0 != *name);
+                    collations.retain(|x| x.0 != *name);
                 }
                 None if *if_exists => r.notices.push(("NOTICE", format!("column \"{name}\" of relation \"{me}\" does not exist, skipping"))),
                 None => return missing(name),
@@ -1075,11 +1078,14 @@ fn alter_attributes(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo,
                 let ty = attribute_type(attr)?;
                 let Some(i) = desc.iter().position(|d| d.0 == attr.name) else { return missing(&attr.name) };
                 used_by_column(cat, t.oid, &format!("cannot alter type \"{me}\" because "), "uses it")?;
+                let c = crate::collate::of_column(&ty, attr.collate.as_ref())?;
+                collations.retain(|x| x.0 != attr.name);
+                collations.extend((c != 0).then(|| (attr.name.clone(), c)));
                 desc[i].1 = ty;
             }
         }
     }
-    let new = UserType { kind: Kind::Composite(Composite { relid: c.relid, desc: Arc::new(desc), alone: true, of_type: 0, parents: vec![], comments }), ..t.clone() };
+    let new = UserType { kind: Kind::Composite(Composite { relid: c.relid, desc: Arc::new(desc), alone: true, of_type: 0, parents: vec![], comments, collations }), ..t.clone() };
     // what uses each attribute that goes, and then what the new types break
     let mut gone: Vec<(Option<(&String, bool)>, Vec<User>)> = Vec::new();
     for cmd in cmds {
@@ -1087,7 +1093,7 @@ fn alter_attributes(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo,
             && c.desc.iter().any(|d| d.0 == *name)
         {
             let rest = c.desc.iter().filter(|d| d.0 != *name).cloned().collect();
-            let without = UserType { kind: Kind::Composite(Composite { relid: c.relid, desc: Arc::new(rest), alone: true, of_type: 0, parents: vec![], comments: vec![] }), ..t.clone() };
+            let without = UserType { kind: Kind::Composite(Composite { relid: c.relid, desc: Arc::new(rest), alone: true, of_type: 0, parents: vec![], comments: vec![], collations: c.collations.clone() }), ..t.clone() };
             let mut users = broken_by(cat, info, &without, cat);
             users.retain(|u| !gone.iter().any(|g| g.1.iter().any(|x| u.same(x))));
             gone.push((Some((name, *cascade)), users));
@@ -1184,6 +1190,8 @@ pub fn typed_table(cat: &Catalog, info: &SessionInfo, c: &crate::ast::CreateTabl
             None => crate::parser::plain_column(name)?,
         };
         col.type_name = crate::parser::parse_type_name(&ty.stored())?;
+        let own = u.composite().and_then(|k| k.collations.iter().find(|x| x.0 == *name)).map(|x| x.1);
+        col.collate = own.map(|o| crate::ast::Collate { name: crate::collate::stored(o), loc: crate::ast::Loc::NONE });
         new.columns.push(col);
     }
     Ok(new)
@@ -1227,9 +1235,9 @@ fn change_typed_tables(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionIn
         actions.extend(rename.map(|(from, to, _)| A::RenameColumn { from: from.into(), to: to.into() }));
         for c in cmds {
             actions.push(match c {
-                AttrCmd::Add { attr, .. } => A::AddColumn { col: crate::ast::ColumnDef { type_name: attr.ty.clone(), ..crate::parser::plain_column(&attr.name)? }, if_not_exists: false },
+                AttrCmd::Add { attr, .. } => A::AddColumn { col: crate::ast::ColumnDef { type_name: attr.ty.clone(), collate: attr.collate.clone(), ..crate::parser::plain_column(&attr.name)? }, if_not_exists: false },
                 AttrCmd::Drop { name, if_exists, .. } => A::DropColumn { name: name.clone(), if_exists: *if_exists, cascade: true },
-                AttrCmd::Alter { attr, .. } => A::AlterType { column: attr.name.clone(), type_name: attr.ty.clone(), using: None, loc: crate::ast::Loc::NONE },
+                AttrCmd::Alter { attr, .. } => A::AlterType { column: attr.name.clone(), type_name: attr.ty.clone(), collate: attr.collate.clone(), using: None, loc: crate::ast::Loc::NONE },
             });
         }
         actions.push(A::Typed(t.oid));

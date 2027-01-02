@@ -17,7 +17,7 @@ pub enum ArithOp {
     Pow,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CmpOp {
     Eq,
     Ne,
@@ -70,6 +70,7 @@ pub enum RandomOp {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ScalarFunc {
     Lower,
+    CaseFold,
     Upper,
     Length,
     Abs,
@@ -297,6 +298,9 @@ pub enum BExpr {
     Param(usize),
     Arith { op: ArithOp, ty: DataType, left: Box<BExpr>, right: Box<BExpr> },
     Neg { ty: DataType, expr: Box<BExpr> },
+    /// a function or an operator whose collation is not the database's:
+    /// see Node::Collated
+    Collated { expr: Box<BExpr>, ctype: crate::collate::Ctype, what: &'static str },
     Cmp { op: CmpOp, left: Box<BExpr>, right: Box<BExpr> },
     Concat(Box<BExpr>, Box<BExpr>),
     And(Box<BExpr>, Box<BExpr>),
@@ -394,6 +398,18 @@ pub struct SortKey {
     pub expr: BExpr,
     pub desc: bool,
     pub nulls_first: bool,
+    pub collation: SortCollation,
+}
+
+/// The collation of a sort key where it is not that of its type, for
+/// EXPLAIN. All texts have one order, so keys are the same without it
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SortCollation(pub u32);
+
+impl PartialEq for SortCollation {
+    fn eq(&self, _: &SortCollation) -> bool {
+        true
+    }
 }
 
 /// A relation in FROM as the query names it (for EXPLAIN)
@@ -1034,6 +1050,8 @@ pub struct OutputColumn {
     /// source table oid / attnum for RowDescription, when it is a plain column
     pub table_oid: Option<u32>,
     pub attnum: Option<i16>,
+    /// where it is not the type's
+    pub collation: crate::collate::State,
 }
 
 impl BExpr {
@@ -1064,6 +1082,7 @@ impl BExpr {
             BExpr::TableOid | BExpr::Ctid | BExpr::Const(_) | BExpr::Column(_) | BExpr::OuterColumn { .. } | BExpr::Param(_) | BExpr::WindowRef(_) | BExpr::SubValue(_) => self.clone(),
             BExpr::Arith { op, ty, left, right } => BExpr::Arith { op: *op, ty: ty.clone(), left: t(left), right: t(right) },
             BExpr::Grouping { set, masks, args } => BExpr::Grouping { set: t(set), masks: masks.clone(), args: args.iter().map(|x| x.transform(f)).collect() },
+            BExpr::Collated { expr, ctype, what } => BExpr::Collated { expr: t(expr), ctype: *ctype, what },
             BExpr::Neg { ty, expr } => BExpr::Neg { ty: ty.clone(), expr: t(expr) },
             BExpr::Cmp { op, left, right } => BExpr::Cmp { op: *op, left: t(left), right: t(right) },
             BExpr::Concat(a, b) => BExpr::Concat(t(a), t(b)),

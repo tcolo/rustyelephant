@@ -219,7 +219,7 @@ pub fn stored(t: &Table, ci: &CreateIndexStmt) -> Option<(Vec<usize>, Option<Arc
             }
             _ => return None,
         }
-        more.options.push(IndexOption { desc: e.desc, nulls_first: e.nulls_first.unwrap_or(e.desc), collation: e.collation.clone(), opclass: e.opclass.clone(), params: e.params.clone(), excl: if let Some(ExclOp::Oid(o)) = e.excl { Some(o) } else { None } });
+        more.options.push(IndexOption { desc: e.desc, nulls_first: e.nulls_first.unwrap_or(e.desc), collation: e.collation.clone(), opclass: e.opclass.clone(), params: e.params.clone(), excl: if let Some(ExclOp::Oid(o)) = e.excl { Some(o) } else { None }, target: e.target });
     }
     Some((columns, more.settled()))
 }
@@ -229,8 +229,9 @@ pub fn define(cat: &Catalog, info: &SessionInfo, t: &Table, ci: &CreateIndexStmt
     // a COLLATE clause around the expression is the column's
     let mut ci = ci.clone();
     for e in &mut ci.elems {
-        while let Some(Expr::Collate { expr, collation, .. }) = &e.expr {
+        while let Some(Expr::Collate { expr, collation, loc, .. }) = &e.expr {
             let (x, c) = ((**expr).clone(), collation.clone());
+            e.loc = *loc;
             e.collation.get_or_insert(c);
             e.expr = Some(x);
         }
@@ -339,16 +340,21 @@ pub fn define(cat: &Catalog, info: &SessionInfo, t: &Table, ci: &CreateIndexStmt
             }
             _ => unreachable!("a column or an expression"),
         };
+        let natural = match columns.last() {
+            Some(c) if *c != EXPR => t.columns[*c].collation(),
+            _ => more.exprs.last().map_or(0, |x| crate::parse_expr::collation_of(x, t)),
+        };
+        let collatable = crate::collate::of_type(ty.oid()) != 0;
         let mut collation = None;
         if let Some(c) = &e.collation {
-            if !matches!(ty, DataType::Text | DataType::Varchar(_) | DataType::Char(_) | DataType::Name) {
+            if !collatable {
                 return Err(errpos(PgError::new(code::DATATYPE_MISMATCH, format!("collations are not supported by type {}", ty.name())), at));
             }
-            match names::bare(c) {
-                "default" => {}
-                n @ ("C" | "POSIX") => collation = Some(n.to_string()),
-                n => return Err(not_yet(&format!("collation \"{n}\" is not implemented yet"))),
-            }
+            let oid = crate::collate::existing(c)?;
+            crate::collate::ctype(oid)?;
+            collation = (oid != natural).then(|| crate::collate::stored(oid));
+        } else if collatable && natural == 0 {
+            return Err(errpos(PgError::new("42P22", "could not determine which collation to use for index expression").with_hint("Use the COLLATE clause to set the collation explicitly."), at));
         }
         let class = crate::opclasscmds::resolve(method, e.opclass.as_deref(), ty.oid())?;
         let mut opclass = crate::opclasscmds::kept(&class);
@@ -388,7 +394,7 @@ pub fn define(cat: &Catalog, info: &SessionInfo, t: &Table, ci: &CreateIndexStmt
             return Err(PgError::new("42P16", format!("column \"{name}\" has pseudo-type {}", ty.name())));
         }
         let excl = e.excl.as_ref().map(|op| crate::exclusion::operator(op, &ty, &class)).transpose().map_err(|e| if e.sqlstate == code::WRONG_OBJECT_TYPE { errpos(e, at) } else { e })?;
-        more.options.push(IndexOption { desc: e.desc, nulls_first: e.nulls_first.unwrap_or(e.desc), collation, opclass, params: e.params.clone(), excl });
+        more.options.push(IndexOption { desc: e.desc, nulls_first: e.nulls_first.unwrap_or(e.desc), collation, opclass, params: e.params.clone(), excl, target: e.target });
     }
     more.include = include(t, ci)?;
     more.nulls_not_distinct = ci.tail.nulls_not_distinct && ci.unique;
@@ -521,7 +527,7 @@ pub fn pred_sql(t: &Table, more: Option<&IndexMore>, pretty: bool) -> Option<Str
 /// COLLATE, the operator class, ASC and DESC, NULLS FIRST and LAST, where
 /// they are not the default
 pub fn option_sql(o: &IndexOption, stored: bool) -> String {
-    let mut s = o.collation.as_ref().map_or(String::new(), |c| format!(" COLLATE {}", crate::syscat::quote_ident(c)));
+    let mut s = o.collation.as_ref().map_or(String::new(), |c| if stored { format!(" COLLATE {}", names::stored(c)) } else { format!(" COLLATE {}", crate::collate::shown(crate::collate::oid_of(c))) });
     let class = o.opclass.as_deref();
     let shown = |c: &str| crate::opclasscmds::shown(c).or_else(|| (!o.params.is_empty()).then(|| crate::pgcat::quote_identifier(c)));
     if let Some(c) = if stored { class.map(crate::pgcat::quote_identifier) } else { class.and_then(shown) } {
@@ -539,6 +545,9 @@ pub fn option_sql(o: &IndexOption, stored: bool) -> String {
     });
     if let Some(op) = o.excl.filter(|_| stored) {
         s.push_str(&format!(" WITH {op}"));
+    }
+    if let Some(n) = o.target.filter(|_| stored) {
+        s.push_str(&format!(" STATISTICS {n}"));
     }
     s
 }

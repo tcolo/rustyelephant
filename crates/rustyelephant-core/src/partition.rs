@@ -29,6 +29,7 @@ pub struct KeyPart {
     /// over the table's row
     pub expr: BExpr,
     pub ty: DataType,
+    pub collation: u32,
     /// a function of the operator class of a user: the hash of a value and
     /// a seed, or the comparison of two values
     pub call: Option<BExpr>,
@@ -186,8 +187,13 @@ pub fn key_def(t: &Table, columns_only: bool, pretty: bool) -> Option<String> {
                 }
             };
             if !columns_only {
-                if let Some(c) = k.collation.as_ref().filter(|c| c.as_str() != "default") {
-                    s.push_str(&format!(" COLLATE {}", crate::syscat::quote_ident(names::bare(c))));
+                // (where it is not that of the column)
+                let natural = match key_column(t, k) {
+                    Some(c) => t.columns[c].collation(),
+                    None => k.expr.as_ref().map_or(0, |e| crate::parse_expr::collation_of(e, t)),
+                };
+                if let Some(c) = k.collation.as_deref().map(crate::collate::oid_of).filter(|c| *c != natural) {
+                    s.push_str(&format!(" COLLATE {}", crate::collate::shown(c)));
                 }
                 let _ = &ty;
                 if let Some(o) = k.opclass.as_deref().and_then(crate::opclasscmds::shown) {
@@ -242,14 +248,17 @@ pub fn key_parts(cat: &Catalog, info: &SessionInfo, t: &Table) -> PgResult<Vec<K
         .map(|k| {
             if let Some(c) = key_column(t, k) {
                 let ty = t.columns[c].ty.clone();
-                return Ok(KeyPart { column: Some(c), expr: BExpr::Column(c), call: call(k, &ty)?, ty });
+                let collation = k.collation.as_deref().map_or_else(|| t.columns[c].collation(), crate::collate::oid_of);
+                return Ok(KeyPart { column: Some(c), expr: BExpr::Column(c), call: call(k, &ty)?, ty, collation });
             }
             let Some(e) = &k.expr else { return pg_err!(code::UNDEFINED_COLUMN, "column \"{}\" named in partition key does not exist", k.name.as_deref().unwrap_or("")) };
             let mut b = Binder::plain(cat, info);
             b.push_table_scope(t, None);
             b.set_expr_kind("partition key expressions");
             let (expr, ty) = b.bind_scalar(e)?;
-            Ok(KeyPart { column: None, expr, call: call(k, &ty)?, ty })
+            let natural = crate::collate::last().of(&ty);
+            let collation = k.collation.as_deref().map_or(natural, crate::collate::oid_of);
+            Ok(KeyPart { column: None, expr, call: call(k, &ty)?, ty, collation })
         })
         .collect()
 }
@@ -314,11 +323,14 @@ pub fn check_key(cat: &Catalog, info: &SessionInfo, t: &mut Table) -> PgResult<(
             ty = Some(et);
         }
         let ty = ty.expect("a column or an expression");
-        if let Some(c) = &k.collation
-            && !matches!(ty, DataType::Text | DataType::Varchar(_) | DataType::Char(_) | DataType::Name)
-        {
-            let _ = c;
-            return pg_err!(code::DATATYPE_MISMATCH, "collations are not supported by type {}", ty.name());
+        let collatable = crate::collate::of_type(ty.oid()) != 0;
+        if let Some(c) = &k.collation {
+            if !collatable {
+                return pg_err!(code::DATATYPE_MISMATCH, "collations are not supported by type {}", ty.name());
+            }
+            crate::collate::existing(c)?;
+        } else if collatable && k.expr.as_ref().is_some_and(|e| crate::parse_expr::collation_of(e, t) == 0) {
+            return Err(PgError::new("42P22", "could not determine which collation to use for partition expression").with_hint("Use the COLLATE clause to set the collation explicitly."));
         }
         let am = if p.strategy == 'h' { "hash" } else { "btree" };
         let method = if p.strategy == 'h' { crate::opclasscmds::HASH } else { crate::opclasscmds::BTREE };
@@ -952,11 +964,23 @@ fn constraint_conditions(cat: &Catalog, info: &SessionInfo, t: &Table) -> PgResu
     }).collect();
     let value = |d_: &Datum, k: usize| {
         let ty = crate::syscat::format_type(d.key[k].ty.oid(), Some(crate::syscat::typmod_of(&d.key[k].ty)));
-        format!("{}::{ty}", crate::syscat::quote_literal(&d_.to_text().unwrap_or_default()))
+        let c = d.key[k].collation;
+        let own = if c == 0 || c == crate::collate::of_type(d.key[k].ty.oid()) { String::new() } else { format!(" COLLATE {}", names::stored(&crate::collate::stored(c))) };
+        format!("{}::{ty}{own}", crate::syscat::quote_literal(&d_.to_text().unwrap_or_default()))
     };
+    // make_partition_op_expr(): what has another collation than the key
+    let plain = &keys;
+    let keys: Vec<String> = keys.iter().enumerate().map(|(i, s)| {
+        let natural = match (d.key[i].column, &spec.keys[i].expr) {
+            (Some(c), _) => p.columns[c].collation(),
+            (_, Some(e)) => crate::parse_expr::collation_of(e, p),
+            _ => 0,
+        };
+        if d.key[i].collation == natural { s.clone() } else { format!("{s}::{}", crate::syscat::format_type(d.key[i].ty.oid(), None)) }
+    }).collect();
     let not_null = |ks: &[String]| ks.iter().map(|k| format!("{k} IS NOT NULL")).collect::<Vec<_>>();
     let list = |vals: Vec<&Datum>, null: bool| -> Vec<String> {
-        let k = &keys[0];
+        let (k, of) = (&keys[0], &plain[0]);
         let op = match vals.as_slice() {
             [] => None,
             [v] => Some(format!("{k} = {}", value(v, 0))),
@@ -965,14 +989,14 @@ fn constraint_conditions(cat: &Catalog, info: &SessionInfo, t: &Table) -> PgResu
             v => Some(format!("{k} = ANY (ARRAY[{}])", v.iter().map(|v| value(v, 0)).collect::<Vec<_>>().join(", "))),
         };
         match (null, op) {
-            (false, Some(op)) => vec![format!("{k} IS NOT NULL"), op],
-            (false, None) => vec![format!("{k} IS NOT NULL")],
-            (true, Some(op)) => vec![format!("({k} IS NULL OR {op})")],
-            (true, None) => vec![format!("{k} IS NULL")],
+            (false, Some(op)) => vec![format!("{of} IS NOT NULL"), op],
+            (false, None) => vec![format!("{of} IS NOT NULL")],
+            (true, Some(op)) => vec![format!("({of} IS NULL OR {op})")],
+            (true, None) => vec![format!("{of} IS NULL")],
         }
     };
     let range = |l: &[RangeDatum], u: &[RangeDatum], for_default: bool| -> Vec<String> {
-        let mut res = if for_default { vec![] } else { not_null(&keys) };
+        let mut res = if for_default { vec![] } else { not_null(plain) };
         let n = keys.len();
         let mut i = 0;
         while i < n && let (RangeDatum::Value(a), RangeDatum::Value(b)) = (&l[i], &u[i]) && compare_datums(a, b) == Ordering::Equal {
@@ -1018,10 +1042,10 @@ fn constraint_conditions(cat: &Catalog, info: &SessionInfo, t: &Table) -> PgResu
                 _ => res.push(format!("({})", arms.join(" OR "))),
             }
         }
-        if res.is_empty() { if for_default { not_null(&keys) } else { vec!["true".into()] } } else { res }
+        if res.is_empty() { if for_default { not_null(plain) } else { vec!["true".into()] } } else { res }
     };
     match bound {
-        Bound::Hash(m, r) => out.push(format!("satisfies_hash_partition('{}'::oid, {m}, {r}, {})", p.oid, keys.join(", "))),
+        Bound::Hash(m, r) => out.push(format!("satisfies_hash_partition('{}'::oid, {m}, {r}, {})", p.oid, plain.join(", "))),
         Bound::List(v) => out.extend(list(v.iter().filter(|d| !d.is_null()).collect(), v.iter().any(Datum::is_null))),
         Bound::Range(l, u) => out.extend(range(l, u, false)),
         Bound::Default if d.strategy == 'l' => {
@@ -1037,7 +1061,7 @@ fn constraint_conditions(cat: &Catalog, info: &SessionInfo, t: &Table) -> PgResu
                 .map(|a| if a.len() > 1 { format!("({})", a.join(" AND ")) } else { a[0].clone() })
                 .collect();
             if !arms.is_empty() {
-                let mut all = not_null(&keys);
+                let mut all = not_null(plain);
                 all.push(if arms.len() > 1 { format!("({})", arms.join(" OR ")) } else { arms[0].clone() });
                 out.push(format!("NOT ({})", all.join(" AND ")));
             }

@@ -49,6 +49,7 @@ fn taken(cat: &Catalog, class: Class, key: &str) -> PgResult<()> {
         Class::Dictionary => ("pg_ts_dict", "dict"),
         Class::Template => ("pg_ts_template", "tmpl"),
         Class::Config => ("pg_ts_config", "cfg"),
+        Class::Collation => ("pg_collation", "coll"),
     };
     let schema = crate::syscat::ns_oid(cat, key);
     Err(PgError::new(code::UNIQUE_VIOLATION, format!("duplicate key value violates unique constraint \"{table}_{column}name_index\""))
@@ -132,6 +133,7 @@ pub fn create(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, c
             verify(cat, template, &options)?;
             Body::Dictionary { template, options: if options.is_empty() { None } else { Some(objects::write_options(&options)?) } }
         }
+        Class::Collation => Body::Collation(crate::collationcmds::define(cat, defs, &[])?),
         Class::Config => {
             let (mut parser, mut source) = (0, None);
             for d in defs {
@@ -156,6 +158,50 @@ pub fn create(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, c
         crate::roles::own(storage, txn, cat, class.oid(), oid, info.me.role)?;
     }
     Ok(ExecResult::command(format!("CREATE {}", class.word().to_uppercase())))
+}
+
+/// CREATE COLLATION
+#[allow(clippy::too_many_arguments)]
+pub fn create_collation(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, name: &str, defs: &[DefElem], locs: &[crate::ast::Loc], if_not_exists: bool) -> PgResult<ExecResult> {
+    let key = names::to_create(cat, &names::path(), name)?;
+    acl::check_create(cat, info, &key)?;
+    let new = crate::collationcmds::define(cat, defs, locs).map_err(|e| PgError { message: e.message.replacen("collation has no", &format!("collation \"{}\" has no", names::bare(&key)), 1), ..e })?;
+    // CollationCreate()
+    if let Some(Body::Collation(old)) = cat.ts_objects().find(|o| o.class() == Class::Collation && o.key == key).map(|o| &o.body) {
+        let encoding = if new.encoding == -1 || old.encoding != new.encoding { "" } else { " for encoding \"UTF8\"" };
+        let what = format!("collation \"{}\"{encoding} already exists", names::bare(&key));
+        if if_not_exists {
+            return Ok(ExecResult::command("CREATE COLLATION").with_notice(format!("{what}, skipping")));
+        }
+        return Err(PgError::new(code::DUPLICATE_OBJECT, what));
+    }
+    let oid = storage.alloc_oid();
+    objects::store(storage, txn, &Object { oid, key, comment: None, body: Body::Collation(new) })?;
+    if info.me.role != acl::BOOTSTRAP {
+        crate::roles::own(storage, txn, cat, Class::Collation.oid(), oid, info.me.role)?;
+    }
+    Ok(ExecResult::command("CREATE COLLATION"))
+}
+
+/// ALTER COLLATION ... REFRESH VERSION
+pub fn refresh_collation(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, name: &str) -> PgResult<ExecResult> {
+    let o = existing(cat, Class::Collation, name)?;
+    if o.oid == crate::collate::DEFAULT {
+        return Err(PgError::new(code::INTERNAL_ERROR, "cannot refresh version of default collation").with_hint("Use ALTER DATABASE ... REFRESH COLLATION VERSION instead."));
+    }
+    let mut o = mine(cat, info, Class::Collation, name)?.clone();
+    let Body::Collation(c) = &mut o.body else { unreachable!() };
+    let new = c.actual_version();
+    let note = match (&c.version, &new) {
+        (None, Some(_)) | (Some(_), None) => return pg_err!(code::INTERNAL_ERROR, "invalid collation version change"),
+        (Some(a), Some(b)) if a != b => format!("changing version from {a} to {b}"),
+        _ => "version has not changed".to_string(),
+    };
+    if c.version != new {
+        c.version = new;
+        objects::replace(storage, txn, cat, &o)?;
+    }
+    Ok(ExecResult::command("ALTER COLLATION").with_notice(note))
 }
 
 /// The object, if the user may change it: check_object_ownership()
@@ -297,6 +343,10 @@ pub fn alter(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, cl
     if let Some(new) = new {
         // report_namespace_conflict()
         if cat.ts_objects().any(|x| x.class() == class && x.key == new) {
+            if let Body::Collation(c) = &o.body {
+                let encoding = if c.encoding == -1 { "" } else { " for encoding \"UTF8\"" };
+                return pg_err!(code::DUPLICATE_OBJECT, "collation \"{}\"{encoding} already exists in schema \"{}\"", names::bare(&new), names::schema_of(&new));
+            }
             return pg_err!(code::DUPLICATE_OBJECT, "{} \"{}\" already exists in schema \"{}\"", class.word(), names::bare(&new), names::schema_of(&new));
         }
         o.key = new;

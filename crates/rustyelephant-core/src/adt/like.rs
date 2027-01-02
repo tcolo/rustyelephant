@@ -115,7 +115,7 @@ fn match_text<T: Unit>(t: &[T], p: &[T]) -> PgResult<Like> {
 /// textlike / texticlike
 pub fn like(s: &str, pattern: &str, case_insensitive: bool) -> PgResult<bool> {
     let (s, p): (Vec<char>, Vec<char>) = if case_insensitive {
-        (s.to_lowercase().chars().collect(), pattern.to_lowercase().chars().collect())
+        (super::ctype::lower(s).chars().collect(), super::ctype::lower(pattern).chars().collect())
     } else {
         (s.chars().collect(), pattern.chars().collect())
     };

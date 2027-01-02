@@ -26,7 +26,7 @@ fn quote_ident(s: &str) -> String {
 
 /// The catalog row of a view
 fn view_sql(v: &View) -> String {
-    let cols: Vec<String> = v.columns.iter().map(|(n, t)| format!("{} {}", quote_ident(n), t.stored())).collect();
+    let cols: Vec<String> = v.columns.iter().enumerate().map(|(i, (n, t))| format!("{} {}{}", quote_ident(n), t.stored(), crate::collate::clause(v.collations.get(i).copied().unwrap_or(0)))).collect();
     let mut s = format!("CREATE VIEW {} ({})", quote_ident(&v.name), cols.join(", "));
     if !v.defaults.is_empty() {
         let items: Vec<String> = v.defaults.iter().map(|(c, e)| format!("{} {}", quote_ident(c), e.to_sql())).collect();
@@ -89,7 +89,8 @@ pub fn load(name: &str, oid: u32, sql: &str) -> PgResult<View> {
         };
         columns.push((n.clone(), ty));
     }
-    Ok(View { name: name.to_string(), oid, columns, query: c.query, query_sql: c.query_sql, check_option: c.check_option, invoker: c.invoker, barrier: c.barrier, defaults: c.defaults.into_iter().collect(), target: None, comments: c.comments.into_iter().collect() })
+    let collations = c.col_collations.iter().map(|n| n.as_deref().map_or(0, crate::collate::oid_of)).collect();
+    Ok(View { name: name.to_string(), oid, columns, collations, query: c.query, query_sql: c.query_sql, check_option: c.check_option, invoker: c.invoker, barrier: c.barrier, defaults: c.defaults.into_iter().collect(), target: None, comments: c.comments.into_iter().collect() })
 }
 
 /// Definitions used to end in COMMENTS (...), which does not parse where
@@ -364,6 +365,17 @@ pub fn query_columns(cat: &Catalog, info: &SessionInfo, q: &SelectStmt) -> PgRes
     Ok(bq.columns.into_iter().map(|c| (c.name, if c.ty == DataType::Unknown { DataType::Text } else { c.ty })).collect())
 }
 
+/// The collations of a view's columns
+pub fn query_collations(cat: &Catalog, info: &SessionInfo, q: &SelectStmt) -> PgResult<Vec<u32>> {
+    let mut b = Binder::plain(cat, info);
+    b.modifying_with = crate::ast::modifying(&q.with).is_some();
+    b.bind_select(q)?
+        .columns
+        .iter()
+        .map(|c| crate::collate::kept(c).ok_or_else(|| PgError::new("42P22", format!("could not determine which collation to use for view column \"{}\"", c.name)).with_hint("Use the COLLATE clause to set the collation explicitly.")))
+        .collect()
+}
+
 pub(crate) fn delete_row(storage: &Storage, txn: &Txn, name: &str) -> PgResult<()> {
     storage.write(txn, CATALOG_TREE, vec![Datum::Text(name.to_string())], WriteMode::Delete, None)?;
     Ok(())
@@ -427,6 +439,7 @@ pub fn create_view(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionIn
         return pg_err!(code::FEATURE_NOT_SUPPORTED, "views must not contain SELECT INTO");
     }
     let mut columns = query_columns(cat, info, &c.query)?;
+    let collations = query_collations(cat, info, &c.query)?;
     // row constructors; a table's whole row has a type
     let row = |name: &str| {
         c.query.targets.iter().any(|t| matches!(t, crate::ast::SelectItem::Expr { expr: Expr::Row { .. }, alias } if alias.as_deref().unwrap_or("row") == name))
@@ -477,6 +490,13 @@ pub fn create_view(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionIn
                 return pg_err!(code::INVALID_TABLE_DEFINITION, "cannot change data type of view column \"{on}\" from {} to {}", ot.name(), nt.name());
             }
         }
+        for (i, (n, ty)) in old.columns.iter().enumerate() {
+            let of = |v: &[u32]| crate::collate::effective(ty, v.get(i).copied().unwrap_or(0));
+            let (a, b) = (of(&old.collations), of(&collations));
+            if a != b {
+                return pg_err!(code::INVALID_TABLE_DEFINITION, "cannot change collation of view column \"{n}\" from \"{}\" to \"{}\"", crate::collate::name(a), crate::collate::name(b));
+            }
+        }
     }
     if crate::names::bare(&c.name).len() > 63 {
         return pg_err!(code::SYNTAX_ERROR, "identifier too long");
@@ -484,7 +504,7 @@ pub fn create_view(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionIn
     let oid = existing.map(|v| v.oid).unwrap_or_else(|| storage.alloc_oid());
     let comments = existing.map(|v| v.comments.clone()).unwrap_or_default();
     let defaults = existing.map(|v| v.defaults.clone()).unwrap_or_default();
-    let v = View { name: c.name.clone(), oid, columns, query: c.query.clone(), query_sql: c.query_sql.clone(), check_option: c.check_option.clone(), invoker: c.invoker.clone(), barrier: c.barrier.clone(), defaults, target: None, comments };
+    let v = View { name: c.name.clone(), oid, columns, collations, query: c.query.clone(), query_sql: c.query_sql.clone(), check_option: c.check_option.clone(), invoker: c.invoker.clone(), barrier: c.barrier.clone(), defaults, target: None, comments };
     check_check_option(cat, info, &v)?;
     if existing.is_some() {
         storage.mark_ddl(txn, oid)?;
@@ -640,7 +660,12 @@ pub fn alter_view(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInf
                     None => drop(nv.defaults.remove(column)),
                 }
             }
-            _ => return pg_err!(code::WRONG_OBJECT_TYPE, "\"{}\" is not a table", v.name),
+            x => {
+                return match crate::engine::alter_action_name(x) {
+                    Some(what) => Err(PgError::new(code::WRONG_OBJECT_TYPE, format!("ALTER action {what} cannot be performed on relation \"{}\"", crate::names::bare(&v.name))).with_detail("This operation is not supported for views.")),
+                    None => pg_err!(code::WRONG_OBJECT_TYPE, "\"{}\" is not a table", v.name),
+                };
+            }
         }
     }
     storage.mark_ddl(txn, v.oid)?;

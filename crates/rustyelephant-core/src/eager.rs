@@ -341,7 +341,7 @@ impl<'a> Planner<'a> {
             && !order.is_empty()
         {
             let of = |k: &Key| keys.iter().find(|c| self.classes[k.class].members.iter().any(|m| m.0 == BExpr::Column(**c))).expect("a key");
-            let by = order.iter().map(|k| SortKey { expr: BExpr::Column(place(*of(k))), desc: k.desc, nulls_first: k.nulls_first }).collect();
+            let by = order.iter().map(|k| SortKey { expr: BExpr::Column(place(*of(k))), desc: k.desc, nulls_first: k.nulls_first, collation: Default::default() }).collect();
             let rels = have.iter().fold(0, |a, c| a | bit(leaf_of(&self.leaves, *c)));
             let keep = self.tlists.get(&rels).map(|t| {
                 let mut v: Vec<usize> = t.iter().map(|c| place(*c)).collect();

@@ -641,6 +641,7 @@ fn base_types() -> &'static [TypeRow] {
             r(D::TsVector, -1, false, 'U', false, 'i'),
             r(D::TsQuery, -1, false, 'U', false, 'i'),
             r(D::Reg(RegKind::Config), 4, true, 'N', false, 'i'),
+            r(D::Reg(RegKind::Collation), 4, true, 'N', false, 'i'),
             r(D::Reg(RegKind::Dictionary), 4, true, 'N', false, 'i'),
             r(D::Bit(0), -1, false, 'V', false, 'i'),
             r(D::Varbit(None), -1, false, 'V', true, 'i'),
@@ -823,8 +824,24 @@ fn class_oid(method: u32, name: &str) -> Option<u32> {
 }
 
 fn collation_of(ty: &DataType) -> u32 {
-    let ty = &crate::pgtype::base_type(ty);
-    if matches!(ty, DataType::Text | DataType::Varchar(_) | DataType::Char(_)) { COLL_DEFAULT } else { 0 }
+    crate::collate::of_type(ty.oid())
+}
+
+/// indcollation, or attcollation of an index's column. The expressions are
+/// numbered among themselves
+fn index_collation(t: &Table, ix: &IndexInfo, k: usize, ty: &DataType) -> u32 {
+    let more = ix.more.as_deref();
+    if let Some(c) = more.and_then(|m| m.options.get(k)?.collation.as_deref()) {
+        return crate::collate::oid_of(c);
+    }
+    match ix.all().get(k) {
+        _ if collation_of(ty) == 0 => 0,
+        Some(c) if *c != crate::catalog::EXPR => t.columns[*c].collation(),
+        _ => {
+            let n = ix.columns[..k].iter().filter(|c| **c == crate::catalog::EXPR).count();
+            more.and_then(|m| m.exprs.get(n)).map_or(0, |e| crate::parse_expr::collation_of(e, t))
+        }
+    }
 }
 
 /// typstorage: p plain, m main, x extended
@@ -924,6 +941,7 @@ fn reg_name_in_path(cat: &Catalog, kind: RegKind, oid: u32) -> Option<String> {
         RegKind::Oper => crate::operatorcmds::reg_name(oid),
         RegKind::Operator => crate::operatorcmds::format(oid),
         RegKind::Config => crate::tsearch::objects::shown(cat, crate::tsearch::objects::Class::Config, oid),
+        RegKind::Collation => crate::tsearch::objects::shown(cat, crate::tsearch::objects::Class::Collation, oid),
         RegKind::Dictionary => crate::tsearch::objects::shown(cat, crate::tsearch::objects::Class::Dictionary, oid),
         RegKind::Proc => crate::functions::regproc_name(cat, oid),
         RegKind::Procedure => crate::functions::regprocedure_name(cat, oid),
@@ -1037,6 +1055,7 @@ pub fn reg_in_path(cat: &Catalog, kind: RegKind, s: &str) -> PgResult<u32> {
         RegKind::Oper => crate::operatorcmds::reg_in(cat, st, false),
         RegKind::Operator => crate::operatorcmds::reg_in(cat, st, true),
         RegKind::Config => crate::tsearch::objects::reg_in(cat, crate::tsearch::objects::Class::Config, st),
+        RegKind::Collation => crate::tsearch::objects::reg_in(cat, crate::tsearch::objects::Class::Collation, st),
         RegKind::Dictionary => crate::tsearch::objects::reg_in(cat, crate::tsearch::objects::Class::Dictionary, st),
     }
 }
@@ -1510,6 +1529,8 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             let large = std::cell::Cell::new(crate::catalog::LargeValues::default());
             // and OPTIONS of a foreign table's
             let options = std::cell::Cell::new(Datum::Null);
+            // and its collation, where it is not the type's
+            let collation = std::cell::Cell::new(0);
             // and SET STATISTICS, SET (...)
             let tuned = std::cell::RefCell::new(crate::catalog::Tuning::default());
             let mut attr = |relid: u32, num: usize, name: &str, ty: &DataType, notnull: bool, hasdef: bool, identity: Option<char>, inh: crate::ast::Inherited| {
@@ -1540,7 +1561,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("attinhcount", i2(inh.count as i64)),
                     ("attstattarget", tuning.target.map_or(Datum::Null, |n| i2(n as i64))),
                     ("attoptions", reloptions(&tuning.options)),
-                    ("attcollation", o(collation_of(ty))),
+                    ("attcollation", o(crate::collate::effective(ty, collation.take()))),
                     ("attfdwoptions", options.replace(Datum::Null)),
                 ]);
             };
@@ -1549,6 +1570,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     let hasdef = has_default(c);
                     large.set(c.large);
                     tuned.replace(c.tuning.clone());
+                    collation.set(c.collation);
                     if let Some(f) = &tb.foreign {
                         options.set(crate::foreign::shown(f.column(&c.name)));
                     }
@@ -1564,12 +1586,16 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                             large.set(ix.all().get(k).and_then(|c| tb.columns.get(*c)).map(|c| c.large).unwrap_or_default());
                             ty
                         };
+                        let target = ix.more.as_ref().and_then(|m| m.options.get(k)?.target);
+                        tuned.replace(crate::catalog::Tuning { target, options: vec![] });
+                        collation.set(index_collation(tb, &ix, k, &ty));
                         attr(ix.oid, k + 1, n, &ty, false, false, None, Default::default());
                     }
                 }
             }
             for (_, k) in composites(cat) {
                 for (i, (n, ty)) in k.desc.iter().enumerate() {
+                    collation.set(k.collations.iter().find(|c| c.0 == *n).map_or(0, |c| c.1));
                     attr(k.relid, i + 1, n, ty, false, false, None, Default::default());
                 }
             }
@@ -1580,6 +1606,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             }
             for v in cat.views.values() {
                 for (i, (n, ty)) in v.columns.iter().enumerate() {
+                    collation.set(v.collations.get(i).copied().unwrap_or(0));
                     attr(v.oid, i + 1, n, ty, false, v.defaults.contains_key(n), None, Default::default());
                 }
             }
@@ -1794,7 +1821,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("partdefid", o(default)),
                     ("partattrs", int2vec(key.iter().map(|k| k.column.map_or(0, |c| c as i64 + 1)).collect())),
                     ("partclass", oidvec(key.iter().zip(&p.keys).map(|(k, d)| if let Some(c) = d.opclass.as_deref().and_then(crate::opclasscmds::referenced) { c } else if p.strategy == 'h' { hash_opclass_of(&k.ty) } else { opclass_of(&k.ty) }).collect())),
-                    ("partcollation", oidvec(key.iter().map(|k| collation_of(&k.ty)).collect())),
+                    ("partcollation", oidvec(key.iter().map(|k| k.collation).collect())),
                     ("partexprs", if exprs { t(format!("{{PARTITIONKEY :relid {}}}", tb.oid)) } else { Datum::Null }),
                 ]);
             }
@@ -1829,11 +1856,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                         ("indisready", b(true)),
                         ("indislive", b(true)),
                         ("indkey", int2vec(ix.all().iter().map(|c| if *c == crate::catalog::EXPR { 0 } else { *c as i64 + 1 }).collect())),
-                        ("indcollation", oidvec(types.iter().take(n).enumerate().map(|(k, t)| match option(k).and_then(|o| o.collation.as_deref()) {
-                            Some("C") => 950,
-                            Some(_) => 951,
-                            None => collation_of(t),
-                        }).collect())),
+                        ("indcollation", oidvec(types.iter().take(n).enumerate().map(|(k, t)| index_collation(tb, &ix, k, t)).collect())),
                         ("indclass", oidvec(types.iter().take(n).enumerate().map(|(k, t)| {
                             option(k).and_then(|o| o.opclass.as_deref()).and_then(|c| class_oid(ix.method(), c)).unwrap_or_else(|| match ix.method() {
                                 crate::opclasscmds::BTREE => opclass_of(t),
@@ -2143,6 +2166,8 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
         }
         (PC, "pg_depend") => {
             let mut dep_of = |classid: u32, objid: u32, sub: i64, refclassid: u32, refobjid: u32, refsub: i64, deptype: &str| {
+                // (in the text of definitions, collations are named as types are)
+                let refclassid = if refclassid == 1247 && cat.tsearch.iter().any(|x| x.oid == refobjid) { 3456 } else { refclassid };
                 push(vec![
                     ("classid", o(classid)),
                     ("objid", o(objid)),
@@ -2210,6 +2235,9 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             }
             // the defaults of views' columns
             for v in cat.views.values() {
+                for (i, c) in v.collations.iter().enumerate().filter(|c| *c.1 >= crate::pgcat::FIRST_NORMAL_OID) {
+                    dep_of(1259, v.oid, i as i64 + 1, 3456, *c, 0, "n");
+                }
                 for (i, _) in v.columns.iter().enumerate().filter(|(_, c)| v.defaults.contains_key(&c.0)) {
                     dep_of(2604, rel_attrdef_oid(v.oid, i + 1), 0, 1259, v.oid, i as i64 + 1, "a");
                 }
@@ -2271,10 +2299,24 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                         dep_of(1247, ty.oid, 0, 1247, b.oids[6], 0, "n");
                     }
                 }
+                if let crate::pgtype::Kind::Range(r) = &ty.kind
+                    && r.collation >= first
+                {
+                    dep_of(1247, ty.oid, 0, 3456, r.collation, 0, "n");
+                }
+                if let Some(c) = ty.composite() {
+                    for (n, on) in c.collations.iter().filter(|x| x.1 >= first && c.alone) {
+                        dep_of(1259, c.relid, c.desc.iter().position(|d| d.0 == *n).map_or(0, |i| i as i64 + 1), 3456, *on, 0, "n");
+                    }
+                }
                 if let Some(d) = ty.domain() {
                     users(&d.base).into_iter().for_each(|u| dep_of(1247, ty.oid, 0, 1247, u, 0, "n"));
                     for u in d.default.iter().flat_map(|e| crate::pgtype::named_in(&e.to_sql())) {
                         dep_of(1247, ty.oid, 0, 1247, u, 0, "n");
+                    }
+                    if d.collation >= first {
+                        dep_of(1247, ty.oid, 0, 3456, d.collation, 0, "n");
+                        dep_of(1247, crate::pgtype::array_oid(ty.oid), 0, 3456, d.collation, 0, "n");
                     }
                     for c in &d.checks {
                         dep_of(2606, c.oid, 0, 1247, ty.oid, 0, "a");
@@ -2293,9 +2335,22 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 }
                 for (i, c) in tb.columns.iter().enumerate() {
                     users(&c.ty).into_iter().for_each(|u| dep_of(1259, tb.oid, i as i64 + 1, 1247, u, 0, "n"));
+                    if c.collation() >= first {
+                        dep_of(1259, tb.oid, i as i64 + 1, 3456, c.collation(), 0, "n");
+                    }
                     for u in c.default.iter().flat_map(|e| crate::pgtype::named_in(&e.to_sql())) {
                         dep_of(2604, attrdef_oid(tb, i + 1), 0, 1247, u, 0, "n");
                     }
+                }
+                for ix in table_indexes(tb) {
+                    let mut all: Vec<u32> = ix.all().iter().enumerate().map(|(k, c)| index_collation(&tb, &ix, k, if *c == crate::catalog::EXPR { &DataType::Text } else { &tb.columns[*c].ty })).collect();
+                    all.extend(ix.more.iter().flat_map(|m| m.each_expr()).flat_map(|e| crate::pgtype::named_in(&e.to_sql())).filter(|u| cat.tsearch.iter().any(|x| x.oid == *u)));
+                    all.sort_unstable();
+                    all.dedup();
+                    all.into_iter().filter(|u| *u >= first).for_each(|u| dep_of(1259, ix.oid, 0, 3456, u, 0, "n"));
+                }
+                for c in tb.partition_by.iter().flat_map(|p| &p.keys).filter_map(|k| k.collation.as_deref()).map(crate::collate::oid_of).filter(|c| *c >= first) {
+                    dep_of(1259, tb.oid, 0, 3456, c, 0, "n");
                 }
                 for (k, c) in tb.checks.iter().enumerate() {
                     for u in crate::pgtype::named_in(&c.expr.to_sql()) {
@@ -2634,7 +2689,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 ]);
             }
         }
-        (PC, "pg_ts_parser" | "pg_ts_template" | "pg_ts_dict" | "pg_ts_config" | "pg_ts_config_map") => crate::tsearch::objects::rows(cat, def.name, &mut push),
+        (PC, "pg_collation" | "pg_ts_parser" | "pg_ts_template" | "pg_ts_dict" | "pg_ts_config" | "pg_ts_config_map") => crate::tsearch::objects::rows(cat, def.name, &mut push),
         (PC, "pg_opfamily") => {
             for f in &cat.opclasses.families {
                 push(vec![("oid", o(f.oid)), ("opfmethod", o(f.method)), ("opfname", t(names::bare(&f.key))), ("opfnamespace", o(ns_oid(cat, &f.key))), ("opfowner", o(ROLE_OID))]);
@@ -2718,22 +2773,6 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 ]);
             }
         }
-        (PC, "pg_collation") => {
-            for (oid, name, prov) in [(COLL_DEFAULT, "default", "d"), (950, "C", "c"), (951, "POSIX", "c")] {
-                let cc = if prov == "c" { t(name) } else { Datum::Null };
-                push(vec![
-                    ("oid", o(oid)),
-                    ("collname", t(name)),
-                    ("collnamespace", o(NS_PG_CATALOG)),
-                    ("collowner", o(ROLE_OID)),
-                    ("collprovider", t(prov)),
-                    ("collisdeterministic", b(true)),
-                    ("collencoding", i4(-1)),
-                    ("collcollate", cc.clone()),
-                    ("collctype", cc),
-                ]);
-            }
-        }
         (PC, "pg_database") => {
             push(vec![
                 ("oid", o(DATABASE_OID)),
@@ -2746,7 +2785,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 ("datconnlimit", i4(-1)),
                 ("dattablespace", o(1663)),
                 ("datcollate", t("C")),
-                ("datctype", t("C")),
+                ("datctype", t("C.UTF-8")),
             ]);
         }
         (PC, "pg_tablespace") => {
@@ -2936,7 +2975,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
         (IS, "columns") => {
             for tb in cat.tables.values().filter(|x| x.matview.is_none() && own_or_shared(sess, &x.name)) {
                 for (i, c) in tb.columns.iter().enumerate() {
-                    let mut r = info_column(&db, names::schema_of(&tb.name), names::bare(&tb.name), i + 1, &c.name, &c.ty, !c.not_null, default_expr_in(tb, i + 1, false, true));
+                    let mut r = info_column(&db, names::schema_of(&tb.name), names::bare(&tb.name), i + 1, &c.name, &c.ty, c.collation, !c.not_null, default_expr_in(tb, i + 1, false, true));
                     if c.generated.is_some() {
                         for (k, v) in r.iter_mut() {
                             match *k {
@@ -2967,7 +3006,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             }
             for v in cat.views.values().filter(|x| own_or_shared(sess, &x.name)) {
                 for (i, (n, ty)) in v.columns.iter().enumerate() {
-                    let mut r = info_column(&db, names::schema_of(&v.name), names::bare(&v.name), i + 1, n, ty, true, view_default_expr(v, i + 1, false, true));
+                    let mut r = info_column(&db, names::schema_of(&v.name), names::bare(&v.name), i + 1, n, ty, v.collations.get(i).copied().unwrap_or(0), true, view_default_expr(v, i + 1, false, true));
                     for (k, val) in r.iter_mut() {
                         if *k == "is_updatable" {
                             *val = yn(crate::rewrite::column_is_updatable(cat, sess, v.oid, i as i64 + 1, false));
@@ -2978,7 +3017,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             }
             for d in rels() {
                 for (i, (n, ty)) in columns(d).iter().enumerate() {
-                    push(info_column(&db, d.schema, d.name, i + 1, n, ty, true, None));
+                    push(info_column(&db, d.schema, d.name, i + 1, n, ty, 0, true, None));
                 }
             }
         }
@@ -3672,7 +3711,7 @@ fn has_triggers(cat: &Catalog, oid: u32, t: Option<&Table>) -> bool {
     cat.triggers.contains_key(&oid) || t.is_some_and(|t| t.fkeys.iter().any(|f| f.enforced) || t.unique.iter().any(|u| u.deferrable) || cat.referencing(&t.name).iter().any(|r| r.1.enforced))
 }
 
-fn info_column(db: &str, schema: &str, table: &str, pos: usize, name: &str, ty: &DataType, nullable: bool, default: Option<String>) -> Vec<(&'static str, Datum)> {
+fn info_column(db: &str, schema: &str, table: &str, pos: usize, name: &str, ty: &DataType, own: u32, nullable: bool, default: Option<String>) -> Vec<(&'static str, Datum)> {
     let null = Datum::Null;
     let (data_type, udt) = match ty {
         DataType::Array(e) => ("ARRAY".to_string(), format!("_{}", e.typname())),
@@ -3714,7 +3753,9 @@ fn info_column(db: &str, schema: &str, table: &str, pos: usize, name: &str, ty: 
         DataType::Interval => i4(6),
         _ => null.clone(),
     };
-    let collation = matches!(ty, DataType::Text | DataType::Varchar(_) | DataType::Char(_));
+    // (the default one is not shown)
+    let oid = crate::collate::effective(ty, own);
+    let collation = !matches!(oid, 0 | crate::collate::DEFAULT);
     vec![
         ("table_catalog", t(db)),
         ("table_schema", t(schema)),
@@ -3736,8 +3777,8 @@ fn info_column(db: &str, schema: &str, table: &str, pos: usize, name: &str, ty: 
         ("character_set_schema", null.clone()),
         ("character_set_name", null.clone()),
         ("collation_catalog", if collation { t(db) } else { null.clone() }),
-        ("collation_schema", if collation { t("pg_catalog") } else { null.clone() }),
-        ("collation_name", if collation { t("default") } else { null.clone() }),
+        ("collation_schema", if collation { t(crate::collate::schema(oid)) } else { null.clone() }),
+        ("collation_name", if collation { t(crate::collate::name(oid)) } else { null.clone() }),
         ("domain_catalog", null.clone()),
         ("domain_schema", null.clone()),
         ("domain_name", null.clone()),
@@ -3826,6 +3867,10 @@ pub enum CatFunc {
     GetUserById,
     TableIsVisible,
     TypeIsVisible,
+    /// pg_collation_actual_version()
+    CollationVersion,
+    /// pg_import_system_collations()
+    ImportCollations,
     /// enum_first, enum_last, enum_range (all, or between bounds); the
     /// first argument is the oid of the type
     EnumRange(char),
@@ -3986,6 +4031,20 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
             let o = oid_arg(0);
             names::enter(cat, sess);
             relation_key(cat, o).map_or(Datum::Null, |k| b(names::visible(&k)))
+        }
+        F::CollationVersion => {
+            let Datum::Oid(oid) = args[0] else { return Ok(Datum::Null) };
+            match crate::tsearch::objects::with_collation(oid, |c, _| c.actual_version()) {
+                Some(v) => v.map_or(Datum::Null, Datum::Text),
+                None => return pg_err!(code::UNDEFINED_OBJECT, "collation with OID {oid} does not exist"),
+            }
+        }
+        // (all that there are, are there)
+        F::ImportCollations => {
+            if !cat.sec.is_superuser(sess.me.role) {
+                return pg_err!(code::INSUFFICIENT_PRIVILEGE, "must be superuser to import system collations");
+            }
+            Datum::Int4(0)
         }
         F::TypeIsVisible => {
             names::enter(cat, sess);
@@ -4967,9 +5026,9 @@ mod tests {
             name: "customers".into(),
             oid: 16390,
             columns: vec![
-                Column { name: "id".into(), ty: DataType::Int4, not_null: true, default: None, generated: None, serial: true, identity: None, seq: Some(crate::catalog::OwnedSeq { name: "customers_id_seq".into(), oid: None, params: crate::catalog::SeqParams::ascending(DataType::Int4), comment: None }), not_null_name: None, inh: Default::default(), large: Default::default(), tuning: Default::default() },
-                Column { name: "email".into(), ty: DataType::Varchar(Some(100)), not_null: true, default: None, generated: None, serial: false, identity: None, seq: None, not_null_name: None, inh: Default::default(), large: Default::default(), tuning: Default::default() },
-                Column { name: "score".into(), ty: DataType::Numeric(Some((8, 2))), not_null: false, default: Some(ast::Expr::Literal(ast::Literal::Integer("0".into()), ast::Loc::NONE)), generated: None, serial: false, identity: None, seq: None, not_null_name: None, inh: Default::default(), large: Default::default(), tuning: Default::default() },
+                Column { name: "id".into(), ty: DataType::Int4, collation: 0, not_null: true, default: None, generated: None, serial: true, identity: None, seq: Some(crate::catalog::OwnedSeq { name: "customers_id_seq".into(), oid: None, params: crate::catalog::SeqParams::ascending(DataType::Int4), comment: None }), not_null_name: None, inh: Default::default(), large: Default::default(), tuning: Default::default() },
+                Column { name: "email".into(), ty: DataType::Varchar(Some(100)), collation: 0, not_null: true, default: None, generated: None, serial: false, identity: None, seq: None, not_null_name: None, inh: Default::default(), large: Default::default(), tuning: Default::default() },
+                Column { name: "score".into(), ty: DataType::Numeric(Some((8, 2))), collation: 0, not_null: false, default: Some(ast::Expr::Literal(ast::Literal::Integer("0".into()), ast::Loc::NONE)), generated: None, serial: false, identity: None, seq: None, not_null_name: None, inh: Default::default(), large: Default::default(), tuning: Default::default() },
             ],
             unique: vec![
                 UniqueConstraint { name: "customers_pkey".into(), columns: vec![0], primary: true, parent: 0, ..Default::default() },

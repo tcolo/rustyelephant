@@ -37,7 +37,7 @@ DRIVER = {
     "parallel_check": [R, O, "1", "400"], "join_check": [R, O], "plan_check": [R, O, "1"], "partwise_check": [R, O, "1", "300"], "part_lookup_check": [R, O, "1", "400"], "refute_check": [R, O, "1", "600"], "union_all_check": [R, O, "1", "600"], "lateral_check": [R, O, "1", "500"], "bitmap_check": [R, O, "1", "600"], "eager_check": [R, O, "1", "400"], "group_check": [R, O], "aggregate_level_check": [R, O], "frame_check": [R, O],
     "spill_check": [R, O], "index_only_check": [R, O], "column_follow_check": [R, O, "1"], "basic_check": [R, O, "1"],
     "array_check": [R, O, "1"], "geo_check": [R, O, "1"], "include_check": [R, O, "1"], "temporal_check": [R, O, "1"],
-    "rule_check": [R, O, "1"], "rule_mix_check": [R, O, "1"], "gin_check": [R, O, "1"], "brin_check": [R, O, "1"], "toast_check": [R, O, "1"], "large_object_check": [R, O, BIN], "tsearch_check": [R, O, "1"], "regex_check": [R, O, "1"],
+    "rule_check": [R, O, "1"], "rule_mix_check": [R, O, "1"], "gin_check": [R, O, "1"], "brin_check": [R, O, "1"], "toast_check": [R, O, "1"], "large_object_check": [R, O, BIN], "tsearch_check": [R, O, "1"], "collation_check": [R, O], "regex_check": [R, O, "1"],
 }
 # without a PostgreSQL to compare with
 ALONE = {
@@ -235,6 +235,8 @@ def main():
         v = subprocess.run([os.path.join(a.pg, "psql" + EXE), "--version"], capture_output=True, text=True, check=True).stdout
         if " 19" not in v:
             sys.exit(f"PostgreSQL 19 is needed, not {v.strip()}")
+    # (the console of Windows has an encoding without most characters)
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     r, failed = Runner(a), []
     try:
         for name in names:

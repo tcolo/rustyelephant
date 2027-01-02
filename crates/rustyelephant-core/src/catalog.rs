@@ -12,6 +12,8 @@ pub type Row = Vec<Datum>;
 pub struct Column {
     pub name: String,
     pub ty: DataType,
+    /// attcollation, where it is not the type's; 0: it is
+    pub collation: u32,
     pub not_null: bool,
     /// DEFAULT expression (raw, bound at use time like adbin/adsrc)
     pub default: Option<ast::Expr>,
@@ -48,6 +50,11 @@ impl Tuning {
 }
 
 impl Column {
+    /// attcollation
+    pub fn collation(&self) -> u32 {
+        crate::collate::effective(&self.ty, self.collation)
+    }
+
     /// attstorage: 'p', 'e', 'x' or 'm'
     pub fn storage(&self) -> char {
         self.large.storage.unwrap_or_else(|| crate::syscat::type_storage(&self.ty).chars().next().unwrap_or('p'))
@@ -322,7 +329,7 @@ pub struct IndexMore {
 pub struct IndexOption {
     pub desc: bool,
     pub nulls_first: bool,
-    /// "C" or "POSIX"
+    /// where it is not that of the column or expression
     pub collation: Option<String>,
     /// one of the ..._pattern_ops
     pub opclass: Option<String>,
@@ -330,6 +337,8 @@ pub struct IndexOption {
     pub params: Vec<crate::reloptions::RelOption>,
     /// the operator of an exclusion constraint
     pub excl: Option<u32>,
+    /// attstattarget, of an expression
+    pub target: Option<i16>,
 }
 
 impl IndexOption {
@@ -445,6 +454,8 @@ pub struct View {
     pub name: String,
     pub oid: u32,
     pub columns: Vec<(String, DataType)>,
+    /// of the first columns, where they are not the type's (0: they are)
+    pub collations: Vec<u32>,
     pub query: ast::SelectStmt,
     /// the query as stored (and as written, unless rewritten by a rename)
     pub query_sql: String,
@@ -908,7 +919,15 @@ impl Catalog {
 
     /// The error for a relation that is missing, or whose stored
     /// definition is unreadable
+    /// Is it a composite type, which is a relation of its own in PostgreSQL?
+    pub fn composite_named(&self, name: &str) -> bool {
+        self.types.named(name).and_then(|o| self.types.get(o)).is_some_and(|t| t.own() && t.composite().is_some_and(|c| c.alone))
+    }
+
     pub fn missing(&self, name: &str) -> crate::error::PgError {
+        if self.composite_named(name) {
+            return crate::error::PgError::new(crate::error::code::WRONG_OBJECT_TYPE, format!("cannot open relation \"{}\"", crate::names::bare(name))).with_detail("This operation is not supported for composite types.");
+        }
         if self.views.contains_key(name) {
             return crate::error::PgError::new(crate::error::code::WRONG_OBJECT_TYPE, format!("\"{name}\" is not a table"));
         }

@@ -1917,7 +1917,8 @@ pub fn before(cat: &Catalog, info: &SessionInfo, stmt: &Statement) -> PgResult<(
                             return pg_err!(code::INSUFFICIENT_PRIVILEGE, "permission denied: \"RI_ConstraintTrigger_{side}_{}\" is a system trigger", f.name);
                         }
                     }
-                    AlterAction::OwnerTo { role } => {
+                    // (an index has the owner of its table)
+                    AlterAction::OwnerTo { role } if cat.index_owner(&a.table).is_none() => {
                         if let Some((_, oid)) = relation(cat, &a.table) {
                             check_new_owner(cat, info, CLASS_REL, oid, &a.table, role)?;
                         }
@@ -2125,7 +2126,7 @@ pub fn after(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, stmt: 
     match stmt {
         Statement::AlterTable(a) => {
             for act in &a.actions {
-                if let (AlterAction::OwnerTo { role }, Some((_, oid))) = (act, relation(cat, &a.table)) {
+                if let (AlterAction::OwnerTo { role }, Some((_, oid))) = (act, relation(cat, &a.table).filter(|_| cat.index_owner(&a.table).is_none())) {
                     if let Some(s) = cat.sequences.get(&a.table).and_then(|s| s.owner.as_ref()) {
                         let t = cat.tables.values().find(|t| t.oid == s.table_oid).map_or(String::new(), |t| names::bare(&t.name).to_string());
                         return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("cannot change owner of sequence \"{}\"", names::bare(&a.table))).with_detail(format!("Sequence \"{}\" is linked to table \"{t}\".", names::bare(&a.table))));

@@ -156,7 +156,7 @@ impl Dictionary {
         Ok(match self {
             // dsimple_lexize()
             Dictionary::Simple { stop, accept } => {
-                let w = word.to_lowercase();
+                let w = crate::adt::ctype::lower_default(word);
                 if w.is_empty() || stop.has(&w) {
                     Some(vec![])
                 } else {
@@ -165,12 +165,12 @@ impl Dictionary {
             }
             // dsynonym_lexize()
             Dictionary::Synonym { words, case_sensitive } => {
-                let found = if *case_sensitive { words.get(word) } else { words.get(&word.to_lowercase()) };
+                let found = if *case_sensitive { words.get(word) } else { words.get(&crate::adt::ctype::lower_default(word)) };
                 found.filter(|_| !word.is_empty()).map(|(w, flags)| vec![Lexeme { flags: *flags, ..Lexeme::new(w.clone()) }])
             }
             // dsnowball_lexize(). (Longer strings are no words of any language)
             Dictionary::Snowball { stop, stem } => {
-                let w = word.to_lowercase();
+                let w = crate::adt::ctype::lower_default(word);
                 Some(if word.len() > 1000 {
                     vec![Lexeme::new(w)]
                 } else if w.is_empty() || stop.has(&w) {
@@ -185,7 +185,7 @@ impl Dictionary {
                 if word.is_empty() {
                     return Ok(None);
                 }
-                spell.normalize(&word.to_lowercase())?.map(|l| l.into_iter().filter(|x| !stop.has(&x.0)).map(|(word, variant)| Lexeme { word, variant, flags: 0 }).collect())
+                spell.normalize(&crate::adt::ctype::lower_default(word))?.map(|l| l.into_iter().filter(|x| !stop.has(&x.0)).map(|(word, variant)| Lexeme { word, variant, flags: 0 }).collect())
             }
             Dictionary::Thesaurus(t) => match state {
                 Some(s) => t.lexize(word, s)?,
@@ -211,7 +211,7 @@ fn synonyms(file: &str, case_sensitive: bool) -> PgResult<HashMap<String, (Strin
                 Some(t) if !t.is_empty() => (t, TSL_PREFIX),
                 _ => (to, 0),
             };
-            let of = |s: &str| if case_sensitive { s.to_string() } else { s.to_lowercase() };
+            let of = |s: &str| if case_sensitive { s.to_string() } else { crate::adt::ctype::lower_default(s) };
             // (of several, which one bsearch() finds is not defined)
             words.entry(of(from)).or_insert((of(to), flags));
         }

@@ -41,7 +41,8 @@ pub fn expand(cat: &Catalog, info: &SessionInfo, c: &CreateTableStmt) -> PgResul
             && let Some(d) = t.composite().filter(|c| c.alone)
         {
             crate::acl::check_type(cat, info, &DataType::Composite(t.oid))?;
-            let new = d.desc.iter().map(|c| column(&c.0, &c.1)).collect::<PgResult<Vec<_>>>()?;
+            let of = |n: &str| d.collations.iter().find(|c| c.0 == n).map_or(0, |c| c.1);
+            let new = d.desc.iter().map(|c| collated(column(&c.0, &c.1)?, of(&c.0))).collect::<PgResult<Vec<_>>>()?;
             let count = new.len();
             out.columns.splice(l.at + before..l.at + before, new);
             before += count;
@@ -71,7 +72,10 @@ pub fn expand(cat: &Catalog, info: &SessionInfo, c: &CreateTableStmt) -> PgResul
         crate::acl::check(cat, info, &[n], &Default::default())?;
         let new = match src {
             Some(t) => table_columns(t, l.options)?,
-            None => columns.iter().map(|(n, t)| column(n, t)).collect::<PgResult<_>>()?,
+            None => {
+                let own = &cat.views[&l.table].collations;
+                columns.iter().enumerate().map(|(i, (n, t))| collated(column(n, t)?, own.get(i).copied().unwrap_or(0))).collect::<PgResult<_>>()?
+            }
         };
         let count = new.len();
         out.columns.splice(l.at + before..l.at + before, new);
@@ -122,12 +126,17 @@ fn column(name: &str, ty: &DataType) -> PgResult<ColumnDef> {
     Ok(c.columns.into_iter().next().expect("one column"))
 }
 
+fn collated(mut d: ColumnDef, own: u32) -> PgResult<ColumnDef> {
+    d.collate = (own != 0).then(|| crate::ast::Collate { name: crate::collate::stored(own), loc: Loc::NONE });
+    Ok(d)
+}
+
 fn table_columns(t: &Table, options: u32) -> PgResult<Vec<ColumnDef>> {
     let has = |o: u32| options & o != 0;
     t.columns
         .iter()
         .map(|c| {
-            let mut d = column(&c.name, &c.ty)?;
+            let mut d = collated(column(&c.name, &c.ty)?, c.collation)?;
             // the NOT NULL constraints come with their names
             d.not_null = c.not_null;
             d.not_null_name = c.not_null.then(|| not_null_name(t, c));
