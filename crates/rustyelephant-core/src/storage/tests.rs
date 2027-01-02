@@ -1731,3 +1731,41 @@ fn many_writers_against_their_journal() {
     assert!(n.iter().all(|n| *n > 0), "waits, deadlocks, newer versions: {n:?}");
     println!("waits, deadlocks, newer versions: {n:?}");
 }
+
+/// The entries of a row that was not there are not written, whatever the
+/// batch they are in, and nothing after what stops it
+#[test]
+fn writes_in_batches() {
+    let s = mem();
+    setup(&s, 760);
+    setup(&s, 761);
+    fill(&s, 760, 0..10);
+    let op = |tree, i, mode, entry, stops| Op { tree, key: k(i), mode, row: (mode != WriteMode::Delete).then(|| row(i, "b")), large: Some(None), unless: None, entry, stops };
+    let change = |i| [op(760, i, WriteMode::Update, false, false), op(761, i, WriteMode::Insert, true, false), op(761, i + 100, WriteMode::Insert, true, false)];
+    for size in 1..8 {
+        let t = s.begin();
+        let (mut live, mut out) = (true, vec![]);
+        let mut ops: VecDeque<Op> = [3, 50, 7, 51, 9].into_iter().flat_map(change).collect();
+        while !ops.is_empty() {
+            let n = size.min(ops.len());
+            out.extend(s.write_all(&t, &mut live, ops.drain(..n)).unwrap());
+        }
+        let want: Vec<Outcome> = [true, false, true, false, true].iter().flat_map(|there| if *there { [Write::Done, Write::Done, Write::Done].map(Outcome::Is) } else { [Outcome::Is(Write::NotFound), Outcome::Skipped, Outcome::Skipped] }).collect();
+        assert_eq!(out, want, "{size} at a time");
+        let entries: Vec<i64> = values(&s, &t, 761).into_iter().map(|v| v.0).collect();
+        assert_eq!(entries, [3, 7, 9, 103, 107, 109]);
+        // a row that is there already
+        let mut live = true;
+        let out = s.write_all(&t, &mut live, [op(760, 20, WriteMode::Insert, false, true), op(760, 3, WriteMode::Insert, false, true), op(760, 21, WriteMode::Insert, false, true)]).unwrap();
+        assert_eq!(out, [Outcome::Is(Write::Done), Outcome::Is(Write::Duplicate)]);
+        // somebody is in the range
+        let range = KeyRange { lo: Some((k(100), true)), hi: Some((k(105), true)), ..Default::default() };
+        let out = s.write_all(&t, &mut live, [Op { unless: Some(range), ..op(761, 104, WriteMode::Insert, true, true) }]);
+        assert_eq!(out.unwrap(), [Outcome::Skipped]);
+        live = true;
+        let range = KeyRange { lo: Some((k(100), true)), hi: Some((k(105), true)), ..Default::default() };
+        let out = s.write_all(&t, &mut live, [Op { unless: Some(range), ..op(761, 104, WriteMode::Insert, true, true) }]);
+        assert_eq!(out.unwrap(), [Outcome::Other(k(103), None)]);
+        s.abort(t).unwrap();
+    }
+}

@@ -30,7 +30,7 @@ use crate::optimizer::{self, Settings};
 use crate::ast::TriggerTiming;
 use crate::ri::{Batch, Event, RiCtx, after_statement};
 use crate::trigger::{Changed, Firing, Op};
-use crate::storage::{self, LockMode, LockStrength, CATALOG_TREE, CTID_SEQ, KeyRange, Options, Storage, Txn, WAIT_SQLSTATE, Write, WriteMode};
+use crate::storage::{self, Op as WriteOp, Outcome, LockMode, LockStrength, CATALOG_TREE, CTID_SEQ, KeyRange, Options, Storage, Txn, WAIT_SQLSTATE, Write, WriteMode};
 use crate::types::{DataType, Datum, compare_datums};
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
@@ -6592,32 +6592,205 @@ fn add_entry(storage: &Storage, txn: &Txn, by: By, t: &Table, i: &Index, key: &[
     if i.method() == crate::opclasscmds::GIN {
         return gin_entries(by, t, i, &vals, key)?.into_iter().try_for_each(|e| storage.write_entry(txn, i.oid, e, vec![]).map(|_| ()));
     }
-    let more = i.more.as_deref();
-    let excludes = more.is_some_and(|m| m.excludes());
-    crate::exclusion::not_empty(t, &i.columns, more, &vals)?;
-    // (a deferrable constraint is checked after the statement)
-    let later = i.constraint && t.unique.iter().any(|u| u.deferrable && u.name == i.name);
-    let range = match more {
-        _ if later => None,
-        Some(m) if excludes => crate::exclusion::conflicts(m, &vals),
-        _ if i.unique && i.may_repeat(&vals) => Some(KeyRange { lo: Some((vals.clone(), true)), hi: Some((vals.clone(), true)), ..Default::default() }),
-        _ => None,
-    };
-    let (entry, included) = (index_entry(i, vals.clone(), key), indexing::included(i, row));
-    entry_fits(i, &entry, &included)?;
+    let (entry, included, range) = new_entry(t, i, key, &vals, row)?;
     if let Some(range) = range {
         return match storage.insert_unless(txn, i.oid, entry, included, &range, None)? {
             Ok(_) => Ok(()),
-            Err((_, Some(h))) => {
-                storage.wait_error(txn, h);
-                Err(PgError::new(WAIT_SQLSTATE, "unique key held by another transaction"))
-            }
-            Err((k, None)) if excludes => Err(crate::exclusion::violation(t, &i.name, &indexing::key_names(t, i), &vals, &k, false)),
-            Err(_) => Err(index_unique_violation(t, i, &vals)),
+            Err((k, holder)) => Err(taken(storage, txn, t, i, &vals, &k, holder)),
         };
     }
     storage.write_entry(txn, i.oid, entry, included)?;
     Ok(())
+}
+
+/// The entry of a row in a btree, hash, GiST or SP-GiST index, its included
+/// columns, and the range in which there must be no other one
+fn new_entry(t: &Table, i: &Index, key: &[Datum], vals: &[Datum], row: &Row) -> PgResult<(Vec<Datum>, Row, Option<KeyRange>)> {
+    let more = i.more.as_deref();
+    crate::exclusion::not_empty(t, &i.columns, more, vals)?;
+    // (a deferrable constraint is checked after the statement)
+    let later = i.constraint && t.unique.iter().any(|u| u.deferrable && u.name == i.name);
+    let range = match more {
+        _ if later => None,
+        Some(m) if m.excludes() => crate::exclusion::conflicts(m, vals),
+        _ if i.unique && i.may_repeat(vals) => Some(KeyRange { lo: Some((vals.to_vec(), true)), hi: Some((vals.to_vec(), true)), ..Default::default() }),
+        _ => None,
+    };
+    let (entry, included) = (index_entry(i, vals.to_vec(), key), indexing::included(i, row));
+    entry_fits(i, &entry, &included)?;
+    Ok((entry, included, range))
+}
+
+/// There is another entry in that range: an error, or to wait for who holds it
+fn taken(storage: &Storage, txn: &Txn, t: &Table, i: &Index, vals: &[Datum], other: &[Datum], holder: Option<u64>) -> PgError {
+    if let Some(h) = holder {
+        storage.wait_error(txn, h);
+        return PgError::new(WAIT_SQLSTATE, "unique key held by another transaction");
+    }
+    if i.more.as_deref().is_some_and(|m| m.excludes()) {
+        return crate::exclusion::violation(t, &i.name, &indexing::key_names(t, i), vals, other, false);
+    }
+    index_unique_violation(t, i, vals)
+}
+
+/// Writes of rows and their index entries, in order, that go to the storage
+/// several at a time
+struct Pen<'a> {
+    storage: &'a Storage,
+    txn: &'a Txn,
+    by: By<'a>,
+    t: &'a Table,
+    ops: Vec<WriteOp>,
+    /// which of them can fail, and what is wrong then
+    fails: Vec<(usize, Fails<'a>)>,
+    /// was each row written?
+    done: Vec<bool>,
+    /// and the last one, whose entries may still come?
+    live: bool,
+}
+
+enum Fails<'a> {
+    Row(&'a Row),
+    Entry(&'a Index, Vec<Datum>),
+}
+
+/// So many writes for one lock of the storage
+const TOGETHER: usize = 64;
+
+impl<'a> Pen<'a> {
+    fn new(storage: &'a Storage, txn: &'a Txn, by: By<'a>, t: &'a Table) -> Pen<'a> {
+        Pen { storage, txn, by, t, ops: Vec::new(), fails: Vec::new(), done: Vec::new(), live: true }
+    }
+
+    /// Nothing is written out of order: whatever fails while writes are
+    /// prepared comes after the errors of those before it
+    fn first<T>(&mut self, r: PgResult<T>) -> PgResult<T> {
+        if r.is_err() {
+            self.flush()?;
+        }
+        r
+    }
+
+    fn put(&mut self, op: WriteOp) -> PgResult<()> {
+        self.ops.push(op);
+        if self.ops.len() >= TOGETHER { self.flush() } else { Ok(()) }
+    }
+
+    fn flush(&mut self) -> PgResult<()> {
+        if self.ops.is_empty() {
+            return Ok(());
+        }
+        let rows: Vec<bool> = self.ops.iter().map(|o| !o.entry).collect();
+        let fails = std::mem::take(&mut self.fails);
+        let out = self.storage.write_all(self.txn, &mut self.live, self.ops.drain(..))?;
+        for (i, o) in out.into_iter().enumerate() {
+            let why = || fails.iter().find(|f| f.0 == i).map(|f| &f.1);
+            match o {
+                Outcome::Is(w) => {
+                    if rows[i] {
+                        self.done.push(w == Write::Done);
+                    }
+                    if w == Write::Duplicate
+                        && let Some(Fails::Row(row)) = why()
+                        && let Some(u) = self.t.unique.iter().find(|u| u.primary)
+                    {
+                        return Err(unique_violation(self.t, u, row));
+                    }
+                }
+                Outcome::Other(k, holder) => {
+                    let Some(Fails::Entry(i, vals)) = why() else { unreachable!("only they have a range") };
+                    return Err(taken(self.storage, self.txn, self.t, i, vals, &k, holder));
+                }
+                Outcome::Skipped => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// insert_row()
+    fn insert(&mut self, key: &[Datum], row: &'a Row) -> PgResult<()> {
+        let u = self.t.unique.iter().find(|u| u.primary);
+        if u.is_some_and(|u| u.more.is_some()) {
+            self.flush()?;
+            insert_row(self.storage, self.txn, self.t, key, row)?;
+            self.done.push(true);
+            self.live = true;
+            return Ok(());
+        }
+        if u.is_some() {
+            self.fails.push((self.ops.len(), Fails::Row(row)));
+        }
+        self.put(WriteOp { tree: self.t.oid, key: key.to_vec(), mode: WriteMode::Insert, row: Some(row.clone()), large: Some(self.t.rules()), unless: None, entry: false, stops: u.is_some() })
+    }
+
+    /// An UPDATE or a DELETE of a row
+    fn change(&mut self, key: &[Datum], mode: WriteMode, row: Option<&Row>) -> PgResult<()> {
+        let large = Some(row.and_then(|_| self.t.rules()));
+        self.put(WriteOp { tree: self.t.oid, key: key.to_vec(), mode, row: row.cloned(), large, unless: None, entry: false, stops: false })
+    }
+
+    /// Of the last row: an entry without a check, or one that goes
+    fn entry(&mut self, i: &Index, entry: Vec<Datum>, included: Option<Row>) -> PgResult<()> {
+        let (mode, large) = if included.is_some() { (WriteMode::Insert, None) } else { (WriteMode::Delete, Some(None)) };
+        self.put(WriteOp { tree: i.oid, key: entry, mode, row: included, large, unless: None, entry: true, stops: false })
+    }
+
+    /// add_entry()
+    fn add_entry(&mut self, i: &'a Index, key: &[Datum], vals: Vec<Datum>, row: &Row) -> PgResult<()> {
+        let (t, by) = (self.t, self.by);
+        if i.method() == crate::brin::BRIN {
+            // (looks at the table)
+            self.flush()?;
+            return add_entry(self.storage, self.txn, by, t, i, key, vals, row);
+        }
+        if i.method() == crate::opclasscmds::GIN {
+            let all = gin_entries(by, t, i, &vals, key);
+            return self.first(all)?.into_iter().try_for_each(|e| self.entry(i, e, Some(vec![])));
+        }
+        let e = new_entry(t, i, key, &vals, row);
+        let (entry, included, unless) = self.first(e)?;
+        if unless.is_none() {
+            return self.entry(i, entry, Some(included));
+        }
+        self.fails.push((self.ops.len(), Fails::Entry(i, vals)));
+        self.put(WriteOp { tree: i.oid, key: entry, mode: WriteMode::Insert, row: Some(included), large: None, unless, entry: true, stops: true })
+    }
+
+    /// add_index_entries()
+    fn add_entries(&mut self, key: &[Datum], row: &'a Row) -> PgResult<()> {
+        let t = self.t;
+        for i in &t.indexes {
+            let vals = indexing::values(self.storage, self.txn, self.by, t, i, row);
+            if let Some(vals) = self.first(vals)? {
+                self.add_entry(i, key, vals, row)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// remove_index_entries()
+    fn remove_entries(&mut self, key: &[Datum], row: &Row) -> PgResult<()> {
+        let t = self.t;
+        for i in t.indexes.iter().filter(|i| i.method() != crate::brin::BRIN) {
+            let vals = indexing::values(self.storage, self.txn, self.by, t, i, row);
+            let Some(vals) = self.first(vals)? else { continue };
+            if i.method() == crate::opclasscmds::GIN {
+                let all = gin_entries(self.by, t, i, &vals, key);
+                self.first(all)?.into_iter().try_for_each(|e| self.entry(i, e, None))?;
+            } else {
+                self.entry(i, index_entry(i, vals, key), None)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Everything is written. Which rows were there?
+    fn end(&mut self) -> PgResult<Vec<bool>> {
+        self.flush()?;
+        // (entries that come now belong to rows that are there)
+        self.live = true;
+        Ok(std::mem::take(&mut self.done))
+    }
 }
 
 /// Write a new row into the table's tree, which is the index of its primary
@@ -7415,12 +7588,14 @@ pub(crate) fn fill_row(cat: &Catalog, info: &SessionInfo, t: &Table, items: &[In
 /// ExecInsert()'s writes
 pub(crate) fn write_insert(storage: &Storage, txn: &Txn, by: By, t: &Table, new_rows: &[Row]) -> PgResult<()> {
     check_secondary_unique(storage, txn, t, &BTreeSet::new(), new_rows)?;
+    let mut pen = Pen::new(storage, txn, by, t);
     for row in new_rows {
         let key = tree_key(storage, t, row);
-        insert_row(storage, txn, t, &key, row)?;
-        crate::stats::count(t.oid, |c| c.inserted += 1);
-        add_index_entries(storage, txn, by, t, &key, row)?;
+        pen.insert(&key, row)?;
+        pen.add_entries(&key, row)?;
     }
+    let n = pen.end()?.len();
+    crate::stats::count(t.oid, |c| c.inserted += n as i64);
     Ok(())
 }
 
@@ -8086,53 +8261,55 @@ pub(crate) fn write_update(storage: &Storage, txn: &Txn, by: By, t: &Table, chan
     // afterwards, so the result only has to be unique as a whole.
     // Index entries follow the same two phases: all old entries go first,
     // then the new ones are added (with uniqueness checks).
+    let mut pen = Pen::new(storage, txn, by, t);
     let mut moved = Vec::new();
     let mut in_place = Vec::new();
-    let mut done: Vec<(Row, Row)> = Vec::new();
-    for (key, old, row) in changes {
-        let before = done.len();
+    for (n, (key, old, row)) in changes.iter().enumerate() {
         let new_key = match t.pk_columns() {
             Some(cols) => cols.iter().map(|&i| row[i].clone()).collect::<Vec<_>>(),
             None => key.clone(),
         };
         if KeyVec(new_key.clone()) == KeyVec(key.clone()) {
-            if storage.write_row(txn, t.oid, key.clone(), WriteMode::Update, row.clone(), t.rules())? == Write::Done {
-                done.push((old.clone(), row.clone()));
-                for (k, (before, after)) in changed_indexes(storage, txn, by, t, old, row)? {
-                    let i = &t.indexes[k];
-                    if i.method() == crate::opclasscmds::GIN {
-                        // (only the keys that go, and those that come)
-                        let all = |v: Option<Vec<Datum>>| v.map_or(Ok(vec![]), |v| gin_entries(by, t, i, &v, key));
-                        let (before, after) = (all(before)?, all(after)?);
-                        for e in crate::gin::without(&before, &after) {
-                            storage.write(txn, i.oid, e.clone(), WriteMode::Delete, None)?;
-                        }
-                        for e in crate::gin::without(&after, &before) {
-                            storage.write_entry(txn, i.oid, e.clone(), vec![])?;
-                        }
-                        continue;
+            pen.change(key, WriteMode::Update, Some(row))?;
+            let changed = changed_indexes(storage, txn, by, t, old, row);
+            for (k, (before, after)) in pen.first(changed)? {
+                let i = &t.indexes[k];
+                if i.method() == crate::opclasscmds::GIN {
+                    // (only the keys that go, and those that come)
+                    let all = |v: Option<Vec<Datum>>| v.map_or(Ok(vec![]), |v| gin_entries(by, t, i, &v, key));
+                    let both = all(before).and_then(|b| Ok((b, all(after)?)));
+                    let (before, after) = pen.first(both)?;
+                    for e in crate::gin::without(&before, &after) {
+                        pen.entry(i, e.clone(), None)?;
                     }
-                    if let Some(vals) = before.filter(|_| i.method() != crate::brin::BRIN) {
-                        storage.write(txn, t.indexes[k].oid, index_entry(&t.indexes[k], vals, key), WriteMode::Delete, None)?;
+                    for e in crate::gin::without(&after, &before) {
+                        pen.entry(i, e.clone(), Some(vec![]))?;
                     }
-                    in_place.extend(after.map(|vals| (key, k, vals, row)));
+                    continue;
                 }
+                if let Some(vals) = before.filter(|_| i.method() != crate::brin::BRIN) {
+                    pen.entry(i, index_entry(i, vals, key), None)?;
+                }
+                in_place.extend(after.map(|vals| (n, k, vals)));
             }
-        } else if storage.write(txn, t.oid, key.clone(), WriteMode::Move, None)? == Write::Done {
-            remove_index_entries(storage, txn, by, t, key, old)?;
-            moved.push((new_key, row.clone()));
-            done.push((old.clone(), row.clone()));
+        } else {
+            pen.change(key, WriteMode::Move, None)?;
+            pen.remove_entries(key, old)?;
+            moved.push((n, new_key));
         }
-        written.push(done.len() > before);
     }
+    let there = pen.end()?;
     // (row by row, or index by index within one)
-    for (key, k, vals, row) in in_place {
-        add_entry(storage, txn, by, t, &t.indexes[k], key, vals, row)?;
+    for (n, k, vals) in in_place.into_iter().filter(|x| there[x.0]) {
+        pen.add_entry(&t.indexes[k], &changes[n].0, vals, &changes[n].2)?;
     }
-    for (key, row) in moved {
-        insert_row(storage, txn, t, &key, &row)?;
-        add_index_entries(storage, txn, by, t, &key, &row)?;
+    for (n, key) in moved.iter().filter(|x| there[x.0]) {
+        pen.insert(key, &changes[*n].2)?;
+        pen.add_entries(key, &changes[*n].2)?;
     }
+    pen.end()?;
+    let done: Vec<(Row, Row)> = changes.iter().zip(&there).filter(|x| *x.1).map(|((_, old, new), _)| (old.clone(), new.clone())).collect();
+    written.extend(there);
     crate::stats::count(t.oid, |c| c.updated += done.len() as i64);
     Ok(done)
 }
@@ -8397,11 +8574,14 @@ pub(crate) fn write_removal(storage: &Storage, txn: &Txn, by: By, t: &Table, tar
     for (k, _) in &targets {
         not_modified_by_call(storage, txn, t, k, "deleted")?;
     }
-    for (key, row) in targets {
-        let done = storage.write(txn, t.oid, key.clone(), mode, None)? == Write::Done;
-        written.push(done);
-        if done {
-            remove_index_entries(storage, txn, by, t, &key, &row)?;
+    let mut pen = Pen::new(storage, txn, by, t);
+    for (key, row) in &targets {
+        pen.change(key, mode, None)?;
+        pen.remove_entries(key, row)?;
+    }
+    for ((_, row), there) in targets.into_iter().zip(pen.end()?) {
+        written.push(there);
+        if there {
             deleted.push(row);
         }
     }
