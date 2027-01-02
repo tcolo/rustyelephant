@@ -39,6 +39,7 @@ copy cj to stdout (format csv, force_array);
 copy cj to stdout (format csv, force_array false);
 copy cj to stdout (force_array);
 copy cj from stdin (format json);
+\.
 copy cj to '/tmp/cj_out.json' (format json, force_array);
 create table cjl (l text);
 copy cjl from '/tmp/cj_out.json' (format csv, delimiter e'\x01', quote e'\x02');

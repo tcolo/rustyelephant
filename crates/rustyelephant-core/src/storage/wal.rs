@@ -3,8 +3,10 @@
 //! Records are framed as [len u32][crc32c u32][payload]. A transaction's
 //! row changes are written as one group together with its commit record
 //! and synced before the commit is acknowledged, so the log only ever
-//! contains committed work, in commit (CSN) order. A torn tail fails the
-//! CRC check and is ignored during recovery.
+//! contains committed work, in commit (CSN) order. That of a very large
+//! transaction is split: parts, directly followed by the commit record with
+//! the rest. A torn tail fails the CRC check and is ignored during recovery,
+//! as are parts without their commit.
 //!
 //! Portions Copyright (c) 2021-2026, Oriole DB Inc.
 //! Portions Copyright (c) 2025-2026, Supabase Inc.
@@ -13,8 +15,11 @@ use super::btree::{Oxid, TreeId};
 use super::codec::{self, Key, Reader};
 use crate::catalog::Row;
 use crate::error::{PgError, PgResult};
+use crate::spill::Scratch;
+use std::borrow::Cow;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
@@ -30,6 +35,8 @@ pub enum WalOp {
 #[derive(Debug, Clone, PartialEq)]
 pub enum WalRecord {
     Commit { oxid: Oxid, csn: u64, ops: Vec<WalOp> },
+    /// what comes first of a commit that is too large for one record
+    Part { oxid: Oxid, ops: Vec<WalOp> },
     /// non-transactional sequence advance (like nextval())
     Seq { tree: TreeId, col: u16, value: i64 },
     /// OID counter advance
@@ -42,6 +49,7 @@ const R_COMMIT: u8 = 1;
 const R_SEQ: u8 = 2;
 const R_OID: u8 = 3;
 const R_SEQSET: u8 = 4;
+const R_PART: u8 = 5;
 const OP_PUT: u8 = 1;
 const OP_DELETE: u8 = 2;
 const OP_CREATE: u8 = 3;
@@ -73,27 +81,53 @@ fn encode_put(p: &mut Vec<u8>, tree: TreeId, key: &Key, row: &Row) {
     codec::encode_row(p, row);
 }
 
-/// What a transaction has done so far, as its commit record will have it
+/// What a transaction has done so far, as its commit record will have it.
+/// What is above a limit goes to a temporary file, the oldest first
 #[derive(Debug, Default)]
 pub struct OpLog {
-    /// the tree of each, if it changed a row, and where it ends: in which
-    /// piece, and there
-    ops: Vec<(Option<TreeId>, u32, u32)>,
-    pieces: Vec<Vec<u8>>,
+    pieces: Vec<Piece>,
+    /// operations in all of them
+    len: usize,
+    file: Option<Scratch>,
+    /// so many of the pieces are there, and where they end
+    filed: usize,
+    end: u64,
+}
+
+#[derive(Debug, Default)]
+struct Piece {
+    /// so many operations come before it
+    first: usize,
+    /// so many it has
+    n: usize,
+    /// the tree of each, if it changed a row, and where it ends
+    ops: Vec<(Option<TreeId>, u32)>,
+    data: Vec<u8>,
+    /// once it is in the file: where, how long the data are (the ends and
+    /// the trees follow), and which trees it has
+    at: u64,
+    size: u32,
+    trees: Vec<TreeId>,
 }
 
 const PIECE: usize = 1 << 16;
+/// So much of it may be in memory
+const IN_MEMORY: usize = 16 << 20;
+/// The largest record of a commit. More than that are several: parts, and
+/// then the commit
+const RECORD: usize = 32 << 20;
 
 impl OpLog {
     fn add(&mut self, tree: Option<TreeId>, f: impl FnOnce(&mut Vec<u8>)) {
         // (a large piece grows no more: that would copy it)
-        if self.pieces.last().is_none_or(|p| p.len() > PIECE / 4 * 3) {
-            self.pieces.push(Vec::with_capacity(if self.pieces.is_empty() { 0 } else { PIECE }));
+        if self.pieces.len() == self.filed || self.pieces.last().is_none_or(|p| p.data.len() > PIECE / 4 * 3) {
+            self.pieces.push(Piece { first: self.len, data: Vec::with_capacity(if self.pieces.is_empty() { 0 } else { PIECE }), ..Default::default() });
         }
         let p = self.pieces.last_mut().expect("just made");
-        f(p);
-        let end = p.len() as u32;
-        self.ops.push((tree, self.pieces.len() as u32 - 1, end));
+        f(&mut p.data);
+        p.ops.push((tree, p.data.len() as u32));
+        p.n += 1;
+        self.len += 1;
     }
 
     pub fn put(&mut self, tree: TreeId, key: &Key, row: &Row) {
@@ -106,27 +140,114 @@ impl OpLog {
     }
 
     pub fn len(&self) -> usize {
-        self.ops.len()
+        self.len
     }
 
     pub fn is_empty(&self) -> bool {
-        self.ops.is_empty()
+        self.len == 0
     }
 
-    pub fn truncate(&mut self, n: usize) {
-        self.ops.truncate(n);
-        match self.ops.last() {
-            Some(&(_, piece, end)) => {
-                self.pieces.truncate(piece as usize + 1);
-                self.pieces[piece as usize].truncate(end as usize);
-            }
-            None => self.pieces.clear(),
+    /// Write to the file what does not need to be in memory
+    pub fn spill(&mut self) -> PgResult<()> {
+        self.spill_to(IN_MEMORY)
+    }
+
+    fn spill_to(&mut self, most: usize) -> PgResult<()> {
+        if (self.pieces.len() - self.filed) * PIECE <= most {
+            return Ok(());
         }
+        if self.file.is_none() {
+            self.file = Some(Scratch::create()?);
+        }
+        let file = self.file.as_ref().expect("just made");
+        let last = self.pieces.len() - 1;
+        for p in &mut self.pieces[self.filed..last] {
+            let size = p.data.len() as u32;
+            for (tree, end) in &p.ops {
+                codec::put_u32(&mut p.data, *end);
+                p.data.push(tree.is_some() as u8);
+                codec::put_u32(&mut p.data, tree.unwrap_or(0));
+            }
+            if let Err(e) = file.write_at(&p.data, self.end) {
+                p.data.truncate(size as usize);
+                return Err(e);
+            }
+            p.at = self.end;
+            p.size = size;
+            self.end += p.data.len() as u64;
+            p.trees = p.ops.iter().filter_map(|o| o.0).collect();
+            p.trees.sort_unstable();
+            p.trees.dedup();
+            p.trees.shrink_to_fit();
+            (p.data, p.ops) = (vec![], vec![]);
+            self.filed += 1;
+        }
+        Ok(())
+    }
+
+    /// Of a piece in the file: its operations
+    fn read_ops(&self, p: &Piece) -> PgResult<Vec<(Option<TreeId>, u32)>> {
+        let mut b = vec![0; p.n * 9];
+        self.file.as_ref().expect("a piece is there").read_at(&mut b, p.at + p.size as u64)?;
+        let mut r = Reader::new(&b);
+        let op = |r: &mut Reader| {
+            let (end, some, tree) = (r.u32()?, r.u8()?, r.u32()?);
+            Some(((some != 0).then_some(tree), end))
+        };
+        Ok((0..p.n).filter_map(|_| op(&mut r)).collect())
+    }
+
+    fn read_data(&self, p: &Piece) -> PgResult<Vec<u8>> {
+        let mut b = vec![0; p.size as usize];
+        self.file.as_ref().expect("a piece is there").read_at(&mut b, p.at)?;
+        Ok(b)
+    }
+
+    /// Only the first `n` stay
+    pub fn truncate(&mut self, n: usize) -> PgResult<()> {
+        while self.pieces.last().is_some_and(|p| p.first >= n) {
+            let p = self.pieces.pop().expect("seen");
+            if self.filed > self.pieces.len() {
+                self.filed = self.pieces.len();
+                self.end = p.at;
+            }
+        }
+        self.len = self.len.min(n);
+        let Some(p) = self.pieces.last() else {
+            // (and with it the file)
+            *self = OpLog::default();
+            return Ok(());
+        };
+        if p.first + p.n <= n {
+            return Ok(());
+        }
+        if self.filed == self.pieces.len() {
+            let (data, ops) = (self.read_data(p)?, self.read_ops(p)?);
+            self.filed -= 1;
+            let p = self.pieces.last_mut().expect("seen");
+            self.end = p.at;
+            (p.data, p.ops, p.trees) = (data, ops, vec![]);
+        }
+        let p = self.pieces.last_mut().expect("seen");
+        p.n = n - p.first;
+        p.ops.truncate(p.n);
+        p.data.truncate(p.ops.last().map_or(0, |o| o.1 as usize));
+        Ok(())
     }
 
     /// The trees in which rows were changed, from the `since`-th change on
-    pub fn trees(&self, since: usize) -> impl Iterator<Item = TreeId> {
-        self.ops[since..].iter().filter_map(|o| o.0)
+    pub fn trees(&self, since: usize) -> PgResult<BTreeSet<TreeId>> {
+        let mut out = BTreeSet::new();
+        let from = self.pieces.partition_point(|p| p.first + p.n <= since);
+        for (i, p) in self.pieces.iter().enumerate().skip(from) {
+            let skip = since.saturating_sub(p.first);
+            match i < self.filed {
+                true if skip == 0 => out.extend(p.trees.iter().copied()),
+                true => out.extend(self.read_ops(p)?[skip..].iter().filter_map(|o| o.0)),
+                false => out.extend(p.ops[skip..].iter().filter_map(|o| o.0)),
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -145,6 +266,12 @@ pub fn encode(rec: &WalRecord) -> Vec<u8> {
             p.push(R_COMMIT);
             codec::put_u64(&mut p, *oxid);
             codec::put_u64(&mut p, *csn);
+            codec::put_u32(&mut p, ops.len() as u32);
+            ops.iter().for_each(|op| encode_op(&mut p, op));
+        }
+        WalRecord::Part { oxid, ops } => {
+            p.push(R_PART);
+            codec::put_u64(&mut p, *oxid);
             codec::put_u32(&mut p, ops.len() as u32);
             ops.iter().for_each(|op| encode_op(&mut p, op));
         }
@@ -177,9 +304,9 @@ pub fn encode(rec: &WalRecord) -> Vec<u8> {
 fn decode_payload(p: &[u8]) -> Option<WalRecord> {
     let mut r = Reader::new(p);
     let rec = match r.u8()? {
-        R_COMMIT => {
+        kind @ (R_COMMIT | R_PART) => {
             let oxid = r.u64()?;
-            let csn = r.u64()?;
+            let csn = if kind == R_COMMIT { r.u64()? } else { 0 };
             let n = r.u32()? as usize;
             let mut ops = Vec::with_capacity(n.min(1 << 16));
             for _ in 0..n {
@@ -191,7 +318,7 @@ fn decode_payload(p: &[u8]) -> Option<WalRecord> {
                     _ => return None,
                 });
             }
-            WalRecord::Commit { oxid, csn, ops }
+            if kind == R_COMMIT { WalRecord::Commit { oxid, csn, ops } } else { WalRecord::Part { oxid, ops } }
         }
         R_SEQ => WalRecord::Seq { tree: r.u32()?, col: r.u16()?, value: r.u64()? as i64 },
         R_OID => WalRecord::Oid { next: r.u32()? },
@@ -204,35 +331,76 @@ fn decode_payload(p: &[u8]) -> Option<WalRecord> {
     Some(rec)
 }
 
-/// Read every valid record; returns them with the end offset of the last one.
+/// Goes through the records of a file
+pub struct WalReader {
+    file: Option<BufReader<File>>,
+    /// where the next record starts, and the file ends
+    pos: u64,
+    size: u64,
+}
+
+impl WalReader {
+    pub fn open(path: &Path) -> PgResult<WalReader> {
+        match File::open(path) {
+            Ok(f) => {
+                let size = f.metadata().map_err(io_err)?.len();
+                Ok(WalReader { file: Some(BufReader::with_capacity(1 << 20, f)), pos: 0, size })
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(WalReader { file: None, pos: 0, size: 0 }),
+            Err(e) => Err(io_err(e)),
+        }
+    }
+
+    /// The next record as it is. None: there is no whole one any more
+    fn payload(&mut self) -> PgResult<Option<Vec<u8>>> {
+        let Some(f) = self.file.as_mut().filter(|_| self.pos + 8 <= self.size) else { return Ok(None) };
+        let mut head = [0; 8];
+        f.read_exact(&mut head).map_err(io_err)?;
+        let [len, crc] = [0, 4].map(|i| u32::from_le_bytes(head[i..i + 4].try_into().expect("4 bytes")));
+        if self.pos + 8 + len as u64 > self.size {
+            return Ok(None);
+        }
+        let mut p = vec![0; len as usize];
+        f.read_exact(&mut p).map_err(io_err)?;
+        if codec::crc32c(&p) != crc {
+            return Ok(None);
+        }
+        self.pos += 8 + len as u64;
+        Ok(Some(p))
+    }
+}
+
+/// Where the valid records of a file end, without parts whose commit is not
+/// there
+pub fn valid_end(path: &Path) -> PgResult<u64> {
+    let (mut r, mut end) = (WalReader::open(path)?, 0);
+    while let Some(p) = r.payload()? {
+        if p.first() != Some(&R_PART) {
+            end = r.pos;
+        }
+    }
+    Ok(end)
+}
+
+/// Read the records up to valid_end(), one after the other
+pub fn replay(path: &Path, end: u64, f: &mut dyn FnMut(WalRecord) -> PgResult<()>) -> PgResult<()> {
+    let mut r = WalReader::open(path)?;
+    while r.pos < end {
+        let at = r.pos;
+        let rec = r.payload()?.and_then(|p| decode_payload(&p));
+        f(rec.ok_or_else(|| PgError::new("XX001", format!("invalid record at {at} in {}", path.display())))?)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 pub fn read_all(path: &Path) -> PgResult<(Vec<WalRecord>, u64)> {
-    let mut data = Vec::new();
-    match File::open(path) {
-        Ok(mut f) => {
-            f.read_to_end(&mut data).map_err(io_err)?;
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((vec![], 0)),
-        Err(e) => return Err(io_err(e)),
-    }
-    let mut recs = Vec::new();
-    let mut pos = 0usize;
-    while pos + 8 <= data.len() {
-        let len = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
-        let crc = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap());
-        if pos + 8 + len > data.len() {
-            break;
-        }
-        let payload = &data[pos + 8..pos + 8 + len];
-        if codec::crc32c(payload) != crc {
-            break;
-        }
-        match decode_payload(payload) {
-            Some(r) => recs.push(r),
-            None => break,
-        }
-        pos += 8 + len;
-    }
-    Ok((recs, pos as u64))
+    let (end, mut all) = (valid_end(path)?, vec![]);
+    replay(path, end, &mut |r| {
+        all.push(r);
+        Ok(())
+    })?;
+    Ok((all, end))
 }
 
 fn io_err(e: std::io::Error) -> PgError {
@@ -342,38 +510,58 @@ impl WalWriter {
         self.pending.extend_from_slice(&b);
     }
 
-    /// A commit record, written at once, but not synced; if that fails,
-    /// nothing of it is left
+    /// A commit record, and its parts before it, written at once, but not
+    /// synced; if that fails, nothing of it is left
     pub fn commit(&mut self, oxid: Oxid, csn: u64, ops: &OpLog) -> PgResult<()> {
         self.flush(false)?;
-        let mut p = vec![0; 8];
-        p.push(R_COMMIT);
-        codec::put_u64(&mut p, oxid);
-        codec::put_u64(&mut p, csn);
-        codec::put_u32(&mut p, ops.len() as u32);
-        let len = p.len() - 8 + ops.pieces.iter().map(Vec::len).sum::<usize>();
-        let n = u32::try_from(len).map_err(|_| PgError::new("54000", "the changes of the transaction are too large for one log record").with_detail("Up to 4 GB are possible."))?;
-        let crc = !ops.pieces.iter().fold(codec::crc32c_more(!0, &p[8..]), |crc, x| codec::crc32c_more(crc, x));
-        p[..4].copy_from_slice(&n.to_le_bytes());
-        p[4..8].copy_from_slice(&crc.to_le_bytes());
-        let mut write = || {
+        let before = self.size;
+        self.commit_in(oxid, csn, ops, RECORD).inspect_err(|_| {
+            self.size = before;
+            let _ = self.file.set_len(before);
+            let _ = (&*self.file).seek(SeekFrom::Start(before));
+        })
+    }
+
+    fn commit_in(&mut self, oxid: Oxid, csn: u64, ops: &OpLog, most: usize) -> PgResult<()> {
+        let size = |i: usize| if i < ops.filed { ops.pieces[i].size as usize } else { ops.pieces[i].data.len() };
+        let mut from = 0;
+        loop {
+            // (a single piece can be larger: a row is)
+            let (mut to, mut len) = (from, 0);
+            while to < ops.pieces.len() && (to == from || len + size(to) <= most) {
+                len += size(to);
+                to += 1;
+            }
+            let last = to == ops.pieces.len();
+            let mut p = vec![0; 8];
+            p.push(if last { R_COMMIT } else { R_PART });
+            codec::put_u64(&mut p, oxid);
+            if last {
+                codec::put_u64(&mut p, csn);
+            }
+            codec::put_u32(&mut p, ops.pieces[from..to].iter().map(|x| x.n as u32).sum());
+            let len = p.len() - 8 + len;
+            let n = u32::try_from(len).map_err(|_| PgError::new("54000", "a change is too large for a log record"))?;
+            let data = (from..to).map(|i| Ok(if i < ops.filed { Cow::Owned(ops.read_data(&ops.pieces[i])?) } else { Cow::Borrowed(&ops.pieces[i].data[..]) })).collect::<PgResult<Vec<Cow<[u8]>>>>()?;
+            let crc = !data.iter().fold(codec::crc32c_more(!0, &p[8..]), |crc, x| codec::crc32c_more(crc, x));
+            p[..4].copy_from_slice(&n.to_le_bytes());
+            p[4..8].copy_from_slice(&crc.to_le_bytes());
             // (one write for a small one)
-            match &ops.pieces[..] {
+            match &data[..] {
                 [x] => {
                     p.extend_from_slice(x);
                     (&*self.file).write_all(&p)
                 }
-                many => std::iter::once(&p).chain(many).try_for_each(|x| (&*self.file).write_all(x)),
+                many => std::iter::once(&p[..]).chain(many.iter().map(|x| &x[..])).try_for_each(|x| (&*self.file).write_all(x)),
             }
-        };
-        if let Err(e) = write() {
-            let _ = self.file.set_len(self.size);
-            let _ = (&*self.file).seek(SeekFrom::Start(self.size));
-            return Err(io_err(e));
+            .map_err(io_err)?;
+            note(len + 8);
+            self.size += len as u64 + 8;
+            if last {
+                return Ok(());
+            }
+            from = to;
         }
-        note(len + 8);
-        self.size += len as u64 + 8;
-        Ok(())
     }
 
     /// Write buffered records; with `durable` also fdatasync.
@@ -409,8 +597,8 @@ mod tests {
             for i in 0..n * 2 {
                 log.put(8, &vec![Datum::Int4(i)], &vec![Datum::Null]);
             }
-            log.truncate(ops.len());
-            assert_eq!(log.trees(0).count(), n as usize);
+            log.truncate(ops.len()).unwrap();
+            assert_eq!(log.trees(0).unwrap(), BTreeSet::from([7]));
             w.commit(n as u64, 5, &log).unwrap();
             all.push(WalRecord::Commit { oxid: n as u64, csn: 5, ops });
             w.append(&WalRecord::Oid { next: 1 });
@@ -418,6 +606,47 @@ mod tests {
         }
         w.flush(false).unwrap();
         assert_eq!(read_all(&path).unwrap(), (all, w.size));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// the same operations, whether they were in a file meanwhile or not,
+    /// and whatever was taken back
+    #[test]
+    fn spilled_operations() {
+        let path = std::env::temp_dir().join(format!("re-wal-spilled-{}", std::process::id()));
+        let op = |i: usize| match i % 9 {
+            0 => WalOp::Delete { tree: 5, key: vec![Datum::Int4(i as i32)] },
+            1 if i % 1000 == 1 => WalOp::CreateTree { tree: i as u32 },
+            _ => WalOp::Put { tree: 6 + (i / 40000) as u32, key: vec![Datum::Int4(i as i32)], row: vec![Datum::Text("r".repeat(i % 90))] },
+        };
+        let (mut log, mut all) = (OpLog::default(), vec![]);
+        for (to, back) in [(50000, 49999), (90000, 60001), (60001, 30000), (70000, 0), (100000, 99990), (120000, 120000)] {
+            for i in all.len()..to {
+                log.push(op(i));
+                all.push(op(i));
+                log.spill_to(PIECE * 4).unwrap();
+            }
+            assert!(log.filed > 10 || to < 70000);
+            for since in [0, 1, 777, all.len() / 2, all.len() - 1, all.len()] {
+                let want: BTreeSet<TreeId> = all[since..].iter().filter_map(|o| if let WalOp::Put { tree, .. } | WalOp::Delete { tree, .. } = o { Some(*tree) } else { None }).collect();
+                assert_eq!(log.trees(since).unwrap(), want);
+            }
+            log.truncate(back).unwrap();
+            all.truncate(back);
+            assert_eq!(log.len(), back);
+        }
+        let mut w = WalWriter::open(&path, 0, 0).unwrap();
+        w.append(&WalRecord::Oid { next: 3 });
+        w.flush(false).unwrap();
+        w.commit_in(8, 9, &log, 1 << 20).unwrap();
+        let (recs, end) = read_all(&path).unwrap();
+        assert_eq!(end, w.size);
+        assert!(recs.len() > 4 && matches!(recs.last(), Some(WalRecord::Commit { oxid: 8, csn: 9, .. })));
+        let back: Vec<WalOp> = recs.into_iter().flat_map(|r| if let WalRecord::Commit { ops, .. } | WalRecord::Part { ops, .. } = r { ops } else { vec![] }).collect();
+        assert!(back == all);
+        // parts without the commit are nothing
+        OpenOptions::new().write(true).open(&path).unwrap().set_len(end - 1).unwrap();
+        assert_eq!(read_all(&path).unwrap().0, vec![WalRecord::Oid { next: 3 }]);
         std::fs::remove_file(&path).unwrap();
     }
 

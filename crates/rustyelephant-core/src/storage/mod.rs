@@ -15,7 +15,9 @@
 //!
 //! Differences from OrioleDB, for now: one engine-wide lock instead of
 //! lock-free page reads; checkpoint images contain committed versions only,
-//! so the undo log never needs to be persisted.
+//! so the undo log never needs to outlive the server. What does not fit into
+//! memory of a transaction goes to temporary files: old versions ([`undo`]),
+//! pages with changes ([`Btrees::sweep`]), and its log ([`wal::OpLog`]).
 //!
 //! Large values are in trees of their own ([`toast`]).
 //!
@@ -28,6 +30,7 @@ pub mod locks;
 pub mod predicate;
 mod pglz;
 pub mod toast;
+mod undo;
 pub mod wal;
 
 use std::sync::Arc;
@@ -43,6 +46,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::borrow::Cow;
+use undo::{Runs, Undo, UndoRec};
 use wal::{OpLog, Synced, WalOp, WalRecord, WalWriter};
 
 /// Tree holding the system catalog (table definitions).
@@ -71,32 +76,6 @@ enum XState {
     InProgress,
     Committed(Csn),
     Aborted,
-}
-
-#[derive(Debug, Clone)]
-struct UndoRec {
-    /// transaction that replaced the version stored here
-    writer: Oxid,
-    /// previous version; None = the key did not exist
-    prev: Option<(TupleHdr, Row, u32)>,
-    /// the row was deleted here to go on under another key
-    moved: bool,
-}
-
-struct Undo {
-    base: UndoLoc,
-    recs: VecDeque<UndoRec>,
-}
-
-impl Undo {
-    fn push(&mut self, r: UndoRec) -> UndoLoc {
-        let loc = self.base + self.recs.len() as u64;
-        self.recs.push_back(r);
-        loc
-    }
-    fn get(&self, loc: UndoLoc) -> Option<&UndoRec> {
-        if loc < self.base { None } else { self.recs.get((loc - self.base) as usize) }
-    }
 }
 
 /// A transaction. Owned by the session; passed to every storage call.
@@ -220,20 +199,10 @@ impl Txn {
     }
 }
 
-/// A row that a transaction has changed
-#[derive(Debug)]
-struct Change {
-    tree: TreeId,
-    /// it was deleted
-    deleted: bool,
-    key: Key,
-    undo: UndoLoc,
-}
-
 /// What a transaction has done so far
 #[derive(Debug, Default)]
 struct Done {
-    undo: Vec<Change>,
+    undo: Runs,
     ops: OpLog,
     created: Vec<TreeId>,
     dropped: Vec<TreeId>,
@@ -520,9 +489,8 @@ struct Inner {
     undone: BTreeSet<Oxid>,
     last_csn: Csn,
     undo: Undo,
-    /// the rows that transactions have deleted, and when they committed: as
-    /// long as a snapshot may still see them
-    deleted: VecDeque<(Csn, Vec<(TreeId, Key)>)>,
+    /// room() has not found enough: not again before there are so many pages
+    crowded: usize,
     /// rows that nobody can see any more, to be taken out of their pages
     purge: VecDeque<(TreeId, Key)>,
     /// waits-for graph for deadlock detection
@@ -691,32 +659,36 @@ impl Versions<'_> {
     /// a transaction, and where those of its changes start that it does
     /// not see
     fn read_version(&self, t: &LeafTuple, own: (Oxid, UndoLoc), snap: Csn) -> Option<Row> {
-        self.version(t, own, snap).cloned()
+        self.version(t, own, snap).map(Cow::into_owned)
     }
 
     /// HeapCheckForSerializableConflictOut(): the transactions whose versions
     /// of a tuple are passed over on the way to the one that is seen
     fn passed(&self, t: &LeafTuple, own: (Oxid, UndoLoc), snap: Csn, out: &mut BTreeSet<Oxid>) {
-        let mut hdr = &t.hdr;
-        while !self.visible(hdr, own, snap) {
+        let mut hdr = Cow::Borrowed(&t.hdr);
+        while !self.visible(&hdr, own, snap) {
             if hdr.xact != own.0 {
                 out.insert(hdr.xact);
             }
-            let Some((h, ..)) = self.undo.get(hdr.undo).and_then(|r| r.prev.as_ref()) else { return };
-            hdr = h;
+            let Some(h) = self.undo.get(hdr.undo).and_then(|r| r.prev.as_ref().map(|p| p.0.clone())) else { return };
+            hdr = Cow::Owned(h);
         }
     }
 
-    fn version<'t>(&'t self, t: &'t LeafTuple, own: (Oxid, UndoLoc), snap: Csn) -> Option<&'t Row> {
-        let (mut hdr, mut row) = (&t.hdr, &t.row);
+    fn version<'t>(&'t self, t: &'t LeafTuple, own: (Oxid, UndoLoc), snap: Csn) -> Option<Cow<'t, Row>> {
+        if self.visible(&t.hdr, own, snap) {
+            return (!t.hdr.deleted).then_some(Cow::Borrowed(&t.row));
+        }
+        let mut at = t.hdr.undo;
         loop {
-            if self.visible(hdr, own, snap) {
-                return if hdr.deleted { None } else { Some(row) };
+            let (hdr, row) = match self.undo.get(at)? {
+                Cow::Borrowed(r) => r.prev.as_ref().map(|(h, r, _)| (Cow::Borrowed(h), Cow::Borrowed(r)))?,
+                Cow::Owned(r) => r.prev.map(|(h, r, _)| (Cow::Owned(h), Cow::Owned(r)))?,
+            };
+            if self.visible(&hdr, own, snap) {
+                return (!hdr.deleted).then_some(row);
             }
-            let rec = self.undo.get(hdr.undo)?;
-            let (h, r, _) = rec.prev.as_ref()?;
-            hdr = h;
-            row = r;
+            at = hdr.undo;
         }
     }
 }
@@ -803,6 +775,7 @@ impl Inner {
     /// The same, with the columns `cols` as they are (see [`toast`])
     fn key_version(&mut self, tree: TreeId, t: &LeafTuple, own: (Oxid, UndoLoc), snap: Csn, cols: &[usize]) -> PgResult<Option<Row>> {
         let mut r = self.read_version(t, own, snap);
+        undo::check()?;
         if let Some(r) = &mut r {
             self.whole(tree, &t.key, r, Some(cols))?;
         }
@@ -814,25 +787,51 @@ impl Inner {
     }
 
     /// Release undo records and transaction-status entries no snapshot needs.
+    /// (Many rows that were deleted: purge() does the rest, step by step)
     fn trim(&mut self) {
         let h = self.horizon();
-        while let Some(front) = self.undo.recs.front() {
-            match self.xstate(front.writer) {
-                XState::Committed(c) if c <= h => {}
-                XState::Aborted => {}
-                _ => break,
-            }
-            self.undo.recs.pop_front();
-            self.undo.base += 1;
-        }
-        while let Some((_, rows)) = self.deleted.pop_front_if(|d| d.0 <= h) {
-            self.purge.extend(rows);
-        }
+        self.trim_undo(h);
         self.commits_since_prune += 1;
         if self.commits_since_prune >= 1024 {
             self.commits_since_prune = 0;
             self.xacts.retain(|_, s| !matches!(s, XState::Committed(c) if *c <= h));
         }
+    }
+
+    fn trim_undo(&mut self, horizon: Csn) {
+        while self.purge.len() < 50_000
+            && let Some(w) = self.undo.first_writer()
+            && matches!(self.xstate(w), XState::Committed(c) if c <= horizon) | (self.xstate(w) == XState::Aborted)
+        {
+            // (what cannot be read is done without)
+            self.purge.extend(self.undo.pop_front().ok().flatten());
+        }
+    }
+
+    /// Too many pages in memory, or too much undo: some goes to files. Only
+    /// while nobody has found his way to a page
+    fn room(&mut self) -> PgResult<()> {
+        if self.dir.is_none() {
+            return Ok(());
+        }
+        crate::memory::not_mine(0, || self.make_room())
+    }
+
+    fn make_room(&mut self) -> PgResult<()> {
+        self.undo.spill(self.opts.max_pages.saturating_mul(btree::BLCKSZ) / 2)?;
+        let n = self.bt.page_count();
+        if n <= self.opts.max_pages.max(self.crowded) {
+            return Ok(());
+        }
+        let step = (self.opts.max_pages / 16).max(8);
+        let want = n - self.opts.max_pages + step;
+        let horizon = self.horizon();
+        let Inner { bt, xacts, undo, .. } = &mut *self;
+        let v = Versions { xacts, undo };
+        let r = bt.sweep(want, &|t| matches!(v.xstate(t.hdr.xact), XState::Committed(c) if c <= horizon));
+        let n = self.bt.page_count();
+        self.crowded = if n > self.opts.max_pages { n + step } else { 0 };
+        r.map(|_| ())
     }
 
     /// What VACUUM does in PostgreSQL: take rows that nobody can see any more
@@ -847,9 +846,13 @@ impl Inner {
             if cleaned == pages {
                 break;
             }
+            if self.purge.is_empty() {
+                self.trim_undo(horizon);
+            }
             let Some((tree, key)) = self.purge.pop_front() else { return false };
-            // (a page that is not in memory has no such rows)
-            let Some((path, leaf)) = self.bt.find_leaf(tree, &key) else { continue };
+            let _ = self.room();
+            // (a page that is as its block has it has no such rows)
+            let Some((path, leaf)) = self.bt.changed_leaf(tree, &key) else { continue };
             // it has gone with another one of its page, or was rolled back
             if !matches!(self.bt.body(leaf), Body::Leaf(items) if items.binary_search_by(|t| codec::cmp_keys(&t.key, &key)).is_ok_and(|i| self.versions().dead(&items[i], horizon))) {
                 let _ = self.bt.merge(tree, path, leaf);
@@ -869,12 +872,16 @@ impl Inner {
         !self.purge.is_empty()
     }
 
-    fn rollback_entries(&mut self, entries: Vec<Change>) -> PgResult<()> {
-        for Change { tree, key, undo: loc, .. } in entries.into_iter().rev() {
+    fn rollback_entries(&mut self, entries: Runs) -> PgResult<()> {
+        let mut log = undo::Back::default();
+        for loc in entries.back() {
+            let rec = self.undo.back(loc, &mut log)?.expect("undo record of a running transaction");
+            let (tree, key) = (rec.tree, rec.key);
             if !self.bt.has_tree(tree) {
                 continue;
             }
-            let rec = self.undo.get(loc).cloned().expect("undo record of a running transaction");
+            // (without room, it goes on with more memory)
+            let _ = self.room();
             match rec.prev {
                 Some((hdr, row, reserve)) => {
                     // (it may have been its turn while it was hidden)
@@ -894,10 +901,10 @@ impl Inner {
         Ok(())
     }
 
-    fn commit_conflicts(&self, txn: &Txn, since: usize) -> bool {
+    fn commit_conflicts(&self, txn: &Txn, since: usize) -> PgResult<bool> {
         let changed = |t: &TreeId| self.ddl_change.get(t).is_some_and(|c| *c > txn.snapshot.get()) || self.committing.iter().any(|c| c.ddl.contains(t));
         let written = |t: &TreeId| self.last_write.get(t).is_some_and(|c| *c > txn.snapshot.get()) || self.committing.iter().any(|c| c.written.contains(t));
-        txn.done.borrow().ops.trees(since).any(|t| changed(&t)) || txn.done.borrow().ddl.iter().any(written)
+        Ok(txn.done.borrow().ops.trees(since)?.iter().any(changed) || txn.done.borrow().ddl.iter().any(written))
     }
 
     /// ProcArrayEndTransaction(): the commits up to `end` in the log are on
@@ -1133,7 +1140,7 @@ impl Inner {
                 let _ = fs::remove_file(p);
             }
         }
-        txn.done.borrow_mut().ops.truncate(0);
+        txn.done.borrow_mut().ops = OpLog::default();
         txn.done.borrow_mut().dropped.clear();
         self.xacts.insert(txn.oxid(), XState::Aborted);
         self.active.remove(&txn.oxid());
@@ -1159,8 +1166,8 @@ impl Storage {
             first_oxid: 1,
             undone: BTreeSet::new(),
             last_csn: 0,
-            undo: Undo { base: 1, recs: VecDeque::new() },
-            deleted: VecDeque::new(),
+            undo: Undo::new(),
+            crowded: 0,
             purge: VecDeque::new(),
             waits: HashMap::new(),
             owners: HashMap::new(),
@@ -1226,13 +1233,19 @@ impl Storage {
             let g = self.share();
             match f(&mut Shared(&g.bt), g.versions(), g.last_csn) {
                 Err(e) if btree::is_absent(&e) => {}
-                r => return r,
+                r => {
+                    undo::check()?;
+                    return r;
+                }
             }
         }
         let mut g = self.lock();
+        let _ = g.room();
         let last = g.last_csn;
         let (bt, v) = g.split();
-        f(bt, v, last)
+        let r = f(bt, v, last);
+        undo::check()?;
+        r
     }
 
     /// The same for what a transaction reads of a tree. `f` adds the
@@ -1248,14 +1261,19 @@ impl Storage {
         }
         // (what is read has to be noted)
         let mut g = self.lock();
+        let _ = g.room();
         there(&g.bt)?;
         let Some(id) = g.tracked(txn, tree) else {
             let (bt, v) = g.split();
-            return f(bt, v, None);
+            let r = f(bt, v, None);
+            undo::check()?;
+            return r;
         };
         let mut passed = BTreeSet::new();
         let (bt, v) = g.split();
-        let r = f(bt, v, Some(&mut passed))?;
+        let r = f(bt, v, Some(&mut passed));
+        undo::check()?;
+        let r = r?;
         g.has_read(id, tree, what(&r), passed)?;
         Ok(r)
     }
@@ -1275,7 +1293,7 @@ impl Storage {
             checkpoint: g.chkp,
             pages_in_memory: g.bt.page_count(),
             pages_loaded: g.bt.loads,
-            undo_records: g.undo.recs.len(),
+            undo_records: g.undo.len(),
             last_csn: g.last_csn,
             checkpoints: CHECKPOINTS.load(std::sync::atomic::Ordering::Relaxed),
             wal_records: wal::WRITTEN[0].load(std::sync::atomic::Ordering::Relaxed),
@@ -1464,7 +1482,7 @@ impl Storage {
     /// state before it (CommandCounterIncrement() comes after it)
     pub fn hide_changes(&self, txn: &Txn) {
         let undo = &self.lock().undo;
-        txn.hide.set(undo.base + undo.recs.len() as u64);
+        txn.hide.set(undo.end());
     }
 
     /// The running statement does not see what it writes from here on.
@@ -1472,7 +1490,7 @@ impl Storage {
     pub fn hide_from_here(&self, txn: &Txn) -> u64 {
         let undo = &self.lock().undo;
         let before = txn.hide.get();
-        txn.hide.set(before.min(undo.base + undo.recs.len() as u64));
+        txn.hide.set(before.min(undo.end()));
         before
     }
 
@@ -1510,7 +1528,7 @@ impl Storage {
     /// returns is for [`Storage::leave_statement`]
     pub fn enter_statement(&self, txn: &Txn) -> Caller {
         let g = self.share();
-        let head = g.undo.base + g.undo.recs.len() as u64;
+        let head = g.undo.end();
         let caller = Caller { from: head, hide: txn.hide.get(), started: txn.started.get(), changes: txn.done.borrow().undo.len() };
         txn.started.set(head);
         txn.hide.set(UndoLoc::MAX);
@@ -1522,7 +1540,7 @@ impl Storage {
     /// (CommandCounterIncrement)
     pub fn next_statement(&self, txn: &Txn) {
         let g = self.share();
-        txn.started.set(g.undo.base + g.undo.recs.len() as u64);
+        txn.started.set(g.undo.end());
         txn.hide.set(UndoLoc::MAX);
     }
 
@@ -1537,7 +1555,7 @@ impl Storage {
         let wrote = txn.done.borrow().undo.len() != c.changes;
         if wrote {
             let g = self.share();
-            txn.called.borrow_mut().push((c.from, g.undo.base + g.undo.recs.len() as u64));
+            txn.called.borrow_mut().push((c.from, g.undo.end()));
         }
         txn.started.set(c.started);
         txn.hide.set(if wrote { c.hide.min(c.started) } else { c.hide });
@@ -1591,14 +1609,14 @@ impl Storage {
                 let _ = fs::remove_file(p);
             }
         }
-        txn.done.borrow_mut().ops.truncate(m.ops);
+        txn.done.borrow_mut().ops.truncate(m.ops)?;
         txn.done.borrow_mut().notes.truncate(m.notes);
         txn.done.borrow_mut().large.rollback_to(m.large);
         txn.done.borrow_mut().dropped.truncate(m.dropped);
         g.release_row_locks(txn, m.row_locks);
         g.release_locks(txn, m.locks);
         if txn.done.borrow().wrote.len() != m.wrote {
-            let still: BTreeSet<TreeId> = txn.done.borrow().ops.trees(0).collect();
+            let still = txn.done.borrow().ops.trees(0)?;
             txn.done.borrow_mut().wrote.retain(|t| still.contains(t));
         }
         self.cv.notify_all();
@@ -1699,7 +1717,8 @@ impl Storage {
     /// transaction has written since `m`? Once a table is written, DDL on
     /// it waits, so the answer stays true for these writes
     pub fn commit_conflicts(&self, txn: &Txn, m: &Mark) -> bool {
-        self.lock().commit_conflicts(txn, m.ops)
+        // (what cannot be read is an error then)
+        self.lock().commit_conflicts(txn, m.ops).unwrap_or(false)
     }
 
     /// What the transaction has asked for of LISTEN and NOTIFY
@@ -1746,8 +1765,17 @@ impl Storage {
         // Index builds and writers of the same table must not overlap: the
         // builder would miss the writer's rows, or the writer would skip the
         // new index. Whoever commits second retries (optimistic DDL locking).
-        let written: BTreeSet<TreeId> = txn.done.borrow().ops.trees(0).collect();
-        if g.commit_conflicts(&txn, 0) {
+        let written = txn.done.borrow().ops.trees(0);
+        let conflicts = g.commit_conflicts(&txn, 0);
+        let (written, conflicts) = match written.and_then(|w| Ok((w, conflicts?))) {
+            Ok(x) => x,
+            Err(e) => {
+                let _ = g.finish_abort(&txn);
+                self.cv.notify_all();
+                return Err(e);
+            }
+        };
+        if conflicts {
             let _ = g.finish_abort(&txn);
             self.cv.notify_all();
             return Err(serialization_failure().with_detail("A concurrent transaction changed the indexes of a table this transaction wrote, or wrote a table whose indexes this transaction changed."));
@@ -1811,11 +1839,7 @@ impl Storage {
         } else {
             g.finish_commits(end);
         }
-        let changes = std::mem::take(&mut txn.done.borrow_mut().undo);
-        let deleted: Vec<_> = changes.into_iter().filter(|c| c.deleted).map(|c| (c.tree, c.key)).collect();
-        if !deleted.is_empty() {
-            g.deleted.push_back((csn, deleted));
-        }
+        txn.done.borrow_mut().undo = Runs::default();
         g.release(&txn);
         if let Some(n) = notes {
             n.done(txn.pid);
@@ -2084,12 +2108,12 @@ impl Storage {
                     v.passed(t, txn.own(), txn.snapshot.get(), p);
                 }
                 if let Some(r) = v.version(t, txn.own(), txn.snapshot.get()) {
-                    let w = toast::weight(r, keep);
+                    let w = toast::weight(&r, keep);
                     if w > 0 {
                         large.push((out.len(), t.key.clone()));
                         weight += w;
                     }
-                    out.push(some_of(r, keep));
+                    out.push(some_of(&r, keep));
                 }
                 let more = seen < n && weight < MOST_AT_ONCE;
                 if !more {
@@ -2223,8 +2247,8 @@ impl Storage {
                     v.passed(t, txn.own(), txn.snapshot.get(), p);
                 }
                 if let Some(r) = v.version(t, txn.own(), txn.snapshot.get()) {
-                    weight += toast::weight(r, keep);
-                    out.push((t.key.clone(), toast::without(r, keep)));
+                    weight += toast::weight(&r, keep);
+                    out.push((t.key.clone(), toast::without(&r, keep)));
                 }
                 let more = seen < n && weight < MOST_AT_ONCE;
                 if !more {
@@ -2263,7 +2287,7 @@ impl Storage {
                 if let Some(p) = &mut passed {
                     v.passed(t, txn.own(), txn.snapshot.get(), p);
                 }
-                out.extend(v.version(t, txn.own(), txn.snapshot.get()).map(|r| (t.key.clone(), toast::without(r, keep))));
+                out.extend(v.version(t, txn.own(), txn.snapshot.get()).map(|r| (t.key.clone(), toast::without(&r, keep))));
             })?;
             toast::whole_rows(bt, tree, out.iter_mut().map(|(k, r)| (&*k, r)))?;
             Ok(out)
@@ -2283,7 +2307,7 @@ impl Storage {
             if let Some(p) = passed {
                 v.passed(t, txn.own(), txn.snapshot.get(), p);
             }
-            let mut r = v.version(t, txn.own(), txn.snapshot.get()).map(|r| toast::without(r, keep));
+            let mut r = v.version(t, txn.own(), txn.snapshot.get()).map(|r| toast::without(&r, keep));
             if let Some(r) = &mut r {
                 toast::whole(bt, tree, key, r, None)?;
             }
@@ -2593,13 +2617,17 @@ impl Storage {
         {
             *def = settled;
         }
-        self.write_in(&mut self.lock(), txn, tree, key, mode, row, large)
+        let mut g = self.lock();
+        g.room()?;
+        self.write_in(&mut g, txn, tree, key, mode, row, large)
     }
 
     /// Insert an entry of an index: its values stay as they are
     pub fn write_entry(&self, txn: &Txn, tree: TreeId, key: Key, included: Row) -> PgResult<Write> {
         crate::interrupt::check_for_interrupts()?;
-        self.write_in(&mut self.lock(), txn, tree, key, WriteMode::Insert, Some(included), None)
+        let mut g = self.lock();
+        g.room()?;
+        self.write_in(&mut g, txn, tree, key, WriteMode::Insert, Some(included), None)
     }
 
     /// Insert a row, or an entry of an index (which has no large values), unless there are others in `range`: then the first of
@@ -2607,6 +2635,7 @@ impl Storage {
     pub fn insert_unless(&self, txn: &Txn, tree: TreeId, key: Key, row: Row, range: &KeyRange, large: Large) -> PgResult<Result<Write, (Key, Option<Oxid>)>> {
         crate::interrupt::check_for_interrupts()?;
         let mut g = self.lock();
+        g.room()?;
         let (bt, v) = g.split();
         if let Some((k, _, holder)) = Self::latest_in(bt, v, txn, tree, Some(range))?.into_iter().min_by_key(|x| x.2.is_some()) {
             if holder.is_none() {
@@ -2617,7 +2646,16 @@ impl Storage {
         self.write_in(&mut g, txn, tree, key, WriteMode::Insert, Some(row), large).map(Ok)
     }
 
-    fn write_in(&self, g: &mut Inner, txn: &Txn, tree: TreeId, key: Key, mode: WriteMode, mut row: Option<Row>, large: Large) -> PgResult<Write> {
+    fn write_in(&self, g: &mut Inner, txn: &Txn, tree: TreeId, key: Key, mode: WriteMode, row: Option<Row>, large: Large) -> PgResult<Write> {
+        if g.dir.is_none() {
+            return self.write_now(g, txn, tree, key, mode, row, large);
+        }
+        let given = crate::memory::of_row(&key) + row.as_ref().map_or(0, |r| crate::memory::of_row(r));
+        crate::memory::not_mine(given, || self.write_now(g, txn, tree, key, mode, row, large))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_now(&self, g: &mut Inner, txn: &Txn, tree: TreeId, key: Key, mode: WriteMode, mut row: Option<Row>, large: Large) -> PgResult<Write> {
         let mut logged = false;
         let moved = mode == WriteMode::Move;
         let mode = if moved { WriteMode::Delete } else { mode };
@@ -2706,7 +2744,7 @@ impl Storage {
                 };
                 let probe = LeafTuple { key: key.clone(), hdr: TupleHdr::frozen(), row: new_row.clone(), reserve };
                 Btrees::check_tuple_size(&probe)?;
-                let loc = g.undo.push(UndoRec { writer: own, prev: Some((t.hdr.clone(), t.row.clone(), t.reserve)), moved });
+                let loc = g.undo.push(UndoRec { writer: own, tree, key: key.clone(), prev: Some((t.hdr.clone(), t.row.clone(), t.reserve)), deleted: mode == WriteMode::Delete, moved });
                 let hdr = TupleHdr { xact: own, deleted: mode == WriteMode::Delete, undo: loc };
                 g.bt.replace(l.leaf, i, LeafTuple { key: key.clone(), hdr, row: new_row, reserve });
                 let Inner { bt, xacts, .. } = &mut *g;
@@ -2731,14 +2769,14 @@ impl Storage {
                 logged = true;
                 let undone = |e| {
                     let n = txn.done.borrow().ops.len();
-                    txn.done.borrow_mut().ops.truncate(n - 1);
+                    txn.done.borrow_mut().ops.truncate(n - 1)?;
                     Err(e)
                 };
                 let t = LeafTuple::new(key.clone(), TupleHdr { xact: own, deleted: false, undo: 0 }, row);
                 if let Err(e) = Btrees::check_tuple_size(&t) {
                     return undone(e);
                 }
-                let loc = g.undo.push(UndoRec { writer: own, prev: None, moved: false });
+                let loc = g.undo.push(UndoRec { writer: own, tree, key: key.clone(), prev: None, deleted: false, moved: false });
                 let mut t = t;
                 t.hdr.undo = loc;
                 let Inner { bt, xacts, .. } = &mut *g;
@@ -2747,17 +2785,20 @@ impl Storage {
                         && (x.hdr.xact == 0 || matches!(xacts.get(&x.hdr.xact), Some(XState::Committed(c)) if *c <= horizon) || !xacts.contains_key(&x.hdr.xact))
                 };
                 if let Err(e) = bt.insert_at(tree, l, t, &dead) {
-                    g.undo.recs.pop_back();
+                    g.undo.pop_back();
                     return undone(e);
                 }
                 loc
             }
         };
-        txn.done.borrow_mut().undo.push(Change { tree, deleted: mode == WriteMode::Delete, key: key.clone(), undo: loc });
+        txn.done.borrow_mut().undo.push(loc);
         match &row {
             _ if logged => {}
             Some(row) if mode != WriteMode::Delete => txn.done.borrow_mut().ops.put(tree, &key, row),
             _ => txn.done.borrow_mut().ops.push(WalOp::Delete { tree, key }),
+        }
+        if g.dir.is_some() {
+            txn.done.borrow_mut().ops.spill()?;
         }
         Ok(Write::Done)
     }
@@ -2919,7 +2960,7 @@ fn write_page(g: &mut Inner, tree: TreeId, pid: PageId, ckpt: u32, horizon: Csn,
     let is_leaf = matches!(g.bt.body(pid), Body::Leaf(_));
     if is_leaf {
         // freeze tuples visible to everyone and drop dead ones (page-level cleanup)
-        let mut in_progress = false;
+        let mut pending = vec![];
         let states: Vec<XState> = match g.bt.body(pid) {
             Body::Leaf(items) => items.iter().map(|t| g.xstate(t.hdr.xact)).collect(),
             _ => unreachable!(),
@@ -2935,7 +2976,7 @@ fn write_page(g: &mut Inner, tree: TreeId, pid: PageId, ckpt: u32, horizon: Csn,
                         t.hdr = TupleHdr::frozen();
                         t.reserve = 0;
                     }
-                    XState::InProgress => in_progress = true,
+                    XState::InProgress if !pending.contains(&t.hdr.xact) => pending.push(t.hdr.xact),
                     _ => {}
                 }
                 keep.push(t);
@@ -2944,7 +2985,7 @@ fn write_page(g: &mut Inner, tree: TreeId, pid: PageId, ckpt: u32, horizon: Csn,
         }
         let (dirty, block) = {
             let p = g.bt.page(pid);
-            (p.dirty, p.block)
+            (p.dirty || p.pending.iter().any(|x| g.xstate(*x) != XState::InProgress), p.block)
         };
         if dirty || block.is_none_or(moves) {
             // the image holds the latest committed version of every row
@@ -2952,6 +2993,7 @@ fn write_page(g: &mut Inner, tree: TreeId, pid: PageId, ckpt: u32, horizon: Csn,
                 Body::Leaf(items) => items.iter().filter_map(|t| g.read_version(t, (0, 0), g.last_csn).map(|r| (t.key.clone(), r))).collect(),
                 _ => unreachable!(),
             };
+            undo::check()?;
             let refs: Vec<(&Key, &Row)> = rows.iter().map(|(k, r)| (k, r)).collect();
             let img = btree::serialize_leaf(&refs, ckpt);
             let b = g.bt.write_new(tree, &img)?;
@@ -2960,7 +3002,8 @@ fn write_page(g: &mut Inner, tree: TreeId, pid: PageId, ckpt: u32, horizon: Csn,
             }
             let p = g.bt.page_mut(pid);
             p.block = Some(b);
-            p.dirty = in_progress;
+            p.dirty = false;
+            p.pending = pending;
             return Ok(b);
         }
         return Ok(block.unwrap());
@@ -2974,7 +3017,19 @@ fn write_page(g: &mut Inner, tree: TreeId, pid: PageId, ckpt: u32, horizon: Csn,
     let mut changed = false;
     for (i, mut dl) in children.into_iter().enumerate() {
         // (what is below an inner page may have to move)
-        if above.is_some() && level > 1 && matches!(dl, Downlink::Disk(_)) {
+        let mut visited = false;
+        if let Downlink::Swap(s) = dl {
+            // (its image may still be right; if not, it comes back, and goes
+            // again)
+            match g.bt.swapped_block(s, &|x| g.xstate(x) == XState::InProgress).filter(|b| !moves(*b)) {
+                Some(b) => {
+                    blocks.push(b);
+                    continue;
+                }
+                None => visited = true,
+            }
+        }
+        if visited || (above.is_some() && level > 1 && matches!(dl, Downlink::Disk(_))) {
             dl = Downlink::Mem(g.bt.child(tree, pid, i)?);
         }
         match dl {
@@ -2989,6 +3044,7 @@ fn write_page(g: &mut Inner, tree: TreeId, pid: PageId, ckpt: u32, horizon: Csn,
                 blocks.push(b);
             }
             Downlink::Disk(b) => blocks.push(b),
+            Downlink::Swap(_) => unreachable!("seen above"),
             Downlink::Mem(c) => {
                 let before = g.bt.page(c).block;
                 let b = write_page(g, tree, c, ckpt, horizon, evict, above)?;
@@ -2997,8 +3053,11 @@ fn write_page(g: &mut Inner, tree: TreeId, pid: PageId, ckpt: u32, horizon: Csn,
                     g.bt.page_mut(pid).dirty = true;
                 }
                 blocks.push(b);
-                if evict && evictable(g, c) {
+                if (evict || visited) && evictable(g, c) {
                     g.bt.evict_child(pid, i, b);
+                } else if visited {
+                    // (if that fails, it stays)
+                    let _ = g.bt.swap_out(pid, i);
                 }
             }
         }
@@ -3026,7 +3085,7 @@ fn write_page(g: &mut Inner, tree: TreeId, pid: PageId, ckpt: u32, horizon: Csn,
 
 fn evictable(g: &Inner, pid: PageId) -> bool {
     let p = g.bt.page(pid);
-    if p.dirty || p.block.is_none() {
+    if p.dirty || p.block.is_none() || !p.pending.is_empty() {
         return false;
     }
     match &p.body {
@@ -3100,12 +3159,12 @@ fn checkpoint_moving(g: &mut Inner, compact: &[TreeId]) -> PgResult<()> {
             f.free = (0..f.nblocks).filter(|b| !f.used.contains(b) && !failed.contains(b)).rev().collect();
         }
         let above = first_to_move(&g.bt.trees[&id].file, compact.contains(&id));
-        if above.is_some() {
-            g.bt.root_page(id)?;
-        }
         let root = match g.bt.trees[&id].root {
-            Downlink::Disk(b) => b,
-            Downlink::Mem(pid) => write_page(g, id, pid, new as u32, horizon, evict, above)?,
+            Downlink::Disk(b) if above.is_none() => b,
+            _ => {
+                let pid = g.bt.root_page(id)?;
+                write_page(g, id, pid, new as u32, horizon, evict, above)?
+            }
         };
         let f = &g.bt.trees[&id].file;
         if let Some(file) = &f.file {
@@ -3256,16 +3315,22 @@ fn recover(g: &mut Inner, dir: &Path) -> PgResult<()> {
 
     // redo committed work after the checkpoint
     let path = wal_path(dir, chkp);
-    let (recs, end) = wal::read_all(&path)?;
+    let end = wal::valid_end(&path)?;
     // (what a transaction does to a tree after it has dropped it does not
     // matter any more)
     let mut gone: BTreeSet<TreeId> = BTreeSet::new();
-    for rec in recs {
+    wal::replay(&path, end, &mut |rec| {
+        if let WalRecord::Commit { csn, .. } = &rec {
+            g.last_csn = g.last_csn.max(*csn);
+        }
         match rec {
-            WalRecord::Commit { oxid, csn, ops } => {
+            WalRecord::Commit { oxid, ops, .. } | WalRecord::Part { oxid, ops } => {
                 g.next_oxid = g.next_oxid.max(oxid + 1);
-                g.last_csn = g.last_csn.max(csn);
                 for op in ops {
+                    let _ = g.room();
+                    if g.purge.len() >= 50_000 {
+                        g.purge(usize::MAX);
+                    }
                     match op {
                         WalOp::CreateTree { tree } => {
                             gone.remove(&tree);
@@ -3320,7 +3385,8 @@ fn recover(g: &mut Inner, dir: &Path) -> PgResult<()> {
                 g.seq_state.insert((tree, col), SeqVal { last, log_cnt, called });
             }
         }
-    }
+        Ok(())
+    })?;
     while g.purge(usize::MAX) {}
     let mut w = WalWriter::open(&path, end, 0)?;
     w.sync = g.opts.sync_commit;
@@ -3334,6 +3400,21 @@ thread_local! {
     /// for the tests: so many more blocks can be written; u32::MAX: one could
     /// not
     static FAIL_AFTER: Cell<Option<u32>> = const { Cell::new(None) };
+}
+
+/// (Called before each write that a test may want to fail)
+#[cfg(test)]
+fn may_write() -> PgResult<()> {
+    FAIL_AFTER.with(|f| match f.get() {
+        Some(0 | u32::MAX) => {
+            f.set(Some(u32::MAX));
+            Err(PgError::new("53100", "no space left"))
+        }
+        n => {
+            f.set(n.map(|n| n - 1));
+            Ok(())
+        }
+    })
 }
 
 #[cfg(test)]
