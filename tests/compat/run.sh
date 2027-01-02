@@ -17,6 +17,9 @@ fail=0
 for f in $(ls "$DIR"/*.sql | grep -v /subscriptions.sql) "$DIR"/subscriptions.sql; do
   [ -f "$f" ] || continue
   name=$(basename "$f" .sql)
+  # (which locales there are, like C.UTF-8 and en_US, is up to the system;
+  # rustyelephant has those of Linux everywhere)
+  [ "$name" = collations ] && [ "$(uname)" != Linux ] && continue
   for side in ref oxide; do
     port=$REF_PORT; [ $side = oxide ] && port=$OXIDE_PORT
     if [ "${LOOSE:-0}" = 1 ]; then

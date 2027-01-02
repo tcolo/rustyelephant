@@ -938,6 +938,16 @@ pub fn cat_volatile(f: C) -> bool {
 
 /// The implementation of a built-in, by its prosrc.
 pub fn lookup(prosrc: &str) -> Option<Builtin> {
+    // (what was found for those of pg_proc is kept)
+    type Kept = std::sync::OnceLock<Option<Builtin>>;
+    static KEPT: std::sync::LazyLock<crate::fast::HashMap<&'static str, Kept>> = std::sync::LazyLock::new(|| crate::pgcat::data::PROCS.iter().map(|p| (p.src, Kept::new())).collect());
+    match KEPT.get(prosrc) {
+        Some(k) => *k.get_or_init(|| find(prosrc)),
+        None => find(prosrc),
+    }
+}
+
+fn find(prosrc: &str) -> Option<Builtin> {
     if let Some((_, func, args)) = TABLE.iter().find(|(s, _, _)| *s == prosrc) {
         return Some(Builtin { func: Impl::Scalar(*func), args: *args });
     }

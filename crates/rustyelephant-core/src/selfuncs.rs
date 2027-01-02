@@ -16,7 +16,8 @@ use crate::pgcat::{self, data};
 use crate::statistics::{ColumnStats, KIND_HISTOGRAM, KIND_MCV};
 use crate::types::{Datum, compare_datums};
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashMap};
+use crate::fast::HashMap;
+use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::sync::Arc;
 

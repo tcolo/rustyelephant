@@ -29,7 +29,8 @@ use crate::predtest::strict_for;
 use crate::rewrite::{hide_marks, lateral_columns, lift, mark, mark_query, marked, marks, move_marks, raise, reads_with, row_columns, substitute, under, unmark};
 use crate::selfuncs::{ColInfo, Estimator, JoinSel, RelInfo, StatsRef, type_width};
 use crate::types::{DataType, Datum};
-use std::collections::{BTreeSet, HashMap};
+use crate::fast::HashMap;
+use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -1153,8 +1154,92 @@ pub fn take_chosen() -> (f64, f64) {
 /// by how many keys of the order that is wanted its rows are sorted. None:
 /// not such a tree
 pub fn plan(p: &Plan, cat: &Catalog, s: &Settings, w: &Want) -> Option<(Plan, Sorted)> {
+    if let Some(one) = by_unique(p, cat, s, w) {
+        #[cfg(debug_assertions)]
+        {
+            let chosen = CHOSEN.take();
+            let (mut pl, tree, out) = prepare(p, cat, s, w, false).expect("a table");
+            let all = pl.run(tree, out, w).expect("a plan");
+            assert!(all.0 == one.0 && all.1.keys == one.1.keys && all.1.disabled == one.1.disabled, "by_unique() {:?}\nis not {:?}", one.0, all.0);
+            CHOSEN.set(chosen);
+        }
+        return Some(one);
+    }
     let (mut pl, tree, out) = prepare(p, cat, s, w, false)?;
     pl.run(tree, out, w)
+}
+
+/// SELECT columns FROM a table WHERE column = constant, where the column has
+/// a unique index of its own, no other index knows it, and the table is not
+/// small: nothing costs less than that index, so that nothing else has to be
+/// looked at. The result is the same as that of [`Planner::run`]
+fn by_unique(p: &Plan, cat: &Catalog, s: &Settings, w: &Want) -> Option<(Plan, Sorted)> {
+    let (input, out) = match p {
+        Plan::Project { input, exprs } => (&**input, Some(exprs)),
+        p => (p, None),
+    };
+    let Plan::Filter { input, qual } = input else { return None };
+    let (Plan::SeqScan { table, rel }, BExpr::Cmp { op: CmpOp::Eq, left, right }) = (&**input, qual) else { return None };
+    let (BExpr::Column(k), BExpr::Const(v)) = (&**left, &**right) else { return None };
+    if v.is_null() || s.secured || s.parallel || !s.enable.indexscan || s.exclusion == crate::constraint_exclusion::Exclusion::On {
+        return None;
+    }
+    if !w.order.is_empty() || !w.rows.is_empty() || !w.picks.is_empty() || w.eager.is_some() || w.partial {
+        return None;
+    }
+    let t = cat.scanned(table)?;
+    if t.partitioned() || t.columns.iter().any(|c| c.generated == Some('v')) || t.unique.iter().any(|u| u.primary && u.more.is_some()) {
+        return None;
+    }
+    // the only index with this column
+    let pk = t.pk_columns().unwrap_or(&[]);
+    let mut with = t.indexes.iter().filter(|i| i.columns.contains(k) || i.include().contains(k));
+    let index = match (pk.contains(k), with.next(), with.next()) {
+        (true, None, _) if pk == [*k] => optimizer::pk_name(t),
+        (false, Some(i), None) if i.unique && i.columns == [*k] && i.include().is_empty() && i.method() == crate::opclasscmds::BTREE => i.name.clone(),
+        _ => return None,
+    };
+    if !t.indexes.iter().all(|i| i.plain()) {
+        return None;
+    }
+    // what is read above
+    let width = optimizer::width_of(input)?;
+    let mut read: Vec<usize> = Vec::new();
+    for i in (0..out.map_or(width, |v| v.len())).filter(|i| w.columns.as_ref().is_none_or(|c| c.contains(i))) {
+        let c = match out.map(|v| &v[i]) {
+            None => i,
+            Some(BExpr::Column(c)) => *c,
+            Some(_) => return None,
+        };
+        if !read.contains(&c) {
+            read.push(c);
+        }
+    }
+    // (or else the index alone may do)
+    if read.iter().all(|c| c == k) || out.is_some_and(|v| !v.iter().all(|e| matches!(e, BExpr::Column(_)))) {
+        return None;
+    }
+    // to read all of it costs several times as much as two pages at random
+    let (_, pages, tuples, _) = crate::statistics::estimate_size(cat, t, s.exact);
+    let two = 2.0 * s.config.random_page;
+    if pages * s.config.seq_page < 4.0 * two || tuples < 500.0 || s.config.cpu_operator * 1000.0 > two || s.config.cpu_index_tuple * 100.0 > two {
+        return None;
+    }
+    let (ranges, ..) = optimizer::ranges_for_keys(&[BExpr::Column(*k)], &[qual])?;
+    CHOSEN.with(|c| {
+        let (total, rows) = c.get();
+        c.set((total.max(two), rows.max(1.0)));
+    });
+    let mut rel = rel.clone();
+    let own = Arc::make_mut(&mut rel);
+    (own.tlist, own.parallel) = (Some(read.into()), 0);
+    let scan = Plan::IndexScan { table: table.clone(), index, ranges, rel, order: ScanOrder::Forward, only: false, tree: None };
+    let plan = Plan::Filter { input: Box::new(scan), qual: qual.clone() };
+    let plan = match out {
+        Some(v) if v.len() != width || !v.iter().enumerate().all(|(i, e)| *e == BExpr::Column(i)) => optimizer::project(plan, v.clone()),
+        _ => plan,
+    };
+    Some((plan, Sorted::default()))
 }
 
 /// The partitions of the rows of this plan, and is every group by these keys
@@ -1213,10 +1298,10 @@ fn prepare<'a>(p: &Plan, cat: &'a Catalog, s: &'a Settings, w: &Want, ask: bool)
         clauses: Vec::new(),
         classes: Vec::new(),
         specials: Vec::new(),
-        made: HashMap::new(),
+        made: HashMap::default(),
         dummies: BTreeSet::new(),
-        tlists: HashMap::new(),
-        uniques: HashMap::new(),
+        tlists: HashMap::default(),
+        uniques: HashMap::default(),
         order: Vec::new(),
         any: 0,
         needed: vec![0; flat.columns],
@@ -1239,7 +1324,7 @@ fn prepare<'a>(p: &Plan, cat: &'a Catalog, s: &'a Settings, w: &Want, ask: bool)
         arms: Vec::new(),
         both: 0,
         lost: false,
-        again: HashMap::new(),
+        again: HashMap::default(),
         eager: None,
         parallel: s.parallel && s.config.workers > 0,
         members: 0,

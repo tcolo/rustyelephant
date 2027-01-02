@@ -1,24 +1,21 @@
 -- CREATE, ALTER and DROP COLLATION, and what has a collation: columns, domains,
 -- composite types, indexes, partition keys, views and expressions
+-- (without ICU, which rustyelephant does not have: provider icu, "unicode")
 create collation a1 (locale='C.UTF-8');
 create collation a2 (locale='c.utf-8');
 create collation a3 (locale='en_US');
 create collation a5 (locale='C');
 create collation a6 (locale='posix');
 create collation a7 (lc_collate='C', lc_ctype='C.UTF-8');
-create collation a8 (provider=icu, locale='und');
 create collation a9 (provider=builtin, locale='C.UTF8');
 create collation a10 (provider=builtin, locale='en');
 create collation a11 (provider=libc, locale='C', version='5');
 create collation a12 (provider=builtin, locale='C', deterministic=false);
 create collation a13 (provider=builtin, locale='C', rules='x');
 create collation a14 from "C.utf8";
-create collation a15 from unicode;
 create collation a16 from "default";
 create collation a17 (lc_collate='C.UTF-8', lc_ctype='C');
 select collname, collprovider, collisdeterministic, collencoding, collcollate, collctype, colllocale, collicurules, collversion, pg_collation_actual_version(oid) from pg_collation where oid>16383 order by 1;
-select 'x' collate a15 < 'y';
-select 'x' < 'y' collate unicode;
 alter collation a11 refresh version;
 alter collation a9 refresh version;
 alter collation "default" refresh version;

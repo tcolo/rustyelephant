@@ -1786,7 +1786,9 @@ pub fn snapshot_xip(d: &Datum) -> Vec<Vec<Datum>> {
 
 /// The function with this prosrc
 pub fn find(prosrc: &str) -> Option<BasicOp> {
-    FUNCTIONS.iter().position(|f| f.0 == prosrc).map(|i| BasicOp(i as u16))
+    // (the first one with a name counts)
+    static BY_NAME: std::sync::LazyLock<crate::fast::HashMap<&'static str, u16>> = std::sync::LazyLock::new(|| FUNCTIONS.iter().enumerate().rev().map(|(i, f)| (f.0, i as u16)).collect());
+    BY_NAME.get(prosrc).map(|i| BasicOp(*i))
 }
 
 impl BasicOp {

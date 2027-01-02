@@ -39,6 +39,7 @@ pub mod tsearch;
 pub mod exec;
 pub mod explain;
 pub mod family;
+pub mod fast;
 pub mod generated;
 pub mod hashing;
 pub mod narrow;

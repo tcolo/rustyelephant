@@ -95,7 +95,7 @@ impl StopList {
             open(name, "stop", "stop-word")?.lines(|l| {
                 let word = l.split(is_space).next().unwrap_or("");
                 if !word.is_empty() {
-                    s.0.insert(word.to_lowercase());
+                    s.0.insert(crate::adt::ctype::lower_default(word));
                 }
                 Ok(true)
             })?;

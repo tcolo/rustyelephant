@@ -235,6 +235,8 @@ def main():
         v = subprocess.run([os.path.join(a.pg, "psql" + EXE), "--version"], capture_output=True, text=True, check=True).stdout
         if " 19" not in v:
             sys.exit(f"PostgreSQL 19 is needed, not {v.strip()}")
+    # (the console of Windows has an encoding without most characters)
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     r, failed = Runner(a), []
     try:
         for name in names:

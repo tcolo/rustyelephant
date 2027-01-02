@@ -27,7 +27,8 @@ use crate::platform::FileExt;
 use crate::gist::{self, Union};
 use crate::spill::Scratch;
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashMap};
+use crate::fast::HashMap;
+use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -956,11 +957,13 @@ impl Btrees {
     pub fn remove(&mut self, tree: TreeId, key: &[crate::types::Datum]) -> PgResult<bool> {
         let l = self.locate(tree, key)?;
         if let Ok(i) = l.pos {
+            let filled = self.page(l.leaf).size() - self.tuple(l.leaf, i).taken();
             let p = self.page_mut(l.leaf);
             p.dirty = true;
             if let Body::Leaf(items) = &mut p.body {
                 items.remove(i);
             }
+            *p.filled.get_mut() = filled;
             return Ok(true);
         }
         Ok(false)
@@ -1087,11 +1090,21 @@ impl Btrees {
     /// Take dead tuples out of a leaf. The page is as dirty as before: its
     /// image has none of them, or else it has changed since.
     pub fn clean_leaf(&mut self, leaf: PageId, is_dead: &dyn Fn(&LeafTuple) -> bool) {
-        if matches!(&self.page(leaf).body, Body::Leaf(items) if items.iter().any(is_dead))
-            && let Body::Leaf(items) = &mut self.page_mut(leaf).body
-        {
-            items.retain(|t| !is_dead(t));
+        if !matches!(&self.page(leaf).body, Body::Leaf(items) if items.iter().any(is_dead)) {
+            return;
         }
+        // (to measure the whole page again takes longer than all the rest)
+        let mut filled = self.page(leaf).size();
+        let p = self.page_mut(leaf);
+        let Body::Leaf(items) = &mut p.body else { unreachable!() };
+        items.retain(|t| {
+            let dead = is_dead(t);
+            if dead {
+                filled -= t.taken();
+            }
+            !dead
+        });
+        *p.filled.get_mut() = filled;
     }
 
     /// A page goes, and with the next checkpoint its block

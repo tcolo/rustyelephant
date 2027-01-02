@@ -248,7 +248,7 @@ pub fn split_identifiers(s: &str) -> Option<Vec<String>> {
             }
         } else {
             while let Some(c) = it.next_if(|c| *c != ',' && !c.is_whitespace()) {
-                n.extend(c.to_lowercase());
+                n.push(c.to_ascii_lowercase());
             }
             if n.is_empty() {
                 return None;
@@ -550,7 +550,7 @@ pub fn from_text(s: &str) -> PgResult<String> {
             }
         } else {
             while let Some(c) = it.next_if(|c| *c != '.' && !c.is_whitespace()) {
-                n.extend(c.to_lowercase());
+                n.push(c.to_ascii_lowercase());
             }
         }
         if n.is_empty() {

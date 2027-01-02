@@ -4835,7 +4835,7 @@ impl Session {
                     if st.is_program {
                         let mut bytes = vec![];
                         each(&mut |l| {
-                            bytes.extend(l);
+                            bytes.extend(crate::copy::platform_line(l, cfg!(windows)));
                             Ok(())
                         })?;
                         program_write(f, &bytes)?;
@@ -4846,7 +4846,7 @@ impl Session {
                         }
                         let failed = |e: &std::io::Error| file_error(e, format!("could not open file \"{f}\" for writing"), "COPY TO instructs the PostgreSQL server process to write a file. You may want a client-side facility such as psql's \\copy.");
                         let mut out = std::io::BufWriter::with_capacity(1 << 16, std::fs::File::create(f).map_err(|e| failed(&e))?);
-                        each(&mut |l| out.write_all(&l).map_err(|e| PgError::new("58030", format!("could not write to COPY file: {}", io_message(&e)))))?;
+                        each(&mut |l| out.write_all(&crate::copy::platform_line(l, cfg!(windows))).map_err(|e| PgError::new("58030", format!("could not write to COPY file: {}", io_message(&e)))))?;
                         out.flush().map_err(|e| PgError::new("58030", format!("could not write to COPY file: {}", io_message(&e))))?;
                     }
                     return Ok(ExecResult::command(format!("COPY {n}")));
