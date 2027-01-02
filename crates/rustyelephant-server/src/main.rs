@@ -172,6 +172,13 @@ impl Backend {
     fn log_in<C: ClientInfo>(&self, client: &C, user: &str) -> Result<Arc<ConnSession>, PgWireError> {
         let counted = lock(&self.sessions).entry(user.to_string()).or_default().clone();
         let login = rustyelephant_core::roles::admit(&self.db, user, Arc::strong_count(&counted) - 1).map_err(fatal_error)?;
+        // InitPostgres(): only who has logged in, and as a role that is
+        // there, gets to know it
+        let database = client.metadata().get(METADATA_DATABASE).filter(|d| !d.is_empty()).map_or(user, String::as_str);
+        if database != self.db.name {
+            let hint = format!("This server has one database, \"{}\".", self.db.name);
+            return Err(fatal_error(PgError::new("3D000", format!("database \"{database}\" does not exist")).with_hint(hint)));
+        }
         let (pid, secret) = client.pid_and_secret_key();
         let key = (pid, secret.to_bytes());
         let mut s = Session::new(self.db.clone(), user);
@@ -1845,9 +1852,13 @@ async fn terminated(c: &Connection) {
     }
 }
 
+/// wal_writer_delay
+const WAL_WRITER_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
+
 /// The FATAL error for a client that did not ask anything
-fn farewell(s: &std::net::TcpStream) {
-    fatal(s, "57P01", rustyelephant_core::interrupt::TERMINATED);
+fn farewell(c: &Connection) {
+    let (code, message) = c.out.interrupt.get().map_or(("57P01", rustyelephant_core::interrupt::TERMINATED), Interrupt::reason);
+    fatal(c.out.socket(), code, message);
 }
 
 fn fatal(mut s: &std::net::TcpStream, code: &str, message: &str) {
@@ -2004,6 +2015,24 @@ async fn serve() {
                 }
             }
         });
+    }
+    // the walwriter process: what was committed with synchronous_commit = off
+    if args.data.is_some() {
+        let db = db.clone();
+        let run = move || {
+            loop {
+                std::thread::sleep(WAL_WRITER_DELAY);
+                if let Err(e) = db.storage.sync_log() {
+                    eprintln!("LOG:  {}", e.message);
+                    // (the image of a checkpoint replaces that log)
+                    if let Err(e) = db.storage.checkpoint() {
+                        eprintln!("checkpoint failed: {}", e.message);
+                        std::thread::sleep(std::time::Duration::from_secs(10));
+                    }
+                }
+            }
+        };
+        let _ = std::thread::Builder::new().name("walwriter".into()).spawn(run);
     }
     // (a kill -9 is fine for the data, too: the WAL is replayed)
     {

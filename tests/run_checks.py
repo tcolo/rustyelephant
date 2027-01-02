@@ -28,7 +28,7 @@ DRIVER = {
     "psycopg_check": [R, O], "reflection_check": [R, O], "constraint_check": [R, O], "scan_check": [R, O],
     "views_check": [R, O], "json_check": [R, O], "bytea_check": [R, O], "copy_check": [R, O], "window_check": [R, O],
     "pipeline_check": [R, O], "sequence_check": [R, O], "schema_check": [R, O], "trigger_check": [R, O],
-    "notify_check": [R, O], "function_check": [R, O], "procedure_check": [R, O], "plpgsql_check": [R, O], "merge_check": [R, O], "modifying_with_check": [R, O],
+    "session_end_check": [R, O], "notify_check": [R, O], "function_check": [R, O], "procedure_check": [R, O], "plpgsql_check": [R, O], "merge_check": [R, O], "modifying_with_check": [R, O],
     "matview_check": [R, O, BIN], "temp_check": [R, O, BIN], "types_check": [R, O, BIN],
     # sessions against each other
     "table_lock_check": [R, O], "row_lock_check": [R, O], "partition_check": [R, O], "read_committed_check": [R, O], "serializable_check": [R, O], "plancache_check": [R, O],

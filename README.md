@@ -613,7 +613,7 @@ Different from PostgreSQL, or not yet:
 - **There is no TLS.** Passwords are safe on the wire with `scram-sha-256`, but queries and results are readable, and so is everything with the method `password`. Use a tunnel or a private network.
 - **`pg_hba.conf`:** no host names, regular expressions, included files, `samenet`, or other methods (`peer`, `cert`, `ldap`, ...).
 - **Before this version** any user name could connect. Now the role has to exist: create it, or start a new data directory with `-U NAME`.
-- **Privileges** on parameters are not there. Everybody can change any setting: the few that need a superuser in PostgreSQL do nothing here.
+- **Privileges** on parameters (`GRANT SET ON PARAMETER`) are not there. Settings that need a superuser in PostgreSQL need one here, too.
 - **Triggers that a foreign key's action fires** run as the current role, not as the table's owner.
 
 ## Row-level security
@@ -687,7 +687,7 @@ Different from PostgreSQL:
 - **`LOCK [TABLE] name, ... [IN mode MODE] [NOWAIT]`** in all eight modes; locking a view locks what it reads. Every statement takes the locks PostgreSQL's does (`ACCESS SHARE` to read, `ROW EXCLUSIVE` to write, `ACCESS EXCLUSIVE` for most of ALTER TABLE, DROP and TRUNCATE), so these also wait for transactions that have only read the table.
 - **Queues:** a lock that has to wait stops those that come later and conflict with it, as in PostgreSQL. If only the order of a queue makes a deadlock, the order changes; otherwise one session gets error 40P01, at once and not after `deadlock_timeout`.
 - **Advisory locks:** all of `pg_advisory_lock`, `pg_try_advisory_lock`, `pg_advisory_xact_lock`, `pg_advisory_unlock` and `pg_advisory_unlock_all`, shared and exclusive, with one or two keys.
-- **Timeouts:** `lock_timeout` and `statement_timeout`, with units (`'2s'`, `'5min'`).
+- **Timeouts:** `lock_timeout`, `statement_timeout`, `transaction_timeout`, `idle_in_transaction_session_timeout` and `idle_session_timeout`, with units (`'2s'`, `'5min'`). The last three end the session, with PostgreSQL's FATAL error.
 - **`SET LOCAL`** lasts until the transaction ends, and a transaction or savepoint that is rolled back takes back what it SET.
 - **To look at them:** `pg_locks` (table and advisory locks; not rows and transactions) and `pg_blocking_pids()`.
 
@@ -712,6 +712,8 @@ Different from PostgreSQL:
 - **A session is a thread,** as it is a process in PostgreSQL: it reads the client's messages, runs the statements and sends the answers (`connection.rs`). Answers are collected and go out after `ReadyForQuery`, for a `Flush`, or when there is much of them, not message by message.
 - **Clients that are gone** are noticed within 100 ms, and their statement is cancelled. PostgreSQL does that if `client_connection_check_interval` is set.
 - **Group commit:** a commit is written to the log at once, but waits for the disk without holding up others. Commits that come in the meantime go to the disk together. They become visible when they are on it, in their order.
+- **`synchronous_commit = off`:** a commit does not wait for the disk; a thread brings the log there every 200 ms (`wal_writer_delay`, which cannot be changed). If the power fails, the last commits may be lost, but never one before another that stays. A commit that drops a table or an index, or comes while others wait for the disk, waits as well. All other values are the same as `on`.
+- **One database:** the server has the one that `-d` names (`postgres`). A client that asks for another gets `3D000 database "..." does not exist`, as in PostgreSQL. Clients that name none ask for one with the name of their role.
 
 ## Transaction isolation
 
@@ -1080,6 +1082,7 @@ python3 tests/driver/upsert_check.py 5433 5440    # ON CONFLICT under concurrenc
 python3 tests/driver/fk_race_check.py 5433 5440   # foreign keys under concurrency, and a stress run
 python3 tests/driver/recheck_check.py 5433 5440 1 # UPDATE and DELETE of rows that others change
 python3 tests/driver/role_check.py target/release/rustyelephant-server   # logging in with passwords, pg_hba.conf, GRANTs at the same time, kill -9
+python3 tests/driver/session_end_check.py 5433 5440 # transaction_timeout, the idle timeouts and unknown databases: how and when sessions end
 python3 tests/driver/cancel_check.py 5440         # cancel requests and clients that go away
 python3 tests/driver/frame_check.py 5433 5440     # random window frames, in memory and on disk
 python3 tests/driver/memory_check.py target/release/rustyelephant-server  # memory limits; starts its own server
@@ -1203,7 +1206,7 @@ Sessions run on 256 MB stacks (only deep statements touch the memory). The parse
 
 A cancel request (Ctrl-C in psql, `PQcancel`, a driver's `cancel()`) stops the running statement with `57014 canceling statement due to user request`, also while it waits for a row lock. When a client goes away in the middle of a statement, the statement stops the same way and its transaction is rolled back. `check_for_interrupts()` (`interrupt.rs`) runs in every row loop.
 
-`pg_cancel_backend(pid)` does the same from another session, and `pg_terminate_backend(pid [, timeout])` ends the session: its statement stops, no `EXCEPTION` block can catch that, its transaction is rolled back, its locks and temporary tables go, and the client gets PostgreSQL's FATAL error, also when it was idle. With a timeout the function waits until that is done. A session is known to these functions once it has run a statement. `statement_timeout` and `lock_timeout` work too.
+`pg_cancel_backend(pid)` does the same from another session, and `pg_terminate_backend(pid [, timeout])` ends the session: its statement stops, no `EXCEPTION` block can catch that, its transaction is rolled back, its locks and temporary tables go, and the client gets PostgreSQL's FATAL error, also when it was idle. With a timeout the function waits until that is done. A session is known to these functions once it has run a statement. The timeouts work in the same way.
 
 ## Memory limits
 
@@ -1240,7 +1243,7 @@ The server's allocator does the counting (`memory.rs`, over [mimalloc](https://g
   - primary keys that are INITIALLY DEFERRED
   - logical replication: publications and subscriptions are only objects of the catalog
   - reading foreign tables, `CREATE TRANSFORM`, `CREATE CONVERSION`, `CREATE CAST`
-  - COPY of INSERT, UPDATE, DELETE or MERGE with RETURNING, system columns other than `tableoid`, COPY's BINARY and JSON formats; column statistics of `WITH` queries that run once (joins with them are planned by their number of rows)
+  - COPY of INSERT, UPDATE, DELETE or MERGE with RETURNING, system columns other than `tableoid`, COPY's BINARY format; column statistics of `WITH` queries that run once (joins with them are planned by their number of rows)
 - **Sequences:** CACHE is stored and shown but values are handed out one at a time (as with CACHE 1), and a column can own only one sequence. `log_cnt` does not restart after a checkpoint as PostgreSQL's does.
 - **UPDATE and unique keys:** an UPDATE that changes several primary or unique keys succeeds whenever the result is unique (as the SQL standard says), while PostgreSQL checks each row as it goes and fails `UPDATE t SET id = id + 1` when the next key still exists.
 - **Sort order of ties:** rows that compare equal under ORDER BY or a window's sort come out in a stable order, while PostgreSQL's sort (quicksort, and radix sort for 40 or more integer keys in PostgreSQL 19) does not preserve their input order. Results agree whenever the sort keys decide the order; `row_number()` over tied rows can number them differently.

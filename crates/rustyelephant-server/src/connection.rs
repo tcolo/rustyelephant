@@ -27,7 +27,7 @@ use pgwire::messages::response::NotificationResponse;
 use pgwire::messages::{PgWireBackendMessage, PgWireFrontendMessage};
 use pgwire::tokio::server::{MaybeTls, negotiate_tls, process_error, process_message};
 use rustyelephant_core::PgError;
-use rustyelephant_core::interrupt::{Interrupt, check_for_interrupts, terminating};
+use rustyelephant_core::interrupt::{Interrupt, Reason, check_for_interrupts, terminating};
 use tokio::io::{AsyncReadExt, AsyncWrite};
 use tokio::sync::Notify;
 use tokio_util::codec::{Decoder, Framed, FramedParts};
@@ -66,6 +66,10 @@ pub fn lost() -> PgError {
 }
 
 impl Out {
+    pub fn socket(&self) -> &TcpStream {
+        &self.socket
+    }
+
     /// The messages that wait
     pub fn buffer(&self) -> MutexGuard<'_, BytesMut> {
         lock(&self.buf)
@@ -191,7 +195,7 @@ async fn converse(socket: TcpStream, addr: SocketAddr, backend: &Arc<Backend>) {
     let negotiated = tokio::select! {
         r = negotiate_tls::<Parsed>(socket, None) => r,
         _ = tokio::time::sleep_until(deadline) => return,
-        _ = &mut over => return farewell(&c.out.socket),
+        _ = &mut over => return farewell(&c),
     };
     let Ok(Some(framed)) = negotiated else { return };
     let parts = framed.into_parts();
@@ -203,6 +207,8 @@ async fn converse(socket: TcpStream, addr: SocketAddr, backend: &Arc<Backend>) {
         p
     });
 
+    // how long the client may be silent, and what it is told then
+    let mut patience = None;
     loop {
         // ReadCommand()
         let msg = loop {
@@ -214,7 +220,7 @@ async fn converse(socket: TcpStream, addr: SocketAddr, backend: &Arc<Backend>) {
                         let done = tokio::select! {
                             biased;
                             r = crate::fastpath::handle(&mut client, backend, &c, call) => r,
-                            _ = &mut over => return farewell(&c.out.socket),
+                            _ = &mut over => return farewell(&c),
                         };
                         c.busy.store(false, SeqCst);
                         if done.is_err() || c.out.send(false).is_err() {
@@ -244,7 +250,7 @@ async fn converse(socket: TcpStream, addr: SocketAddr, backend: &Arc<Backend>) {
             };
             tokio::select! {
                 biased;
-                _ = &mut over => return farewell(&c.out.socket),
+                _ = &mut over => return farewell(&c),
                 r = reader.read_buf(&mut input) => {
                     if !matches!(r, Ok(1..)) {
                         return;
@@ -256,6 +262,10 @@ async fn converse(socket: TcpStream, addr: SocketAddr, backend: &Arc<Backend>) {
                     }
                 }
                 _ = too_late => return,
+                reason = out_of_patience(patience) => {
+                    let (code, message) = reason;
+                    return crate::fatal(&c.out.socket, code, message);
+                }
             }
         };
         if matches!(msg, PgWireFrontendMessage::Terminate(_)) {
@@ -268,6 +278,7 @@ async fn converse(socket: TcpStream, addr: SocketAddr, backend: &Arc<Backend>) {
         let last = matches!(msg, PgWireFrontendMessage::CancelRequest(_));
         // what is answered by a ReadyForQuery, and Flush
         let push = !extended || matches!(msg, PgWireFrontendMessage::Sync(_) | PgWireFrontendMessage::Flush(_));
+        let synced = matches!(msg, PgWireFrontendMessage::Sync(_));
         c.busy.store(input.is_empty(), SeqCst);
         let b = || backend.clone();
         let done = tokio::select! {
@@ -282,7 +293,7 @@ async fn converse(socket: TcpStream, addr: SocketAddr, backend: &Arc<Backend>) {
                 if c.refused.load(SeqCst) {
                     let _ = c.out.send(false);
                 } else {
-                    farewell(&c.out.socket);
+                    farewell(&c);
                 }
                 return;
             }
@@ -309,6 +320,25 @@ async fn converse(socket: TcpStream, addr: SocketAddr, backend: &Arc<Backend>) {
         if (push && c.out.send(false).is_err()) || last {
             return;
         }
+        // (after a ReadyForQuery)
+        patience = None;
+        if matches!(client.state(), PgWireConnectionState::ReadyForQuery)
+            && (!extended || synced)
+            && let Some(s) = client.session_extensions().get::<ConnSession>()
+        {
+            patience = lock(&s.session).patience().map(|(d, reason)| (tokio::time::Instant::now() + d, reason));
+        }
+    }
+}
+
+/// idle_session_timeout and idle_in_transaction_session_timeout
+async fn out_of_patience(p: Option<(tokio::time::Instant, Reason)>) -> Reason {
+    match p {
+        Some((at, reason)) => {
+            tokio::time::sleep_until(at).await;
+            reason
+        }
+        None => std::future::pending().await,
     }
 }
 

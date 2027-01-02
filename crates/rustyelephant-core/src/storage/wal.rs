@@ -495,6 +495,16 @@ impl Synced {
         }
     }
 
+    /// How far it is written, if not all of that is on disk
+    pub fn behind(&self) -> Option<u64> {
+        let s = self.lock();
+        (s.done < s.written).then_some(s.written)
+    }
+
+    pub fn has_failed(&self) -> bool {
+        self.lock().failed.is_some()
+    }
+
     /// The log before `at` is on disk, or not needed any more: there is a
     /// checkpoint. A new file begins
     pub fn begin(&self, at: u64) {

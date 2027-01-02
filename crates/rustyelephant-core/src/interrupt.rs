@@ -228,7 +228,18 @@ struct State {
     activity: OnceLock<Arc<Activity>>,
     /// which statement's timer counts, if one is set (odd)
     timer: AtomicU64,
+    /// the same for the transaction's; 0: none
+    transaction: AtomicU64,
+    /// why the session ends, if nobody has asked for it
+    reason: OnceLock<Reason>,
 }
+
+/// The SQLSTATE and the message of the FATAL error that ends a session
+pub type Reason = (&'static str, &'static str);
+
+pub const TRANSACTION_TIMEOUT: Reason = ("25P04", "terminating connection due to transaction timeout");
+pub const IDLE_IN_TRANSACTION: Reason = ("25P03", "terminating connection due to idle-in-transaction timeout");
+pub const IDLE_SESSION: Reason = ("57P05", "terminating connection due to idle-session timeout");
 
 impl Interrupt {
     /// Whom to tell when the session is terminated
@@ -244,6 +255,11 @@ impl Interrupt {
         if let Some(f) = &*lock(&self.0.hook) {
             f();
         }
+    }
+
+    /// Why it was terminated
+    pub fn reason(&self) -> Reason {
+        self.0.reason.get().copied().unwrap_or(("57P01", TERMINATED))
     }
 
     pub fn is_terminated(&self) -> bool {
@@ -280,8 +296,25 @@ impl Interrupt {
             return None;
         }
         let id = self.0.timer.fetch_add(1, Ordering::SeqCst) + 1;
-        set_alarm((Instant::now() + Duration::from_millis(ms), id, self.clone()));
+        set_alarm((Instant::now() + Duration::from_millis(ms), id, self.clone(), Limit::Statement));
         Some(Timer(self.clone()))
+    }
+
+    /// transaction_timeout: the session ends if the transaction has not by
+    /// then, whether it runs a statement or waits for the client
+    pub fn transaction_ends_after(&self, ms: u64) -> Option<TransactionTimer> {
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        if ms == 0 {
+            return None;
+        }
+        let id = LAST.fetch_add(1, Ordering::SeqCst) + 1;
+        self.0.transaction.store(id, Ordering::SeqCst);
+        set_alarm((Instant::now() + Duration::from_millis(ms), id, self.clone(), Limit::Transaction));
+        Some(TransactionTimer(self.clone(), id))
+    }
+
+    pub fn transaction_ends(&self) {
+        self.0.transaction.store(0, Ordering::SeqCst);
     }
 
     /// Make this the flag that checks on the current thread look at.
@@ -303,7 +336,23 @@ impl Drop for Timer {
     }
 }
 
-type Alarm = (Instant, u64, Interrupt);
+/// Dropped with its transaction
+pub struct TransactionTimer(Interrupt, u64);
+
+impl Drop for TransactionTimer {
+    fn drop(&mut self) {
+        // (the next transaction may have its own already)
+        let _ = self.0.0.transaction.compare_exchange(self.1, 0, Ordering::SeqCst, Ordering::SeqCst);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Limit {
+    Statement,
+    Transaction,
+}
+
+type Alarm = (Instant, u64, Interrupt, Limit);
 
 #[cfg(not(target_family = "wasm"))]
 fn set_alarm(a: Alarm) {
@@ -333,7 +382,19 @@ fn look_at_the_clock() {
 }
 
 /// Does the alarm still count? If it is time, its statement is cancelled.
-fn keep((at, id, i): &Alarm, now: Instant) -> bool {
+fn keep((at, id, i, limit): &Alarm, now: Instant) -> bool {
+    if *limit == Limit::Transaction {
+        // (whoever takes the number away first has won: the transaction's
+        // end, or this)
+        if *at > now {
+            return i.0.transaction.load(Ordering::SeqCst) == *id;
+        }
+        if i.0.transaction.compare_exchange(*id, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            let _ = i.0.reason.set(TRANSACTION_TIMEOUT);
+            i.terminate();
+        }
+        return false;
+    }
     let current = i.0.timer.load(Ordering::SeqCst) == *id;
     if current && *at <= now {
         i.0.timeout.store(true, Ordering::SeqCst);
@@ -408,7 +469,8 @@ fn process_interrupts(locked: bool) -> PgResult<()> {
         if c.0.pending.load(Ordering::Relaxed) {
             c.reset();
             if c.0.terminated.load(Ordering::SeqCst) {
-                return Err(PgError::new("57P01", TERMINATED));
+                let (code, message) = c.reason();
+                return Err(PgError::new(code, message));
             }
             if c.0.timeout.swap(false, Ordering::SeqCst) {
                 return Err(PgError::new("57014", "canceling statement due to statement timeout"));

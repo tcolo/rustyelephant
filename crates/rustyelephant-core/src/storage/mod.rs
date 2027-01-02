@@ -107,6 +107,9 @@ pub struct Txn {
     lock_timeout: Cell<u64>,
     /// deadlock_timeout: how long an automatic ANALYZE may be in the way
     patience: Cell<u64>,
+    /// synchronous_commit = off: its commit does not wait until it is on
+    /// disk. A crash may lose it, but nothing before it
+    pub relaxed: Cell<bool>,
     /// session-level advisory locks that the running statement has taken
     session_locks: RefCell<Vec<(LockTarget, LockMode)>>,
     /// the table lock it has queued for
@@ -225,7 +228,7 @@ struct Done {
 
 impl Txn {
     fn new(oxid: Oxid, snapshot: Csn, pid: i32) -> Txn {
-        Txn { oxid: Cell::new(oxid), snapshot: Cell::new(snapshot), known: Cell::new(false), hide: Cell::new(UndoLoc::MAX), started: Cell::new(UndoLoc::MAX), called: RefCell::default(), wait_on: RefCell::default(), pid, lock_timeout: Cell::new(0), patience: Cell::new(1000), session_locks: RefCell::default(), queued_lock: Cell::new(None), tables: RefCell::default(), read_committed: Cell::new(false), met_newer: Cell::new(false), recheck: Cell::default(), latest: Cell::new(false), queued: RefCell::default(), done: RefCell::default(), ended: Cell::new(false), reader: Cell::new(false), serial: Cell::default(), exempt: RefCell::default() }
+        Txn { oxid: Cell::new(oxid), snapshot: Cell::new(snapshot), known: Cell::new(false), hide: Cell::new(UndoLoc::MAX), started: Cell::new(UndoLoc::MAX), called: RefCell::default(), wait_on: RefCell::default(), pid, lock_timeout: Cell::new(0), patience: Cell::new(1000), relaxed: Cell::new(false), session_locks: RefCell::default(), queued_lock: Cell::new(None), tables: RefCell::default(), read_committed: Cell::new(false), met_newer: Cell::new(false), recheck: Cell::default(), latest: Cell::new(false), queued: RefCell::default(), done: RefCell::default(), ended: Cell::new(false), reader: Cell::new(false), serial: Cell::default(), exempt: RefCell::default() }
     }
 
     /// what read_version() needs to know its versions
@@ -1838,6 +1841,12 @@ impl Storage {
             let mut d = txn.done.borrow_mut();
             (std::mem::take(&mut d.ddl).into_iter().collect(), std::mem::take(&mut d.dropped))
         };
+        // XLogSetAsyncXactLSN(): sync_log() brings it to the disk. Not if one
+        // before it waits for that, or what it has dropped goes; and not
+        // after a failure, which only a checkpoint heals
+        if txn.relaxed.get() && g.committing.is_empty() && Vec::is_empty(&ddl) && dropped.is_empty() && !g.synced.has_failed() {
+            file = None;
+        }
         g.committing.push_back(Committing { end, csn, oxid: txn.oxid(), serial, written, ddl, dropped });
         if let Some(file) = file {
             let synced = g.synced.clone();
@@ -1900,6 +1909,22 @@ impl Storage {
     fn purge_all(&self) {
         while !self.share().purge.is_empty() && self.lock().purge(64) {
             std::thread::yield_now();
+        }
+    }
+
+    /// XLogBackgroundFlush(): bring the commits to the disk that did not
+    /// wait for it
+    pub fn sync_log(&self) -> PgResult<()> {
+        let (synced, file) = {
+            let g = self.share();
+            match g.wal.as_ref().filter(|w| w.sync) {
+                Some(w) => (g.synced.clone(), w.file()),
+                None => return Ok(()),
+            }
+        };
+        match synced.behind() {
+            Some(to) => synced.wait(&file, to).map(|_| ()),
+            None => Ok(()),
         }
     }
 

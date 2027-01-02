@@ -1789,3 +1789,72 @@ fn writes_in_batches() {
         s.abort(t).unwrap();
     }
 }
+
+/// synchronous_commit = off: if the power fails, the log may end before the
+/// last commits, but it never has one without those before it
+#[test]
+fn commits_that_do_not_wait() {
+    let dir = tmpdir("relaxed");
+    let s = Storage::open(Some(&dir), Options::default()).unwrap();
+    setup(&s, 780);
+    let put = |i: i64, relaxed: bool| {
+        let t = s.begin();
+        t.relaxed.set(relaxed);
+        s.write(&t, 780, k(i), WriteMode::Insert, Some(row(i, "r"))).unwrap();
+        s.commit(t).unwrap();
+    };
+    let synced = || s.share().synced.behind().is_none();
+    let file = || fs::read_dir(dir.join("wal")).unwrap().map(|f| f.unwrap().path()).next().unwrap();
+    // how many rows there are if the file ends at `end`
+    let after = |end: u64| {
+        let other = tmpdir("relaxed-after");
+        fs::create_dir_all(other.join("wal")).unwrap();
+        fs::create_dir_all(other.join("trees")).unwrap();
+        for d in ["", "trees"] {
+            for f in fs::read_dir(dir.join(d)).unwrap().map(|f| f.unwrap().path()).filter(|f| f.is_file()) {
+                fs::copy(&f, other.join(d).join(f.file_name().unwrap())).unwrap();
+            }
+        }
+        let bytes = fs::read(file()).unwrap();
+        fs::write(other.join("wal").join(file().file_name().unwrap()), &bytes[..end as usize]).unwrap();
+        let o = Storage::open(Some(&other), Options::default()).unwrap();
+        let t = o.begin();
+        let v: Vec<i64> = values(&o, &t, 780).into_iter().map(|v| v.0).collect();
+        drop(t);
+        drop(o);
+        fs::remove_dir_all(&other).unwrap();
+        v
+    };
+    let end = || wal::valid_end(&file()).unwrap();
+    put(0, false);
+    assert!(synced());
+    let first = end();
+    put(1, true);
+    put(2, true);
+    assert!(!synced());
+    // others see it at once
+    let r = s.begin();
+    assert_eq!(values(&s, &r, 780).len(), 3);
+    s.commit(r).unwrap();
+    assert_eq!(after(first), [0]);
+    for cut in first..end() {
+        let v = after(cut);
+        assert!(v == [0] || v == [0, 1], "{v:?}");
+    }
+    assert_eq!(after(end()), [0, 1, 2]);
+    s.sync_log().unwrap();
+    assert!(synced());
+    // one that waits takes those before it along
+    put(3, true);
+    assert!(!synced());
+    put(4, false);
+    assert!(synced());
+    // to drop a table is never done without the log
+    let t = s.begin();
+    t.relaxed.set(true);
+    s.drop_tree(&t, 780);
+    s.commit(t).unwrap();
+    assert!(synced());
+    drop(s);
+    fs::remove_dir_all(&dir).unwrap();
+}

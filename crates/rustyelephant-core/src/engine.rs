@@ -716,6 +716,8 @@ struct TxnState {
     /// of the extended protocol, and nothing has run in it so far: the first
     /// statement is no part of a block yet (XACT_FLAGS_PIPELINING)
     first: bool,
+    /// transaction_timeout
+    timer: Option<crate::interrupt::TransactionTimer>,
 }
 
 /// The settings when a transaction block began, and those to have when it
@@ -748,7 +750,7 @@ struct Modes {
 
 impl TxnState {
     fn new(txn: Txn, implicit: bool, modes: Modes) -> Self {
-        TxnState { txn, savepoints: Vec::new(), failed: false, implicit, modes, snapshot_set: false, start: crate::datetime::now_usecs(), first: false }
+        TxnState { txn, savepoints: Vec::new(), failed: false, implicit, modes, snapshot_set: false, start: crate::datetime::now_usecs(), first: false, timer: None }
     }
 
     /// The check hooks of transaction_isolation, _read_only and _deferrable
@@ -2229,6 +2231,8 @@ pub struct Session {
     ri: crate::ri::RiState,
     /// the statement runs in its own transaction
     autocommit_stmt: bool,
+    /// transaction_timeout has been set
+    new_limit: bool,
     /// for the CALL or DO about to run: the transaction that it may end
     /// (without its handle)
     procedure: Option<TxnState>,
@@ -2976,7 +2980,7 @@ impl Session {
         let cursors: Arc<Mutex<Cursors>> = Default::default();
         let prepared: Arc<Mutex<PreparedStatements>> = Default::default();
         let info = SessionInfo { prepared: prepared.clone(), query: "".into(), portal: None, reset_to: Default::default(), counted: Default::default(), activity: Default::default(), user: user.to_string(), me: Default::default(), database: db.name.clone(), settings: Arc::new(settings.clone()), prng: Default::default(), seq: Some(Arc::new(crate::sequence::SeqSession::new(db.clone()))), pid: 0, set_config: Default::default(), txn_snapshot: None, fn_args: None, in_block: false, calls: Default::default(), cursors: cursors.clone(), temp_files: Default::default(), portals: Default::default(), transitions: Default::default(), temp: Arc::new(names::Temporary { schema: format!("pg_temp_{}", db.free_slot()), ..Default::default() }) };
-        Session { db, late_notices: vec![], interrupt: Default::default(), txn: None, info, settings, tz, ri: Default::default(), autocommit_stmt: false, procedure: None, renewed: None, pending_copy: None, after_copy: vec![], copy_buf: Vec::new(), copy_too_large: false, prepared, cursors, guc: None, identity: Default::default(), depth: 0, superuser: false, dest: None, source: None }
+        Session { db, late_notices: vec![], interrupt: Default::default(), txn: None, info, settings, tz, ri: Default::default(), autocommit_stmt: false, new_limit: false, procedure: None, renewed: None, pending_copy: None, after_copy: vec![], copy_buf: Vec::new(), copy_too_large: false, prepared, cursors, guc: None, identity: Default::default(), depth: 0, superuser: false, dest: None, source: None }
     }
 
     /// Is the role that logged in a superuser?
@@ -3330,7 +3334,7 @@ impl Session {
             let _ = self.db.storage.abort(t.txn);
             Err(e)
         } else {
-            self.db.storage.commit(t.txn)
+            self.commit(t.txn)
         };
         self.end_settings(r.is_ok());
         self.count_end(r.is_ok());
@@ -3392,6 +3396,8 @@ impl Session {
         if t.savepoints.is_empty() {
             let done = std::mem::replace(&mut t.txn, self.db.storage.begin_for(self.info.pid));
             let _ = self.db.storage.abort(done);
+            // (only what runs has to end: AbortTransaction())
+            t.timer = None;
         }
     }
 
@@ -3403,7 +3409,25 @@ impl Session {
             read_only: set("default_transaction_read_only") == "on",
             deferrable: set("default_transaction_deferrable") == "on",
         };
-        TxnState::new(self.db.storage.begin_for(self.info.pid), implicit, modes)
+        let timer = self.interrupt.transaction_ends_after(self.millis("transaction_timeout"));
+        TxnState { timer, ..TxnState::new(self.db.storage.begin_for(self.info.pid), implicit, modes) }
+    }
+
+    /// synchronous_commit = off: the commit does not wait for the disk
+    fn commit(&self, t: crate::storage::Txn) -> PgResult<()> {
+        // (what is about to be committed is not ended by a timeout any more)
+        self.interrupt.transaction_ends();
+        t.relaxed.set(self.settings.get("synchronous_commit").is_some_and(|s| s == "off"));
+        self.db.storage.commit(t)
+    }
+
+    /// How long the session may wait for its client, which has got a
+    /// ReadyForQuery, and how it ends after that
+    pub fn patience(&self) -> Option<(std::time::Duration, crate::interrupt::Reason)> {
+        use crate::interrupt::{IDLE_IN_TRANSACTION, IDLE_SESSION};
+        let (name, reason) = if self.txn.is_some() { ("idle_in_transaction_session_timeout", IDLE_IN_TRANSACTION) } else { ("idle_session_timeout", IDLE_SESSION) };
+        let ms = self.millis(name);
+        (ms > 0).then(|| (std::time::Duration::from_millis(ms), reason))
     }
 
     /// Show a transaction's modes in transaction_isolation and so on
@@ -3767,6 +3791,13 @@ impl Session {
                 }
             }
         }
+        // assign_transaction_timeout(): one that runs already stays
+        if std::mem::take(&mut self.new_limit) {
+            let ms = self.millis("transaction_timeout");
+            if let Some(t) = self.txn.as_mut().filter(|t| !t.failed && (ms == 0 || t.timer.is_none())) {
+                t.timer = self.interrupt.transaction_ends_after(ms);
+            }
+        }
         r
     }
 
@@ -3875,6 +3906,7 @@ impl Session {
         }
         self.settings.insert(name.to_string(), value);
         self.info.settings = Arc::new(self.settings.clone());
+        self.new_limit |= name == "transaction_timeout";
         if name == "application_name" {
             self.show_application();
         }
@@ -4055,7 +4087,7 @@ impl Session {
                         self.end_settings(false);
                         return Err(e);
                     }
-                    let done = storage.commit(t.txn);
+                    let done = self.commit(t.txn);
                     self.end_settings(done.is_ok());
                     done?;
                     let mut r = ExecResult { notices: self.take_notices(), ..ExecResult::command("COMMIT") };
@@ -4237,11 +4269,11 @@ impl Session {
                 if let Err(e) = self.start_serializable(stmt, &state) {
                     break Err(e);
                 }
-                self.procedure = non_atomic.then(|| TxnState { txn: Txn::none(self.info.pid), savepoints: vec![], ..state });
+                self.procedure = non_atomic.then(|| TxnState { txn: Txn::none(self.info.pid), savepoints: vec![], timer: None, ..state });
                 let mut r = self.execute_inner(stmt, &state.txn, params, param_types);
                 self.procedure = None;
                 if let Some(now) = self.renewed.take() {
-                    (state.modes, state.start, state.snapshot_set) = (now.modes, now.start, true);
+                    (state.modes, state.start, state.snapshot_set, state.timer) = (now.modes, now.start, true, now.timer);
                     ended = true;
                     break r;
                 }
@@ -4331,7 +4363,7 @@ impl Session {
             };
             self.ri.reset();
             match result {
-                Ok(mut v) => match storage.commit(state.txn) {
+                Ok(mut v) => match self.commit(state.txn) {
                     Ok(()) => {
                         v.notices.extend(storage.notifications.take_warning(self.info.pid).map(|w| ("WARNING", w)));
                         return Ok(v);
@@ -4503,7 +4535,7 @@ impl Session {
             r = self.run_deferred(&mut t);
         }
         let r = match r {
-            Ok(()) if commit => db.storage.commit(t.txn),
+            Ok(()) if commit => self.commit(t.txn),
             Ok(()) => db.storage.abort(t.txn),
             Err(e) => db.storage.abort(t.txn).and(Err(e)),
         };
