@@ -594,7 +594,10 @@ pub fn resolve<'c>(cat: &'c Catalog, info: &SessionInfo, rel: TargetRel<'c>, cmd
                 }
                 let mut checks: Vec<(String, BExpr)> = if cmd == Command::Delete { vec![] } else { checks.into_iter().filter_map(|(n, q)| q.map(|q| (n, q))).collect() };
                 let barriers = barriers.into_iter().rev().enumerate().map(|(i, q)| policy::secure(i as u32, q));
-                let mut quals = if cmd == Command::Insert { vec![] } else { barriers.chain(quals).collect() };
+                let mut quals: Vec<BExpr> = if cmd == Command::Insert { vec![] } else { barriers.chain(quals).collect() };
+                // (the ctid that a view shows comes after the columns)
+                let n = table.columns.len();
+                columns.iter_mut().chain(&mut quals).chain(checks.iter_mut().map(|c| &mut c.1)).chain(visible.iter_mut().map(|c| &mut c.1)).for_each(|e| *e = e.transform(&mut |x| matches!(x, BExpr::Column(c) if *c >= n).then_some(BExpr::Ctid)));
                 if let Some(map) = crate::generated::target_map(cat, info, table)? {
                     columns.iter_mut().chain(&mut quals).chain(checks.iter_mut().map(|c| &mut c.1)).chain(visible.iter_mut().map(|c| &mut c.1)).for_each(|e| *e = substitute(e, &map));
                 }

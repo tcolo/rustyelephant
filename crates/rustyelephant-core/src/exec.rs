@@ -821,7 +821,7 @@ pub(crate) fn run(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sin
     r
 }
 
-fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> PgResult<bool> {
+pub(crate) fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> PgResult<bool> {
     crate::stack::check_stack_depth()?;
     if ctx.noting.get()
         && let Some(r) = crate::cursors::noting(p, ctx, outer, sink)

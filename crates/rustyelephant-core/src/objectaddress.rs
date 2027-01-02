@@ -92,6 +92,10 @@ pub fn describe(cat: &Catalog, sess: &SessionInfo, class: u32, oid: u32, sub: i3
             let t = find("pg_collation")?;
             format!("collation {}", named(&t.text("collname"), t.oid("collnamespace")))
         }
+        2607 => {
+            let t = find("pg_conversion")?;
+            format!("conversion {}", named(&t.text("conname"), t.oid("connamespace")))
+        }
         2606 => {
             let t = find("pg_constraint")?;
             let name = &t.text("conname");

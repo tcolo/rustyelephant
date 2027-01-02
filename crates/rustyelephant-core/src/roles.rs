@@ -1291,7 +1291,7 @@ fn target(cat: &Catalog, class: u32, oid: u32) -> Option<Target> {
         CLASS_STATEXT => of(Kind::Statistics, names::bare(&crate::statext::by_oid(cat, oid)?.key)),
         CLASS_OPCLASS => of(Kind::OpClass, names::bare(&cat.opclasses.classes.iter().find(|o| o.oid == oid)?.key)),
         CLASS_OPFAMILY => of(Kind::OpFamily, names::bare(&cat.opclasses.families.iter().find(|o| o.oid == oid)?.key)),
-        CLASS_TSDICT | CLASS_TSCONFIG => {
+        CLASS_TSDICT | CLASS_TSCONFIG | crate::acl::CLASS_COLLATION | crate::acl::CLASS_CONVERSION => {
             let c = crate::tsearch::objects::Class::of(class)?;
             of(c.kind(), names::bare(&cat.ts_object(c, oid)?.key))
         }
@@ -1304,7 +1304,7 @@ fn target(cat: &Catalog, class: u32, oid: u32) -> Option<Target> {
         CLASS_LANGUAGE => of(Kind::Language, crate::syscat::language(oid)?),
         crate::event_trigger::CLASS => of(Kind::EventTrigger, &cat.event_triggers.iter().find(|t| t.oid == oid)?.name),
         crate::large::CLASS => of(Kind::LargeObject, &oid.to_string()),
-        CLASS_TABLESPACE => of(Kind::Tablespace, if oid == 1663 { "pg_default" } else { "pg_global" }),
+        CLASS_TABLESPACE => of(Kind::Tablespace, &crate::tablespace::name(cat, oid)?),
         _ => None,
     }
 }
@@ -1409,11 +1409,7 @@ fn objects(cat: &Catalog, info: &SessionInfo, g: &GrantStmt) -> PgResult<Vec<Tar
                     }
                     Kind::ForeignDataWrapper => (CLASS_WRAPPER, cat.foreign.wrapper_named(n)?.oid),
                     Kind::ForeignServer => (CLASS_SERVER, cat.foreign.server_named(n)?.oid),
-                    Kind::Tablespace => match n.as_str() {
-                        "pg_default" => (CLASS_TABLESPACE, 1663),
-                        "pg_global" => (CLASS_TABLESPACE, 1664),
-                        _ => return pg_err!(code::UNDEFINED_OBJECT, "tablespace \"{n}\" does not exist"),
-                    },
+                    Kind::Tablespace => (CLASS_TABLESPACE, crate::tablespace::named(cat, n)?),
                     Kind::LargeObject => {
                         // ExecGrant_Largeobject()
                         let oid = crate::adt::basic::oidin(n)?;
@@ -1518,7 +1514,7 @@ fn describe(cat: &Catalog, class: u32, oid: u32) -> String {
         CLASS_TYPE => format!("type {}", format_type_be(oid)),
         CLASS_STATEXT => crate::statext::by_oid(cat, oid).map_or(String::new(), |s| s.describe()),
         CLASS_OPCLASS | CLASS_OPFAMILY => crate::opclasscmds::describe(cat, class == CLASS_OPCLASS, oid).unwrap_or_default(),
-        CLASS_TSDICT | CLASS_TSCONFIG => crate::tsearch::objects::Class::of(class).and_then(|c| crate::tsearch::objects::describe(cat, c, oid)).unwrap_or_default(),
+        CLASS_TSDICT | CLASS_TSCONFIG | crate::acl::CLASS_COLLATION | crate::acl::CLASS_CONVERSION => crate::tsearch::objects::Class::of(class).and_then(|c| crate::tsearch::objects::describe(cat, c, oid)).unwrap_or_default(),
         CLASS_OPERATOR => format!("operator {}", crate::operatorcmds::format(oid).unwrap_or_default()),
         CLASS_SCHEMA => format!("schema {}", cat.schemas.iter().find(|s| s.1.oid == oid).map_or(String::new(), |s| s.0.clone())),
         CLASS_WRAPPER | CLASS_SERVER => crate::foreign::describe(cat, class, oid).unwrap_or_default(),
@@ -2212,10 +2208,11 @@ pub fn clean(db: &Database, txn: &Txn, info: &SessionInfo) -> PgResult<()> {
             CLASS_SUBSCRIPTION => new.subscriptions.iter().any(|p| p.oid == *oid),
             CLASS_PUBLICATION => new.publications.iter().any(|p| p.oid == *oid),
             CLASS_STATEXT => new.statexts.iter().any(|o| o.oid == *oid),
-            CLASS_TSDICT | CLASS_TSCONFIG => new.tsearch.iter().any(|o| o.oid == *oid),
+            CLASS_TSDICT | CLASS_TSCONFIG | crate::acl::CLASS_COLLATION | crate::acl::CLASS_CONVERSION => new.tsearch.iter().any(|o| o.oid == *oid),
             CLASS_OPFAMILY => new.opclasses.families.iter().any(|o| o.oid == *oid),
             CLASS_SCHEMA => schemas.contains(oid),
             crate::event_trigger::CLASS => new.event_triggers.iter().any(|t| t.oid == *oid),
+            CLASS_TABLESPACE => new.tablespaces.iter().any(|t| t.oid == *oid),
             _ => continue,
         };
         if there && r.columns.is_empty() {

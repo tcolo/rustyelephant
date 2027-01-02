@@ -2091,7 +2091,13 @@ impl<'a> Binder<'a> {
             SelectItem::Expr { expr, alias } => {
                 let (e, ty) = self.bind_expr(expr)?;
                 let collation = crate::collate::last();
-                let name = alias.clone().unwrap_or_else(|| figure_colname(expr));
+                // (a subquery has the name of its column, which * or VALUES
+                // do not say)
+                let below = match (expr, &e) {
+                    (Expr::ScalarSubquery(q, _), BExpr::SubLink { plan, .. }) if !matches!(q.targets.first(), Some(SelectItem::Expr { .. })) => plan.columns.first().map(|c| c.name.clone()),
+                    _ => None,
+                };
+                let name = alias.clone().or(below).unwrap_or_else(|| figure_colname(expr));
                 let (table_oid, attnum) = self.column_origin(expr);
                 Ok(vec![(e, OutputColumn { name, ty, table_oid, attnum, collation })])
             }

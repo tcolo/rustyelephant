@@ -2,8 +2,15 @@
 
 use rustyelephant_core::{Database, Session};
 
+/// (see semi_joins() for the stack)
 #[test]
 fn hidden_rows_do_not_reach_conditions() {
+    let size = 64 << 20;
+    rustyelephant_core::stack::set_stack_size(size);
+    std::thread::Builder::new().stack_size(size).spawn(hidden_rows).unwrap().join().unwrap();
+}
+
+fn hidden_rows() {
     let mut s = Session::new(Database::new("postgres"), "postgres");
     let mut run = |sql: &str| s.execute_sql(sql).into_iter().map(|r| r.map(|x| x.rows.len()).map_err(|e| e.message)).last().unwrap();
     for sql in [
@@ -22,7 +29,8 @@ fn hidden_rows_do_not_reach_conditions() {
             // (a tenant that is NULL makes the policy NULL, not false)
             assert_eq!(run("SELECT id FROM t WHERE 100 / q > 0"), Ok(2000), "{policy}, {set}");
             // the row is looked up in an index for each row of dim
-            assert!(run("SELECT t.id FROM t JOIN dim ON k = q AND 100 / q > k").is_ok_and(|n| n > 0), "{policy}, {set}");
+            let joined = run("SELECT t.id FROM t JOIN dim ON k = q AND 100 / q > k");
+            assert!(joined.as_ref().is_ok_and(|n| *n > 0), "{policy}, {set}: {joined:?}");
         }
     }
 }

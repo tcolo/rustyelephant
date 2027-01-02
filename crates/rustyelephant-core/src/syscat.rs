@@ -1352,13 +1352,12 @@ fn shipped(def: &RelDef) -> &'static [Row] {
         ("pg_description", include_str!("pgcat/rows/pg_description.tsv")),
         // (the pseudo-types)
         ("pg_type", include_str!("pgcat/rows/pg_type.tsv")),
-        ("pg_conversion", include_str!("pgcat/rows/pg_conversion.tsv")),
         ("sql_features", include_str!("pgcat/rows/sql_features.tsv")),
         ("sql_implementation_info", include_str!("pgcat/rows/sql_implementation_info.tsv")),
         ("sql_parts", include_str!("pgcat/rows/sql_parts.tsv")),
         ("sql_sizing", include_str!("pgcat/rows/sql_sizing.tsv")),
     ];
-    static ROWS: [OnceLock<Vec<Row>>; 16] = [const { OnceLock::new() }; 16];
+    static ROWS: [OnceLock<Vec<Row>>; 15] = [const { OnceLock::new() }; 15];
     let Some(k) = FILES.iter().position(|f| f.0 == def.name) else { return &[] };
     ROWS[k].get_or_init(|| {
         let cols = columns(def);
@@ -1394,6 +1393,10 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
     }
     let cols = columns(def);
     let mut out = if def.kind == 'r' { shipped(def).to_vec() } else { vec![] };
+    if def.oid == 2609 && !cat.tsearch.is_empty() {
+        // (a built-in object that was changed has its comment with it)
+        out.retain(|r| !cat.tsearch.iter().any(|x| r[0] == Datum::Oid(x.oid) && r[1] == Datum::Oid(x.class().oid())));
+    }
     let mut push = |vals: Vec<(&str, Datum)>| out.push(row(cols, vals));
     let user = cat.sec.role_name(ROLE_OID);
     let db = sess.database.clone();
@@ -1414,6 +1417,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("relowner", o(ROLE_OID)),
                     ("relam", o(if tb.partitioned() || tb.foreign.is_some() { 0 } else { AM_HEAP })),
                     ("relfilenode", o(if tb.partitioned() || tb.foreign.is_some() { 0 } else { tb.oid })),
+                    ("reltablespace", o(tb.tablespace)),
                     ("relispartition", b(tb.bound.is_some())),
                     ("relhassubclass", b(cat.children.contains_key(&tb.oid))),
                     ("relpartbound", if tb.bound.is_some() { t(format!("{{PARTITIONBOUND :relid {}}}", tb.oid)) } else { Datum::Null }),
@@ -1450,6 +1454,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                         ("relallvisible", i4(cat.stats.get(&ix.oid).map_or(0, |s| s.visible) as i64)),
                         ("relallfrozen", i4(cat.stats.get(&ix.oid).map_or(0, |s| s.frozen) as i64)),
                         ("relfilenode", o(if tb.partitioned() { 0 } else { ix.oid })),
+                        ("reltablespace", o(ix.more.as_ref().map_or(0, |m| m.tablespace))),
                         ("relpersistence", if tb.unlogged { t("u") } else { persistence(&tb.name) }),
                         ("relkind", t(if tb.partitioned() { "I" } else { "i" })),
                         ("relnatts", i2(ix.all().len() as i64)),
@@ -2689,7 +2694,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 ]);
             }
         }
-        (PC, "pg_collation" | "pg_ts_parser" | "pg_ts_template" | "pg_ts_dict" | "pg_ts_config" | "pg_ts_config_map") => crate::tsearch::objects::rows(cat, def.name, &mut push),
+        (PC, "pg_collation" | "pg_conversion" | "pg_ts_parser" | "pg_ts_template" | "pg_ts_dict" | "pg_ts_config" | "pg_ts_config_map") => crate::tsearch::objects::rows(cat, def.name, &mut push),
         (PC, "pg_opfamily") => {
             for f in &cat.opclasses.families {
                 push(vec![("oid", o(f.oid)), ("opfmethod", o(f.method)), ("opfname", t(names::bare(&f.key))), ("opfnamespace", o(ns_oid(cat, &f.key))), ("opfowner", o(ROLE_OID))]);
@@ -2789,12 +2794,14 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             ]);
         }
         (PC, "pg_tablespace") => {
-            push(vec![("oid", o(1663)), ("spcname", t("pg_default")), ("spcowner", o(ROLE_OID))]);
-            push(vec![("oid", o(1664)), ("spcname", t("pg_global")), ("spcowner", o(ROLE_OID))]);
+            for x in &crate::tablespace::all(cat) {
+                let options = if x.options.is_empty() { Datum::Null } else { ArrayVal::new(crate::tablespace::options(x).into_iter().map(t).collect(), &DataType::Text) };
+                push(vec![("oid", o(x.oid)), ("spcname", t(&x.name)), ("spcowner", o(ROLE_OID)), ("spcoptions", options)]);
+            }
         }
         (PC, "pg_tables") => {
             for tb in cat.tables.values().filter(|x| x.matview.is_none() && x.foreign.is_none()) {
-                push(vec![("schemaname", t(names::schema_of(&tb.name))), ("tablename", t(names::bare(&tb.name))), ("tableowner", t(&user)), ("tablespace", Datum::Null), ("hasindexes", b(!table_indexes(tb).is_empty())), ("hastriggers", b(has_triggers(cat, tb.oid, Some(tb)))), ("rowsecurity", b(crate::policy::flags(cat, tb.oid).0))]);
+                push(vec![("schemaname", t(names::schema_of(&tb.name))), ("tablename", t(names::bare(&tb.name))), ("tableowner", t(&user)), ("tablespace", crate::tablespace::shown(cat, tb.tablespace)), ("hasindexes", b(!table_indexes(tb).is_empty())), ("hastriggers", b(has_triggers(cat, tb.oid, Some(tb)))), ("rowsecurity", b(crate::policy::flags(cat, tb.oid).0))]);
             }
             for d in rels().iter().filter(|d| d.kind == 'r') {
                 push(vec![("schemaname", t(d.schema)), ("tablename", t(d.name)), ("tableowner", t(&user)), ("tablespace", Datum::Null)]);
@@ -2841,7 +2848,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("schemaname", t(names::schema_of(&tb.name))),
                     ("matviewname", t(names::bare(&tb.name))),
                     ("matviewowner", t(&user)),
-                    ("tablespace", Datum::Null),
+                    ("tablespace", crate::tablespace::shown(cat, tb.tablespace)),
                     ("hasindexes", b(!table_indexes(tb).is_empty())),
                     ("ispopulated", b(m.populated)),
                     ("definition", t(crate::viewdef::viewdef(cat, sess, &m.view, false))),
@@ -2895,7 +2902,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
         (PC, "pg_indexes") => {
             for tb in cat.tables.values() {
                 for ix in table_indexes(tb) {
-                    push(vec![("schemaname", t(names::schema_of(&tb.name))), ("tablename", t(names::bare(&tb.name))), ("indexname", t(&ix.name)), ("tablespace", Datum::Null), ("indexdef", t(index_def(tb, &ix, false)))]);
+                    push(vec![("schemaname", t(names::schema_of(&tb.name))), ("tablename", t(names::bare(&tb.name))), ("indexname", t(&ix.name)), ("tablespace", crate::tablespace::shown(cat, ix.more.as_ref().map_or(0, |m| m.tablespace))), ("indexdef", t(index_def(tb, &ix, false)))]);
                 }
             }
         }
@@ -3953,6 +3960,8 @@ pub enum CatFunc {
     FloatCombine(usize),
     /// of the relation ('r'), its indexes ('i') or all ('a')
     RelationSize(char),
+    /// pg_tablespace_location() or pg_tablespace_size()
+    Tablespace { size: bool },
     GinCleanPendingList,
     SizePretty,
     QuoteIdent,
@@ -4412,6 +4421,9 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
             } else if value != "default" && !name.eq_ignore_ascii_case("search_path") && !name.to_lowercase().starts_with("transaction_") {
                 value = crate::engine::check_setting(&name.to_lowercase(), &value)?;
             }
+            if name == "client_encoding" {
+                crate::encoding::set_client(crate::encoding::number(&value));
+            }
             sess.set_config.lock().unwrap_or_else(|e| e.into_inner()).push((name, value.clone(), args.get(2) == Some(&Datum::Bool(true))));
             t(value)
         }
@@ -4528,6 +4540,19 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
             }
             _ => Datum::Null,
         },
+        F::Tablespace { size } => {
+            if args[0].is_null() {
+                return Ok(Datum::Null);
+            }
+            let oid = match &args[0] {
+                Datum::Text(n) => crate::tablespace::named(cat, n)?,
+                _ => oid_arg(0),
+            };
+            match size {
+                true => crate::tablespace::size(cat, sess, sess.seq.as_ref().map(|s| &*s.db.storage), oid)?,
+                false => Datum::Text(crate::tablespace::location(cat, oid)?),
+            }
+        }
         F::RelationSize(which) => {
             let fork = args.get(1).map_or("main".to_string(), |d| d.to_text().unwrap_or_default());
             if args.iter().any(Datum::is_null) {
@@ -5023,6 +5048,7 @@ mod tests {
     fn sample() -> Catalog {
         let mut cat = Catalog::new();
         let tb = Table {
+            tablespace: 0,
             name: "customers".into(),
             oid: 16390,
             columns: vec![

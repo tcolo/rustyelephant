@@ -86,6 +86,10 @@ impl Database {
         if !left.is_empty() {
             s.drop_schemas(left)?;
         }
+        s.with_read_txn(|db, txn, info| {
+            crate::tablespace::settle(&db.storage, &*db.catalog(txn, info)?);
+            Ok(())
+        })?;
         drop(s);
         db.stats.begin(kept, db.storage.stats().counters());
         Ok(db)
@@ -377,6 +381,13 @@ impl Database {
                 continue;
             }
             if crate::foreign::load(&mut cat.foreign, &kind, &r) {
+                continue;
+            }
+            if kind == "tablespace" {
+                match crate::tablespace::Tablespace::load(oid, sql) {
+                    Some(t) => cat.tablespaces.push(t),
+                    None => eprintln!("catalog: the definition of a tablespace (oid {oid}) cannot be read; stored as: {sql}"),
+                }
                 continue;
             }
             if kind == "evttrigger" {
@@ -1255,6 +1266,11 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
     if !defines(stmt) {
         return None;
     }
+    let placed = match crate::tablespace::chosen(cat, info, stmt) {
+        Ok(s) => s,
+        Err(e) => return Some(Err(e)),
+    };
+    let stmt = placed.as_ref().unwrap_or(stmt);
     let ps = planner_settings(&info.settings);
     let part = Part { storage, cat, info, params, param_types, ps: &ps, checked: false, client: None, rewritten: false, keep: None };
     Some((|| {
@@ -1370,6 +1386,7 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
             Statement::Comment { on: crate::ast::CommentOn::Cast(s, t), text } => crate::castcmds::comment(storage, txn, cat, info, s, t, text.clone().filter(|t| !t.is_empty())),
             Statement::CreateOperator { name, defs } => crate::operatorcmds::create(storage, txn, cat, info, name, defs),
             Statement::CreateTsObject { class, name, defs } => crate::tsearch::commands::create(storage, txn, cat, info, *class, name, defs),
+            Statement::CreateConversion { name, default, from, to, func } => crate::tsearch::commands::create_conversion(storage, txn, cat, info, name, *default, from, to, func),
             Statement::CreateCollation { name, defs, locs, if_not_exists } => crate::tsearch::commands::create_collation(storage, txn, cat, info, name, defs, locs, *if_not_exists),
             Statement::RefreshCollation { name } => crate::tsearch::commands::refresh_collation(storage, txn, cat, info, name),
             Statement::AlterTsDictionary { name, defs } => crate::tsearch::commands::alter_dictionary(storage, txn, cat, info, name, defs),
@@ -1392,10 +1409,17 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
                 }
                 let there = cat.relation_exists(&c.name);
                 let (expanded, (indexes, statistics)) = if c.likes.is_empty() || (there && c.if_not_exists) { (None, (vec![], vec![])) } else { crate::like::expand(cat, info, c).map(|(c, i, s)| (Some(c), (i, s)))? };
-                let c = expanded.as_ref().unwrap_or(c);
+                // (the keys that came from there have a tablespace, too)
+                let expanded = match expanded.map(Statement::CreateTable) {
+                    Some(s) => crate::tablespace::chosen(cat, info, &s)?.or(Some(s)),
+                    None => None,
+                };
+                let c = if let Some(Statement::CreateTable(x)) = &expanded { x } else { c };
                 let r = create_table(storage, txn, cat, info, c)?;
                 for i in &indexes {
                     let cat = db.catalog(txn, info)?;
+                    let i = crate::tablespace::chosen(&cat, info, &Statement::CreateIndex(i.clone()))?.unwrap_or_else(|| Statement::CreateIndex(i.clone()));
+                    let Statement::CreateIndex(i) = &i else { unreachable!("it was one") };
                     create_index(db, txn, &cat, info, i)?;
                 }
                 for s in &statistics {
@@ -1406,7 +1430,7 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
                 }
                 Ok(r)
             }
-            Statement::CreateTableAs { name, if_not_exists, columns, query, with_data, select_into, on_commit, options } => {
+            Statement::CreateTableAs { name, if_not_exists, columns, query, with_data, select_into, on_commit, options, tablespace } => {
                 // ExecCreateTableAs(): the table takes the query's output
                 // columns, then INSERT INTO name query fills it
                 let tag = if *select_into { "SELECT" } else { "CREATE TABLE AS" };
@@ -1448,6 +1472,10 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
                 }
                 c.on_commit = *on_commit;
                 c.options = options.clone();
+                c.tablespace = tablespace.clone();
+                if c.tablespace.is_some() {
+                    c.source.clear();
+                }
                 create_table(storage, txn, cat, info, &c)?;
                 if !*with_data {
                     return Ok(ExecResult::command("CREATE TABLE AS"));
@@ -1497,6 +1525,8 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
             Statement::DropStats { names, if_exists, cascade } => crate::statext::drop(db, txn, cat, info, names, *if_exists, *cascade, ri),
             Statement::Comment { on: crate::ast::CommentOn::Statistics(name), text } => crate::statext::comment(storage, txn, cat, info, name, text.clone().filter(|t| !t.is_empty())),
             Statement::Policy(s) => crate::policy::run(storage, txn, cat, info, s),
+            Statement::Tablespace(s) => crate::tablespace::run(db, txn, cat, info, s),
+            Statement::MoveAll { kind, from, roles, to, nowait } => crate::tablespace::move_all(db, txn, cat, info, *kind, from, roles, to, *nowait),
             Statement::EventTrigger(s) => crate::event_trigger::run(db, txn, cat, info, s),
             Statement::Foreign(s) => crate::foreign::run(db, txn, cat, info, s, ri),
             Statement::Publication(s) => crate::publication::run(storage, txn, cat, info, s),
@@ -1546,7 +1576,7 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
                 }
                 Ok(r)
             }
-            Statement::AlterIndexOptions { name, if_exists, actions } => alter_index_options(storage, txn, cat, name, *if_exists, actions),
+            Statement::AlterIndexOptions { name, if_exists, actions } => alter_index_options(storage, txn, cat, info, name, *if_exists, actions),
             Statement::AlterIndexRename { name, to, if_exists } => alter_index_rename(storage, txn, cat, info, name, to, *if_exists),
             Statement::DropIndex { names, if_exists } => {
                 let mut notices = vec![];
@@ -1737,7 +1767,7 @@ fn table_of_columns(name: &str, columns: &[(String, DataType)]) -> PgResult<Crea
 
 /// The table of a materialized view, without rows
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn create_matview_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, name: &str, columns: &[(String, DataType)], options: &[crate::reloptions::RelOption], query: crate::ast::CreateViewStmt) -> PgResult<()> {
+pub(crate) fn create_matview_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, name: &str, columns: &[(String, DataType)], options: &[crate::reloptions::RelOption], tablespace: &Option<String>, query: crate::ast::CreateViewStmt) -> PgResult<()> {
     let mut c = table_of_columns(name, columns)?;
     let names: Vec<String> = columns.iter().map(|x| x.0.clone()).collect();
     let q = Binder::plain(cat, info).bind_select(&query.query)?;
@@ -1745,6 +1775,7 @@ pub(crate) fn create_matview_table(storage: &Storage, txn: &Txn, cat: &Catalog, 
         x.collate = own;
     }
     c.options = options.to_vec();
+    c.tablespace = tablespace.clone();
     c.matview = Some(Box::new((query.query, query.query_sql, false)));
     // (the text of the statement does not have the query)
     c.source.clear();
@@ -1869,6 +1900,8 @@ pub(crate) fn defines(stmt: &Statement) -> bool {
             | Statement::RenameRule { .. }
             | Statement::Policy(_)
             | Statement::EventTrigger(_)
+            | Statement::Tablespace(_)
+            | Statement::MoveAll { .. }
             | Statement::Foreign(_)
             | Statement::Publication(_)
             | Statement::Subscription(_)
@@ -1900,6 +1933,7 @@ pub(crate) fn defines(stmt: &Statement) -> bool {
             | Statement::DropCast { .. }
             | Statement::CreateTsObject { .. }
             | Statement::CreateCollation { .. }
+            | Statement::CreateConversion { .. }
             | Statement::RefreshCollation { .. }
             | Statement::AlterTsDictionary { .. }
             | Statement::AlterTsConfig(_)
@@ -1988,6 +2022,12 @@ pub(crate) fn check_setting(name: &str, value: &str) -> PgResult<String> {
             None => return pg_err!(code::INVALID_PARAMETER_VALUE, "parameter \"{name}\" requires a Boolean value"),
         },
         // an empty path shows as ""
+        "default_tablespace" | "temp_tablespaces" => {
+            if let Some(cat) = crate::syscat::current_catalog() {
+                crate::tablespace::check_setting(name, value, &cat, None)?;
+            }
+            value.to_string()
+        }
         // check_default_text_search_config()
         "default_text_search_config" => match crate::syscat::current_catalog() {
             Some(cat) if !value.is_empty() => {
@@ -2004,6 +2044,13 @@ pub(crate) fn check_setting(name: &str, value: &str) -> PgResult<String> {
         "timezone" => {
             crate::datetime::zone_from_setting(value)?.name().to_string()
         }
+        // check_client_encoding()
+        "client_encoding" => match crate::encoding::number(value) {
+            -1 => return pg_err!(code::INVALID_PARAMETER_VALUE, "invalid value for parameter \"{name}\": \"{value}\""),
+            // (for old drivers)
+            _ if value == "UNICODE" => value.to_string(),
+            e => crate::encoding::name(e).to_string(),
+        },
         "datestyle" => {
             let now = crate::datetime::ctx();
             let (style, order) = crate::adt::datetime::parse_datestyle(value, (now.date_style, now.date_order))
@@ -2092,6 +2139,8 @@ pub(crate) fn writes(s: &Statement) -> Option<&'static str> {
         Statement::Update(_) => "UPDATE",
         Statement::Delete(_) => "DELETE",
         Statement::Merge(_) => "MERGE",
+        // (one that runs its statement)
+        Statement::Explain { options, stmt } if crate::explain::options(options).is_ok_and(|o| o.analyze) => return writes(stmt),
         Statement::Select(s) if crate::ast::modifying(&s.with).is_some() => "SELECT",
         Statement::Select(s) if s.set_op.is_none() && !s.locking.is_empty() => match s.locking[0].strength {
             LockStrength::Update => "SELECT FOR UPDATE",
@@ -2143,8 +2192,10 @@ pub(crate) fn writes(s: &Statement) -> Option<&'static str> {
             TsClass::Template => "CREATE TEXT SEARCH TEMPLATE",
             TsClass::Config => "CREATE TEXT SEARCH CONFIGURATION",
             TsClass::Collation => "CREATE COLLATION",
+            TsClass::Conversion => "CREATE CONVERSION",
         },
         Statement::CreateCollation { .. } => "CREATE COLLATION",
+        Statement::CreateConversion { .. } => "CREATE CONVERSION",
         Statement::RefreshCollation { .. } => "ALTER COLLATION",
         Statement::AlterTsDictionary { .. } => "ALTER TEXT SEARCH DICTIONARY",
         Statement::AlterTsConfig(_) => "ALTER TEXT SEARCH CONFIGURATION",
@@ -2154,6 +2205,7 @@ pub(crate) fn writes(s: &Statement) -> Option<&'static str> {
             TsClass::Template => "ALTER TEXT SEARCH TEMPLATE",
             TsClass::Config => "ALTER TEXT SEARCH CONFIGURATION",
             TsClass::Collation => "ALTER COLLATION",
+            TsClass::Conversion => "ALTER CONVERSION",
         },
         Statement::DropTsObject { class, .. } => match class {
             TsClass::Parser => "DROP TEXT SEARCH PARSER",
@@ -2161,6 +2213,7 @@ pub(crate) fn writes(s: &Statement) -> Option<&'static str> {
             TsClass::Template => "DROP TEXT SEARCH TEMPLATE",
             TsClass::Config => "DROP TEXT SEARCH CONFIGURATION",
             TsClass::Collation => "DROP COLLATION",
+            TsClass::Conversion => "DROP CONVERSION",
         },
         Statement::AlterOperator { .. } => "ALTER OPERATOR",
         Statement::DropOperator { .. } => "DROP OPERATOR",
@@ -2184,6 +2237,9 @@ pub(crate) fn writes(s: &Statement) -> Option<&'static str> {
         Statement::Publication(_) => "ALTER PUBLICATION",
         Statement::DropPublication { .. } => "DROP PUBLICATION",
         Statement::EventTrigger(s) => crate::event_trigger::tag(s),
+        Statement::Tablespace(s) => crate::tablespace::tag(s),
+        Statement::CreateAsExecute { .. } => "CREATE TABLE AS",
+        Statement::MoveAll { kind, .. } => crate::tablespace::move_tag(*kind),
         Statement::Grant(g) => if g.grant { "GRANT" } else { "REVOKE" },
         Statement::DefaultPrivileges { .. } => "ALTER DEFAULT PRIVILEGES",
         Statement::DropOwned { .. } => "DROP OWNED",
@@ -2225,6 +2281,8 @@ pub struct Session {
     txn: Option<TxnState>,
     pub info: SessionInfo,
     settings: BTreeMap<String, String>,
+    /// those that the client was told of
+    reported: Option<Arc<BTreeMap<String, String>>>,
     /// session_timezone
     tz: crate::datetime::Tz,
     /// the transaction's deferred RI checks and SET CONSTRAINTS state
@@ -2661,6 +2719,11 @@ impl RowSource for TxnRows<'_> {
 
     fn scan_piece(&self, table: &str, range: &KeyRange, n: usize, keep: Option<&[bool]>) -> PgResult<(Vec<Row>, Option<Vec<Datum>>)> {
         let t = self.catalog.scanned(table).ok_or_else(|| self.catalog.missing(table))?;
+        if table.starts_with(crate::catalog::KEYED) {
+            let (rows, next) = self.storage.scan_some(self.txn, t.oid, range, false, n, keep)?;
+            crate::stats::count(t.oid, |c| c.returned += rows.len() as i64);
+            return Ok((rows.into_iter().map(|r| keyed(table, r)).collect(), next));
+        }
         let (rows, next) = self.storage.scan_piece(self.txn, t.oid, range, n, keep)?;
         crate::stats::count(t.oid, |c| c.returned += rows.len() as i64);
         Ok((rows, next))
@@ -2678,7 +2741,7 @@ impl RowSource for TxnRows<'_> {
         let t = self.catalog.scanned(table).ok_or_else(|| self.catalog.missing(table))?;
         let mut rows = Vec::with_capacity(keys.len());
         for k in keys {
-            rows.extend(self.storage.get_some(self.txn, t.oid, k, keep)?);
+            rows.extend(self.storage.get_some(self.txn, t.oid, k, keep)?.map(|r| keyed(table, (k.clone(), r))));
         }
         Ok(rows)
     }
@@ -2980,7 +3043,7 @@ impl Session {
         let cursors: Arc<Mutex<Cursors>> = Default::default();
         let prepared: Arc<Mutex<PreparedStatements>> = Default::default();
         let info = SessionInfo { prepared: prepared.clone(), query: "".into(), portal: None, reset_to: Default::default(), counted: Default::default(), activity: Default::default(), user: user.to_string(), me: Default::default(), database: db.name.clone(), settings: Arc::new(settings.clone()), prng: Default::default(), seq: Some(Arc::new(crate::sequence::SeqSession::new(db.clone()))), pid: 0, set_config: Default::default(), txn_snapshot: None, fn_args: None, in_block: false, calls: Default::default(), cursors: cursors.clone(), temp_files: Default::default(), portals: Default::default(), transitions: Default::default(), temp: Arc::new(names::Temporary { schema: format!("pg_temp_{}", db.free_slot()), ..Default::default() }) };
-        Session { db, late_notices: vec![], interrupt: Default::default(), txn: None, info, settings, tz, ri: Default::default(), autocommit_stmt: false, new_limit: false, procedure: None, renewed: None, pending_copy: None, after_copy: vec![], copy_buf: Vec::new(), copy_too_large: false, prepared, cursors, guc: None, identity: Default::default(), depth: 0, superuser: false, dest: None, source: None }
+        Session { db, late_notices: vec![], interrupt: Default::default(), txn: None, info, settings, reported: None, tz, ri: Default::default(), autocommit_stmt: false, new_limit: false, procedure: None, renewed: None, pending_copy: None, after_copy: vec![], copy_buf: Vec::new(), copy_too_large: false, prepared, cursors, guc: None, identity: Default::default(), depth: 0, superuser: false, dest: None, source: None }
     }
 
     /// Is the role that logged in a superuser?
@@ -3008,6 +3071,22 @@ impl Session {
             }
         }
         self.guc = None;
+    }
+
+    /// CREATE TABLE ... AS EXECUTE: the same with the query of the prepared
+    /// statement, and its parameters
+    fn create_as_execute(&mut self, into: &Statement, stmt: &Statement) -> PgResult<(Statement, Vec<Datum>, Vec<Option<DataType>>)> {
+        let Statement::Execute { name, args } = stmt else { unreachable!("what the parser makes") };
+        let (inner, vals, types) = self.evaluate_params(name, args)?;
+        self.planned(name);
+        let Statement::Select(q) = &inner.stmt else {
+            return pg_err!(code::WRONG_OBJECT_TYPE, "prepared statement is not a SELECT");
+        };
+        let mut made = into.clone();
+        if let Statement::CreateTableAs { query, .. } = &mut made {
+            *query = q.clone();
+        }
+        Ok((made, vals, types))
     }
 
     /// EventTriggerOnLogin(): what the event triggers for it say
@@ -3100,6 +3179,10 @@ impl Session {
         Ok(())
     }
 
+    pub fn is_prepared(&self, name: &str) -> bool {
+        self.all_prepared().contains_key(name)
+    }
+
     pub fn client_closed(&mut self, name: &str) {
         self.all_prepared().remove(name);
     }
@@ -3183,6 +3266,38 @@ impl Session {
         }
     }
 
+    /// What this thread is to know of the session: its time zone and
+    /// styles, and the client's encoding
+    pub fn enter_context(&self) {
+        crate::datetime::set_ctx(self.datetime_ctx());
+        self.enter_encoding();
+    }
+
+    pub fn enter_encoding(&self) {
+        crate::encoding::set_client(match self.settings.get("client_encoding").map_or("UTF8", String::as_str) {
+            "UTF8" => crate::encoding::UTF8,
+            e => crate::encoding::number(e),
+        });
+    }
+
+    /// ReportChangedGUCOptions(): the settings a client is told of
+    /// (GUC_REPORT) that are not what it knows
+    pub fn settings_to_report(&mut self) -> Vec<(&'static str, String)> {
+        const REPORTED: [(&str, &str); 15] = [
+            ("application_name", "application_name"), ("client_encoding", "client_encoding"), ("DateStyle", "datestyle"), ("default_transaction_read_only", "default_transaction_read_only"),
+            ("in_hot_standby", "in_hot_standby"), ("integer_datetimes", "integer_datetimes"), ("IntervalStyle", "intervalstyle"), ("is_superuser", "is_superuser"), ("scram_iterations", "scram_iterations"),
+            ("search_path", "search_path"), ("server_encoding", "server_encoding"), ("server_version", "server_version"), ("session_authorization", "session_authorization"),
+            ("standard_conforming_strings", "standard_conforming_strings"), ("TimeZone", "timezone"),
+        ];
+        let now = self.info.settings.clone();
+        let before = self.reported.replace(now.clone());
+        if before.as_ref().is_some_and(|b| Arc::ptr_eq(b, &now)) {
+            return vec![];
+        }
+        let value = |s: &BTreeMap<String, String>, k: &str| s.get(k).cloned().unwrap_or_else(|| self.default_setting(k));
+        REPORTED.iter().map(|(n, k)| (*n, *k, value(&now, k))).filter(|(_, k, v)| before.as_ref().is_none_or(|b| value(b, k) != *v)).map(|(n, _, v)| (n, v)).collect()
+    }
+
     /// Date/time context for this session (time zone, transaction start).
     pub fn datetime_ctx(&self) -> crate::datetime::Ctx {
         let now = crate::datetime::now_usecs();
@@ -3245,7 +3360,7 @@ impl Session {
         self.interrupt.enter();
         let _memory = crate::memory::begin_statement();
         crate::scan::take_notices();
-        crate::datetime::set_ctx(self.datetime_ctx());
+        self.enter_context();
         let stmts = match crate::parser::parse_written(sql) {
             Ok(s) => s,
             Err(e) => {
@@ -3538,7 +3653,7 @@ impl Session {
         crate::stack::set_stack_base();
         self.interrupt.enter();
         let _memory = crate::memory::begin_statement();
-        crate::datetime::set_ctx(self.datetime_ctx());
+        self.enter_context();
         let db = self.db.clone();
         let txn = db.storage.begin_for(self.info.pid);
         txn.set_read_committed(true);
@@ -3615,7 +3730,7 @@ impl Session {
         crate::stack::set_stack_base();
         self.interrupt.enter();
         let _memory = crate::memory::begin_statement();
-        crate::datetime::set_ctx(self.datetime_ctx());
+        self.enter_context();
         // FETCH returns its cursor's columns; EXECUTE its statement's
         match stmt {
             Statement::Fetch { name, move_only: false, .. } => {
@@ -3892,7 +4007,7 @@ impl Session {
     fn apply_setting(&mut self, name: &str, value: &str, local: bool) -> PgResult<()> {
         if name == "datestyle" {
             // a new style keeps the old order, and the other way round
-            crate::datetime::set_ctx(self.datetime_ctx());
+            self.enter_context();
         }
         let value = check_setting(name, value)?;
         if name == "timezone" {
@@ -3949,7 +4064,7 @@ impl Session {
     }
 
     fn execute_stmt_guts(&mut self, stmt: &Statement, params: &[Datum], param_types: &[Option<DataType>]) -> PgResult<ExecResult> {
-        crate::datetime::set_ctx(self.datetime_ctx());
+        self.enter_context();
         crate::adt::bytea::set_output_escape(self.bytea_escape());
         let _noting = crate::literals::Noting::begin(writes(stmt).is_some_and(|w| w.starts_with("CREATE") || w.starts_with("ALTER")));
         let db = self.db.clone();
@@ -3999,6 +4114,15 @@ impl Session {
                 self.describe_source(&inner, &types)?;
                 self.planned(name);
                 return self.execute_source(&inner, &vals, &types);
+            }
+            Statement::CreateAsExecute { into, stmt } => {
+                let (made, vals, types) = self.create_as_execute(into, stmt)?;
+                return self.execute_stmt(&made, &vals, &types);
+            }
+            Statement::Explain { options, stmt } if matches!(**stmt, Statement::CreateAsExecute { .. }) => {
+                let Statement::CreateAsExecute { into, stmt } = &**stmt else { unreachable!() };
+                let (made, vals, types) = self.create_as_execute(into, stmt)?;
+                return self.execute_stmt(&Statement::Explain { options: options.clone(), stmt: Box::new(made) }, &vals, &types);
             }
             Statement::Explain { options, stmt } if matches!(**stmt, Statement::Execute { .. }) => {
                 // ExplainExecuteQuery(): the plan for these parameter values
@@ -4169,6 +4293,9 @@ impl Session {
             Statement::AlterTable(a) if self.txn.as_ref().is_some_and(|t| !t.implicit) && a.actions.iter().any(|x| matches!(x, AlterAction::DetachPartition { concurrently: true, .. })) => {
                 return Err(self.not_in_block("ALTER TABLE ... DETACH CONCURRENTLY"));
             }
+            Statement::Tablespace(s) if self.txn.as_ref().is_some_and(|t| !t.implicit) && matches!(s.cmd, crate::ast::TablespaceCmd::Create { .. } | crate::ast::TablespaceCmd::Drop { .. }) => {
+                return Err(self.not_in_block(crate::tablespace::tag(s)));
+            }
             Statement::Cluster(c) if c.table.is_none() && self.txn.as_ref().is_some_and(|t| !t.implicit) => {
                 return Err(self.not_in_block(if c.repack { "REPACK" } else { "CLUSTER" }));
             }
@@ -4215,6 +4342,7 @@ impl Session {
             None => self.new_txn(false),
         };
         crate::datetime::set_ctx(crate::datetime::Ctx { txn_start: state.start, ..self.datetime_ctx() });
+        self.enter_encoding();
         self.show_modes(state.modes);
         self.info.activity.change(|a| a.xact_start = state.start);
         if state.modes.read_only
@@ -4666,7 +4794,7 @@ impl Session {
             }
             Statement::Login => crate::event_trigger::on_login(&db, txn, &info).map(|()| ExecResult::command("login")),
             Statement::Vacuum { vacuum, full, analyze, skip_locked, rels, only } => vacuum_stmt(storage, txn, &cat, &info, *vacuum, *full, *analyze, *skip_locked, rels, only),
-            Statement::Explain { options, stmt } => explain_stmt(storage, txn, &cat, &info, options, stmt, params, param_types, &ps),
+            Statement::Explain { options, stmt } => explain_stmt(&db, txn, &cat, &info, options, stmt, params, param_types, &ps, &mut self.ri),
             Statement::Select(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) => part.run_statement(txn, stmt, &mut self.ri),
             Statement::Copy(st) => {
                 let o = crate::copy::process_options(&st.options, st.is_from)?;
@@ -5311,7 +5439,7 @@ fn build_table(c: &CreateTableStmt, oid: u32, info: &SessionInfo, validate: bool
             }
         }
     }
-    let mut t = Table { name: c.name.clone(), oid, columns, unique, indexes: vec![], checks: inherited_checks, fkeys: vec![], comments: c.comments.iter().cloned().collect(), parents: c.parents.clone(), of_type: c.typed, partition_by: c.partition_by.clone().map(Arc::new), bound: c.bound.clone().map(Arc::new), pk_invalid: c.constraints.iter().any(|t| t.invalid), options: c.options.clone(), replident: c.replident.unwrap_or('d'), unlogged: c.unlogged, foreign: c.foreign.as_ref().and_then(|f| f.stored.clone()).map(Arc::new), matview: None };
+    let mut t = Table { name: c.name.clone(), oid, columns, unique, indexes: vec![], checks: inherited_checks, fkeys: vec![], comments: c.comments.iter().cloned().collect(), parents: c.parents.clone(), of_type: c.typed, partition_by: c.partition_by.clone().map(Arc::new), bound: c.bound.clone().map(Arc::new), pk_invalid: c.constraints.iter().any(|t| t.invalid), options: c.options.clone(), replident: c.replident.unwrap_or('d'), unlogged: c.unlogged, tablespace: crate::tablespace::of_token(&c.tablespace), foreign: c.foreign.as_ref().and_then(|f| f.stored.clone()).map(Arc::new), matview: None };
     if let Some(m) = &c.matview {
         let view = crate::catalog::View {
             name: t.name.clone(),
@@ -5407,6 +5535,7 @@ fn key_index(columns: &[Column], cols: &[usize], tc: &TableConstraint, check: bo
         crate::reloptions::check_index_options(if more.method == 0 { crate::opclasscmds::BTREE } else { more.method }, &tc.tail.with)?;
     }
     (more.nulls_not_distinct, more.with, more.replident, more.clustered) = (tc.tail.nulls_not_distinct, tc.tail.with.clone(), tc.tail.replident, tc.tail.clustered);
+    more.tablespace = crate::tablespace::of_token(&tc.tail.tablespace);
     Ok(more.settled())
 }
 
@@ -5961,11 +6090,11 @@ fn vacuum_stmt(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
 #[allow(clippy::too_many_arguments)]
 /// ExplainQuery(): one plan for each of the statements that rules make
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn explain_stmt(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, options: &[ExplainOption], stmt: &Statement, params: &[Datum], param_types: &[Option<DataType>], ps: &Settings) -> PgResult<ExecResult> {
+pub(crate) fn explain_stmt(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, options: &[ExplainOption], stmt: &Statement, params: &[Datum], param_types: &[Option<DataType>], ps: &Settings, ri: &mut crate::ri::RiState) -> PgResult<ExecResult> {
     let with = crate::rules::rewrite_with(cat, info, stmt, param_types)?;
     let stmt = with.as_ref().unwrap_or(stmt);
     let Some(products) = crate::rules::rewrite(cat, info, stmt, param_types)? else {
-        return explain_one(storage, txn, cat, info, options, stmt, params, param_types, ps);
+        return explain_one(db, txn, cat, info, options, stmt, params, param_types, ps, ri);
     };
     let format = crate::explain::options(options)?.format;
     let mut out: Option<ExecResult> = None;
@@ -5981,7 +6110,7 @@ pub(crate) fn explain_stmt(storage: &Storage, txn: &Txn, cat: &Catalog, info: &S
                 };
                 explain_result(vec![s.into()], format)
             }
-            _ => explain_one(storage, txn, cat, info, options, &p.stmt, params, param_types, ps)?,
+            _ => explain_one(db, txn, cat, info, options, &p.stmt, params, param_types, ps, ri)?,
         };
         match &mut out {
             None => out = Some(r),
@@ -6002,13 +6131,14 @@ pub(crate) fn explain_stmt(storage: &Storage, txn: &Txn, cat: &Catalog, info: &S
                 o.rows.append(&mut r.rows);
             }
         }
-        storage.next_statement(txn);
+        db.storage.next_statement(txn);
     }
     Ok(out.unwrap_or_else(|| explain_result(vec!["Query rewrites to nothing".into()], format)))
 }
 
 #[allow(clippy::too_many_arguments)]
-fn explain_one(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, options: &[ExplainOption], stmt: &Statement, params: &[Datum], param_types: &[Option<DataType>], ps: &Settings) -> PgResult<ExecResult> {
+fn explain_one(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, options: &[ExplainOption], stmt: &Statement, params: &[Datum], param_types: &[Option<DataType>], ps: &Settings, ri: &mut crate::ri::RiState) -> PgResult<ExecResult> {
+    let storage = &db.storage;
     use crate::explain::{Instrumentation, Registry};
     // (the estimates are shown: tables are measured as they are now)
     let ps = &Settings { exact: true, ..ps.clone() };
@@ -6039,6 +6169,7 @@ fn explain_one(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
     check_rights(cat, info, &main, param_types)?;
     let with = main.with().filter(|w| !matches!(main, Statement::Select(_)) || w.modifying().is_some()).cloned();
     let mut ctes = Vec::new();
+    let estimates = crate::observe::estimates();
     if let Some(w) = with {
         b.modifying_with = true;
         b.push_with(&w)?;
@@ -6054,6 +6185,7 @@ fn explain_one(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
                 let ctx = ExecCtx::new(cat, &src, params, info);
                 plan_statement(b, cat, info, s, ps, &|e| eval(e, &vec![], &ctx, None))
             })?;
+            estimates.add(&c.name, crate::explain::estimate(cat, ps, &q.plan, 0).0.rows);
             ctes.push((c.name.clone(), q, m.expect("INSERT, UPDATE or DELETE")));
         }
         if let Some(w) = main.with_mut() {
@@ -6077,10 +6209,26 @@ fn explain_one(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
     let reg = b.explain.take().expect("set above");
     let instr = Instrumentation::new(o.timing);
     let mut run = None;
-    if o.analyze {
-        if modify.is_some() || !ctes.is_empty() || made.is_some() {
-            return pg_err!(code::FEATURE_NOT_SUPPORTED, "EXPLAIN ANALYZE is only implemented for queries");
+    let (mut seen, mut triggers, mut notices) = (vec![], vec![], vec![]);
+    if o.analyze && (modify.is_some() || !ctes.is_empty() || made.is_some()) {
+        // (the statement runs as ever, and makes its own plans: see
+        // observe.rs)
+        let start = std::time::Instant::now();
+        let (r, s, t) = crate::observe::watch(o.timing, || match made {
+            Some(_) => command(db, txn, cat, info, stmt, params, param_types, ri).expect("a command that defines something"),
+            None => Part { storage, cat, info, params, param_types, ps, checked: true, client: None, rewritten: true, keep: None }.run_statement(txn, stmt, ri),
+        });
+        notices = r?.notices;
+        (seen, triggers) = (s, t);
+        for s in &seen {
+            let query = match &s.name {
+                None => Some(&q),
+                Some(n) => ctes.iter().find(|c| c.0 == *n).map(|c| &c.1),
+            };
+            query.into_iter().for_each(|q| crate::observe::fill(&instr, &q.plan, s));
         }
+        run = Some((&instr, start.elapsed()));
+    } else if o.analyze {
         let src = TxnRows { storage, txn, catalog: cat };
         let mut ctx = ExecCtx::new(cat, &src, params, info);
         ctx.instr = Some(&instr);
@@ -6088,8 +6236,8 @@ fn explain_one(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
         crate::exec::run_discard(&q, &ctx)?;
         run = Some((&instr, start.elapsed()));
     }
-    let lines = crate::explain::explain(cat, &reg, o, &crate::explain::Statement { query: &q, modify, ctes: &ctes, params: if ps.generic { &[] } else { params }, param_types, planning, run, settings: ps });
-    Ok(explain_result(lines, o.format))
+    let lines = crate::explain::explain(cat, &reg, o, &crate::explain::Statement { query: &q, modify, ctes: &ctes, params: if ps.generic { &[] } else { params }, param_types, planning, run, settings: ps, seen: &seen, triggers: &triggers });
+    Ok(ExecResult { notices, ..explain_result(lines, o.format) })
 }
 
 /// The plan of a query, or the one that finds the rows of INSERT, UPDATE
@@ -6976,6 +7124,7 @@ pub(crate) fn build_index(storage: &Storage, txn: &Txn, by: By, t: &Table, mut i
     storage.mark_ddl_index(txn, t.oid)?;
     idx.oid = storage.alloc_oid();
     storage.create_tree(txn, idx.oid)?;
+    crate::tablespace::place_index(storage, txn, t, &idx);
     catalog_insert(storage, txn, &names::beside(&t.name, &idx.name), idx.oid, &index_sql(t, &idx), "index")?;
     // build from the rows this transaction sees; concurrent writers are
     // caught at commit (see Storage::commit)
@@ -7239,14 +7388,24 @@ fn insert(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, i: &I
 
     // Build the source rows as (target index -> value or DEFAULT)
     let source = match &i.source {
-        InsertSource::DefaultValues => Source::Given(vec![vec![]].into_iter()),
+        InsertSource::DefaultValues => {
+            crate::observe::note(|s| s.one_node(1));
+            Source::Given(vec![vec![]].into_iter())
+        }
         InsertSource::Values(rows) => {
             let mut b = dml_binder(cat, info, param_types, &i.with)?;
             b.push_empty_scope("VALUES");
             let src = TxnRows { storage, txn, catalog: cat };
-            let ctx = ExecCtx::new(cat, &src, params, info);
+            let instr = crate::observe::instr();
+            let mut ctx = ExecCtx::new(cat, &src, params, info);
+            ctx.instr = instr.as_deref();
             let mut out = Vec::new();
+            // (the plan that EXPLAIN shows)
+            let mut lists: Vec<Vec<BExpr>> = Vec::new();
             for row in rows {
+                if instr.is_some() {
+                    lists.push(vec![]);
+                }
                 if row.len() > targets.len() {
                     return Err(too_many_expressions(&row[targets.len()]));
                 }
@@ -7263,8 +7422,14 @@ fn insert(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, i: &I
                     let (name, want) = rel.column(ci);
                     let x = b.coerce_assign(x, &ty, name, want).map_err(|er| crate::analyze::assign_errpos(er, e))?;
                     vals.push(Some(eval(&x, &vec![], &ctx, None)?));
+                    lists.last_mut().into_iter().for_each(|l| l.push(x.clone()));
                 }
                 out.push(vals);
+            }
+            if let Some(i) = &instr {
+                let p = crate::plan::Plan::ValuesScan { rows: lists };
+                i.add(crate::explain::node_key(&p), crate::explain::Instr { loops: 1, rows: out.len() as u64, ..Default::default() });
+                crate::observe::ran(&p);
             }
             Source::Given(out.into_iter())
         }
@@ -7279,10 +7444,13 @@ fn insert(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, i: &I
                     None => er,
                 })?);
             }
-            let ps = planner_settings(&info.settings);
+            let ps = Settings { exact: crate::observe::on(), ..planner_settings(&info.settings) };
             let q = if i.fills { optimizer::optimize_select(q, cat, &ps) } else { optimizer::optimize_query(q, cat, &ps) };
             let src = TxnRows { storage, txn, catalog: cat };
-            let ctx = ExecCtx::new(cat, &src, params, info);
+            let instr = crate::observe::instr();
+            let mut ctx = ExecCtx::new(cat, &src, params, info);
+            ctx.instr = instr.as_deref();
+            let q = crate::observe::plan(&q, &ctx);
             // (all rows, before the first one is written)
             let mut out = crate::spill::Store::new(ctx.memory().0);
             crate::exec::for_each_row(&q, &ctx, &mut |r| {
@@ -7292,6 +7460,7 @@ fn insert(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, i: &I
                 }
                 out.push(vals)
             })?;
+            crate::observe::ran(&q.plan);
             Source::Query(out.into_reader()?)
         }
     };
@@ -7865,11 +8034,16 @@ fn find_rows(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, re
     let t = target.table;
     let (q, list_width) = join_plan(&mut b, cat, target, t.name.clone(), from, w, ps)?;
     let src = TxnRows { storage, txn, catalog: cat };
-    let ctx = ExecCtx::new(cat, &src, params, info);
+    let instr = crate::observe::instr();
+    let mut ctx = ExecCtx::new(cat, &src, params, info);
+    ctx.instr = instr.as_deref();
+    let q = crate::observe::plan(&q, &ctx);
     let mut found = Found { rows: vec![], list: vec![], list_width };
     // a row that joins several times is changed once, with the first match
     let mut seen = BTreeSet::new();
-    for mut row in exec_query(&q, &ctx, None)? {
+    let rows = exec_query(&q, &ctx, None)?;
+    crate::observe::ran(&q.plan);
+    for mut row in rows {
         let list = row.split_off(row.len() - list_width);
         let key = match t.pk_columns() {
             Some(cols) => cols.iter().map(|&i| row[i].clone()).collect(),
@@ -7892,13 +8066,18 @@ fn family_rows(update: bool, storage: &Storage, txn: &Txn, cat: &Catalog, info: 
     let n = target.table.columns.len();
     let (q, list_width) = family_plan(&mut b, cat, rel, target, alias, target.table.name.clone(), from, w, ps)?;
     let src = TxnRows { storage, txn, catalog: cat };
-    let ctx = ExecCtx::new(cat, &src, params, info);
+    let instr = crate::observe::instr();
+    let mut ctx = ExecCtx::new(cat, &src, params, info);
+    ctx.instr = instr.as_deref();
+    let q = crate::observe::plan(&q, &ctx);
     if !cat.publications.is_empty() && !target.instead {
         crate::explain::target_tables(&q.plan, &target.table.name, &|e| eval(e, &vec![], &ctx, None).ok()).into_iter().filter_map(|o| cat.table_by_oid(o)).try_for_each(|t| crate::publication::check_identity(cat, t, update))?;
     }
     let mut out = Vec::new();
     let mut seen: BTreeSet<(u32, KeyVec)> = BTreeSet::new();
-    for mut row in exec_query(&q, &ctx, None)? {
+    let rows = exec_query(&q, &ctx, None)?;
+    crate::observe::ran(&q.plan);
+    for mut row in rows {
         let list = row.split_off(n + 2);
         let Some(p) = crate::family::place(&row[n], &row[n + 1]) else { continue };
         row.truncate(n);
@@ -7959,6 +8138,21 @@ fn keys_stay(t: &Table, updated: &[usize]) -> bool {
 /// larger ones in pieces
 const AT_ONCE: usize = 100;
 
+/// What each_match() does, as a plan
+fn scan_plan(cat: &Catalog, t: &Table, qual: Option<&BExpr>, ps: &Settings) -> crate::plan::Plan {
+    use crate::plan::{Plan, Rel};
+    let cols = crate::conflict::columns(t);
+    let rel = Arc::new(Rel { alias: t.name.clone(), name: t.name.clone(), system: false, cte: false, cols, barrier: false, pulled: 0, virt: None, keep: None, tlist: None, rule: false, parallel: 0, current: None });
+    let scan = match qual.and_then(|q| optimizer::best_index(cat, t, q, ps)) {
+        Some(ch) => Plan::IndexScan { table: t.name.clone(), index: ch.index, ranges: ch.ranges, rel, order: ch.order, only: false, tree: ch.tree },
+        None => Plan::SeqScan { table: t.name.clone(), rel },
+    };
+    match qual {
+        Some(q) => Plan::Filter { input: Box::new(scan), qual: q.clone() },
+        None => scan,
+    }
+}
+
 /// Rows of the table matching WHERE, with their tree keys, one after the
 /// other. With `lock`, each is locked before it is handed on, in its latest
 /// version if that still matches
@@ -7979,8 +8173,10 @@ fn each_match(
     each: &mut dyn FnMut(Vec<Datum>, Row) -> PgResult<()>,
 ) -> PgResult<()> {
     let t = target.table;
+    let instr = crate::observe::instr();
     let all = |f: &mut dyn FnMut(Vec<Datum>, Row) -> PgResult<()>| -> PgResult<()> {
         if let Some(r) = &target.rows {
+            crate::observe::note(|s| s.one_node(r.len() as u64));
             return r.iter().cloned().try_for_each(|(k, r)| f(k, r));
         }
         if storage.leaves(t.oid).1 <= AT_ONCE {
@@ -8015,10 +8211,39 @@ fn each_match(
         };
         r.map_or(Ok(()), |r| each(k, r))
     };
-    let Some(q) = target_qual(b, rel, target, alias, w)? else { return all(&mut |k, r| found(k, r, &|_| Ok(true))) };
-    let q = optimizer::scan_qual(q, cat, ps);
     let src = TxnRows { storage, txn, catalog: cat };
-    let ctx = ExecCtx::new(cat, &src, params, info);
+    let mut ctx = ExecCtx::new(cat, &src, params, info);
+    ctx.instr = instr.as_deref();
+    let Some(q) = target_qual(b, rel, target, alias, w)? else {
+        if instr.is_some() && target.rows.is_none() {
+            return crate::cursors::each_with_key(scan_plan(cat, t, None, ps), &ctx, &mut |k, r| found(k, r, &|_| Ok(true)));
+        }
+        return all(&mut |k, r| found(k, r, &|_| Ok(true)));
+    };
+    let q = optimizer::scan_qual(q, cat, ps);
+    if instr.is_some() && target.rows.is_none() {
+        // EXPLAIN ANALYZE: as a plan, which counts
+        let mut plan = scan_plan(cat, t, Some(&q), ps);
+        let n = t.columns.len();
+        let mut reads = false;
+        q.visit(&mut |x| reads |= matches!(x, BExpr::Ctid));
+        if reads && let crate::plan::Plan::Filter { input, qual } = &mut plan {
+            let at = match t.pk_columns().as_deref() {
+                Some([k, ..]) => *k,
+                _ => {
+                    if let crate::plan::Plan::SeqScan { table, .. } | crate::plan::Plan::IndexScan { table, .. } = &mut **input {
+                        table.insert(0, crate::catalog::KEYED);
+                    }
+                    n
+                }
+            };
+            *qual = key_column(qual, at);
+        }
+        return crate::cursors::each_with_key(plan, &ctx, &mut |k, mut r| {
+            r.truncate(n);
+            found(k, r, &|r| crate::exec::holds(&q, r, &ctx, None))
+        });
+    }
     // UPDATE/DELETE ... WHERE <indexed columns>: visit only the matching key ranges
     let choice = optimizer::best_index(cat, t, &q, ps);
     let mut fits = |k: Vec<Datum>, r: Row| -> PgResult<()> {
@@ -8978,7 +9203,7 @@ pub(crate) fn table_sql(t: &Table) -> String {
     }
     let query = t.matview.as_ref().map_or(String::new(), |m| format!(" MATERIALIZED {}AS {}", if m.populated { "" } else { "EMPTY " }, m.view.query_sql));
     let foreign = t.foreign.as_ref().map_or(String::new(), |f| format!(" FOREIGN {}", crate::sequence::quote_literal(&f.stored())));
-    sql + &options + &foreign + &query
+    sql + &options + &foreign + &crate::tablespace::clause(t.tablespace) + &query
 }
 
 fn inherited_sql(i: &crate::ast::Inherited) -> String {
@@ -9279,13 +9504,13 @@ fn alter_index_as_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Sess
         };
         return Err(PgError::new(code::WRONG_OBJECT_TYPE, format!("ALTER action {what} cannot be performed on relation \"{}\"", names::bare(&a.table))).with_detail("This operation is not supported for indexes."));
     }
-    let mut r = alter_index_options(storage, txn, cat, &a.table, a.if_exists, &actions)?;
+    let mut r = alter_index_options(storage, txn, cat, info, &a.table, a.if_exists, &actions)?;
     r.tag = "ALTER TABLE".into();
     r.notices.splice(0..0, notices);
     Ok(r)
 }
 
-fn alter_index_options(storage: &Storage, txn: &Txn, cat: &Catalog, name: &str, if_exists: bool, actions: &[crate::ast::AlterIndexAction]) -> PgResult<ExecResult> {
+fn alter_index_options(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, name: &str, if_exists: bool, actions: &[crate::ast::AlterIndexAction]) -> PgResult<ExecResult> {
     use crate::ast::AlterIndexAction as A;
     let Some(t) = cat.index_owner(name) else {
         if cat.relation_exists(name) {
@@ -9331,11 +9556,15 @@ fn alter_index_options(storage: &Storage, txn: &Txn, cat: &Catalog, name: &str, 
                 m.options.resize(m.options.len().max(keys), Default::default());
                 m.options[k].target = target;
             }
-            A::Tablespace(n) => match n.as_str() {
-                "pg_default" => {}
-                "pg_global" => return pg_err!(code::INVALID_PARAMETER_VALUE, "only shared relations can be placed in pg_global tablespace"),
-                _ => return pg_err!(code::UNDEFINED_OBJECT, "tablespace \"{n}\" does not exist"),
-            },
+            A::Tablespace(n) => {
+                let to = crate::tablespace::destination(cat, info, n)?;
+                if let Some(space) = crate::tablespace::moves(m.tablespace, to)? {
+                    m.tablespace = space;
+                    if !partitioned && index.oid & 0xF000_0000 == 0 {
+                        storage.place(txn, index.oid, space);
+                    }
+                }
+            }
         }
         }
         *more = m.settled();
@@ -10102,11 +10331,18 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                 crate::reloptions::check_column_options(&new)?;
                 t.columns[i].tuning.options = new;
             }
-            AlterAction::SetTablespace(n) => match n.as_str() {
-                "pg_default" => {}
-                "pg_global" => return pg_err!(code::INVALID_PARAMETER_VALUE, "only shared relations can be placed in pg_global tablespace"),
-                _ => return pg_err!(code::UNDEFINED_OBJECT, "tablespace \"{n}\" does not exist"),
-            },
+            AlterAction::SetTablespace(n) => {
+                let to = crate::tablespace::destination(cat, info, n)?;
+                if a.actions.iter().filter(|x| matches!(x, AlterAction::SetTablespace(_))).count() > 1 {
+                    return pg_err!(code::SYNTAX_ERROR, "cannot have multiple SET TABLESPACE subcommands");
+                }
+                if let Some(space) = crate::tablespace::moves(t.tablespace, to)? {
+                    t.tablespace = space;
+                    if !t.partitioned() {
+                        storage.place(txn, t.oid, space);
+                    }
+                }
+            }
             AlterAction::SetCompression { column, method } => {
                 let i = col_of(&t, column)?;
                 t.columns[i].large.compression = crate::catalog::compression_of(&t.columns[i].ty, method)?;
@@ -10417,6 +10653,7 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
         storage.create_tree(txn, oid)?;
         t.indexes[k].oid = oid;
         let idx = t.indexes[k].clone();
+        crate::tablespace::place_index(storage, txn, &t, &idx);
         fill_index(storage, txn, (cat, info), &t, &idx, &rows).map_err(|e| if retype { PgError { position: None, ..e } } else { e })?;
     }
 
@@ -10813,6 +11050,9 @@ fn create_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo,
         let oid = storage.alloc_oid();
         storage.create_tree(txn, oid)?;
         t.oid = oid;
+        if t.tablespace != 0 && !t.partitioned() {
+            storage.place(txn, oid, t.tablespace);
+        }
         // serial and identity columns' sequences (generateSerialSequence)
         crate::sequence::create_column_sequences(storage, &mut t);
         // constraint names and sequences chosen here are stored with the definition
@@ -10829,6 +11069,7 @@ fn create_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo,
             let sql = index_sql(&t, &index);
             let ioid = storage.alloc_oid();
             storage.create_tree(txn, ioid)?;
+            crate::tablespace::place_index(storage, txn, &t, &Index { oid: ioid, ..index.clone() });
             catalog_insert(storage, txn, &names::beside(&t.name, &u.name), ioid, &sql, "constraint")?;
         }
         if matches!(c.on_commit, OnCommit::Delete | OnCommit::Drop) {
@@ -11071,6 +11312,15 @@ impl Part<'_> {
     }
 
     fn run(&self, txn: &Txn, stmt: &Statement, ri: &mut crate::ri::RiState) -> PgResult<ExecResult> {
+        let _watched = crate::observe::begin();
+        let r = self.perform(txn, stmt, ri);
+        if let Ok(r) = &r {
+            crate::observe::note(|s| s.returned = if r.columns.is_some() { r.rows.len() as u64 } else { 0 });
+        }
+        r
+    }
+
+    fn perform(&self, txn: &Txn, stmt: &Statement, ri: &mut crate::ri::RiState) -> PgResult<ExecResult> {
         let Part { storage, cat, info, params, param_types, ps, checked, .. } = *self;
         match stmt {
             Statement::Insert(i) => insert(storage, txn, cat, info, i, params, param_types, ri).map_err(|e| crate::aclcat::censor(cat, info, e, &i.columns)),
@@ -11107,9 +11357,13 @@ impl Part<'_> {
     fn query(&self, txn: &Txn, q: &Query) -> PgResult<ExecResult> {
         let Part { storage, cat, info, params, client, .. } = *self;
         let src = TxnRows { storage, txn, catalog: cat };
-        let ctx = ExecCtx::new(cat, &src, params, info);
+        let instr = crate::observe::instr();
+        let mut ctx = ExecCtx::new(cat, &src, params, info);
+        ctx.instr = instr.as_deref();
         let Some(client) = client else {
-            let rows = exec_query(q, &ctx, None)?;
+            let q = crate::observe::plan(q, &ctx);
+            let rows = exec_query(&q, &ctx, None)?;
+            crate::observe::ran(&q.plan);
             let tag = format!("SELECT {}", rows.len());
             return Ok(ExecResult { columns: Some(q.columns.clone()), rows, ..ExecResult::command(tag) });
         };
@@ -11172,6 +11426,7 @@ impl Part<'_> {
             b.modifying_with = true;
             b
         };
+        let watched = crate::observe::is_next();
         // errors of any part come before the first change
         let mut all = binder();
         describe_statement(&mut all, stmt)?;
@@ -11180,7 +11435,7 @@ impl Part<'_> {
         }
         let mut b = binder();
         b.push_with(with)?;
-        let mut parts = Parts { with: with.clone(), refs: with.ctes.iter().map(crate::parse_cte::cte_references).collect(), done: vec![false; with.ctes.len()], first };
+        let mut parts = Parts { with: with.clone(), refs: with.ctes.iter().map(crate::parse_cte::cte_references).collect(), done: vec![false; with.ctes.len()], first, watched };
         for (c, r) in parts.with.ctes.iter_mut().zip(b.cte_results()) {
             c.result = r;
         }
@@ -11269,6 +11524,9 @@ impl Part<'_> {
         if let Some(w) = main.with_mut() {
             *w = Some(parts.with.clone());
         }
+        if parts.watched {
+            crate::observe::next(None);
+        }
         let r = self.run(txn, &main, ri)?;
         for k in (0..n).rev().filter(|&k| parts.with.ctes[k].dml.is_some()).collect::<Vec<_>>() {
             self.run_part(txn, k, parts, ri)?;
@@ -11300,6 +11558,9 @@ impl Part<'_> {
             parts.with.ctes[k].result = Some(crate::ast::CteResult { columns: Some(columns), rows: Some(Arc::new(r.rows)) });
             return Ok(());
         }
+        if parts.watched {
+            crate::observe::next(Some(&parts.with.ctes[k].name));
+        }
         let r = self.run(txn, &stmt, ri)?;
         if let Some(c) = &mut parts.with.ctes[k].result {
             c.rows = Some(Arc::new(r.rows));
@@ -11316,6 +11577,8 @@ struct Parts {
     done: Vec<bool>,
     /// the columns of the queries that change nothing, but run once, too
     first: Vec<Option<Vec<OutputColumn>>>,
+    /// by EXPLAIN ANALYZE
+    watched: bool,
 }
 
 impl Parts {

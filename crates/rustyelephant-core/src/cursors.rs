@@ -11,7 +11,7 @@ use crate::analyze::{Binder, SessionInfo};
 use crate::ast::Expr;
 use crate::catalog::{Catalog, KEYED, Row, Table};
 use crate::error::{PgError, PgResult, code};
-use crate::exec::{ExecCtx, Outer, Sink, run};
+use crate::exec::{ExecCtx, Outer, Sink, run, run_node};
 use crate::names;
 use crate::plan::{Plan, Query};
 use crate::rewrite::Target;
@@ -113,7 +113,7 @@ pub fn noting(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -
     };
     match p {
         Plan::LockRows { marks, .. } => quiet(&mut || {
-            run(p, ctx, outer, &mut |r| {
+            run_node(p, ctx, outer, &mut |r| {
                 let mut at = Vec::new();
                 for m in marks {
                     let key: Vec<Datum> = m.key.iter().map(|&k| r[k].clone()).collect();
@@ -135,7 +135,7 @@ pub fn noting(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -
                 return None;
             }
             quiet(&mut || {
-                run(p, ctx, outer, &mut |mut r| {
+                run_node(p, ctx, outer, &mut |mut r| {
                     let key = match &own {
                         Some(c) => c.iter().map(|&i| r[i].clone()).collect(),
                         None if added => r.pop().into_iter().collect(),
@@ -177,6 +177,22 @@ pub fn open(q: &Query, ctx: &ExecCtx, f: &mut dyn FnMut(Row) -> PgResult<()>) ->
     });
     ctx.noting.set(false);
     r.map(|_| out)
+}
+
+/// The rows that a scan (with a filter) gives, and their keys
+pub fn each_with_key(mut p: Plan, ctx: &ExecCtx, f: &mut dyn FnMut(Vec<Datum>, Row) -> PgResult<()>) -> PgResult<()> {
+    keyed(&mut p, ctx.catalog);
+    ctx.noting.set(true);
+    let r = run(&p, ctx, None, &mut |r| {
+        let key = match std::mem::take(&mut *ctx.place.borrow_mut()).get(1) {
+            Some(Datum::Record(k)) => k.vals.clone(),
+            _ => vec![],
+        };
+        f(key, r).map(|()| true)
+    });
+    ctx.noting.set(false);
+    crate::observe::ran(&p);
+    r.map(|_| ())
 }
 
 /// execCurrentOf(): the key of the row of this table, if it is there

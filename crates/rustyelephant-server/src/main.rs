@@ -17,7 +17,7 @@ use futures::{Sink, SinkExt, stream};
 use tokio::net::{TcpListener, TcpStream};
 
 use pgwire::api::auth::{
-    DefaultServerParameterProvider, ServerParameterProvider, StartupHandler, protocol_negotiation,
+    StartupHandler, protocol_negotiation,
     save_startup_parameters_to_metadata,
 };
 use pgwire::api::portal::{Format, Portal};
@@ -41,6 +41,8 @@ use bytes::{BufMut, BytesMut};
 use pgwire::api::cancel::CancelHandler;
 use pgwire::messages::cancel::CancelRequest;
 use rustyelephant_core::adt::rangetypes::Bound;
+use rustyelephant_core::encoding;
+use rustyelephant_core::error::PgResult;
 use rustyelephant_core::plancache::Kept;
 use rustyelephant_core::interrupt::Interrupt;
 use rustyelephant_core::numeric::Numeric;
@@ -125,7 +127,7 @@ impl ConnSession {
     /// results.
     fn set_output_ctx(&self) {
         let s = lock(&self.session);
-        rustyelephant_core::datetime::set_ctx(s.datetime_ctx());
+        s.enter_context();
         rustyelephant_core::adt::bytea::set_output_escape(s.bytea_escape());
     }
 }
@@ -322,21 +324,10 @@ impl Backend {
     {
         let user = client.metadata().get(METADATA_USER).cloned().unwrap_or_default();
         let sess = self.log_in(client, &user)?;
-        let mut params = DefaultServerParameterProvider::default();
-        params.server_version = "19.0 (rustyelephant 0.1.0)".to_string();
-        {
-            let s = lock(&sess.session);
-            let get = |n: &str| s.info.settings.get(n).cloned().unwrap_or_default();
-            params.time_zone = get("timezone");
-            params.date_style = get("datestyle");
-            params.interval_style = get("intervalstyle");
-            params.search_path = get("search_path");
-            params.is_superuser = s.is_superuser();
-        }
-        params.session_authorization = Some(user);
         client.feed(PgWireBackendMessage::Authentication(pgwire::messages::startup::Authentication::Ok)).await?;
-        for (k, v) in params.server_parameters(client).into_iter().flatten() {
-            client.feed(PgWireBackendMessage::ParameterStatus(pgwire::messages::startup::ParameterStatus::new(k, v))).await?;
+        let params = lock(&sess.session).settings_to_report();
+        for (k, v) in params {
+            client.feed(PgWireBackendMessage::ParameterStatus(pgwire::messages::startup::ParameterStatus::new(k.into(), v))).await?;
         }
         let (pid, key) = client.pid_and_secret_key();
         client.feed(PgWireBackendMessage::BackendKeyData(pgwire::messages::startup::BackendKeyData::new(pid, key))).await?;
@@ -531,33 +522,33 @@ impl ToSqlText for RawWire {
 }
 
 /// Binary send format of any datum (the typsend functions).
-fn datum_send(d: &Datum) -> Option<Vec<u8>> {
-    Some(match d {
-        Datum::Null => return None,
+fn datum_send(d: &Datum) -> PgResult<Option<Vec<u8>>> {
+    Ok(Some(match d {
+        Datum::Null => return Ok(None),
         Datum::Bool(v) => vec![*v as u8],
         Datum::Int2(v) => v.to_be_bytes().to_vec(),
         Datum::Int4(v) => v.to_be_bytes().to_vec(),
         Datum::Int8(v) => v.to_be_bytes().to_vec(),
         Datum::Float4(v) => v.to_be_bytes().to_vec(),
         Datum::Float8(v) => v.to_be_bytes().to_vec(),
-        Datum::Text(v) => v.as_bytes().to_vec(),
+        Datum::Text(v) => encoding::to_client(v)?.into_owned(),
         // jsonb_send: a version byte, then the text
         Datum::Jsonb(j) => {
             let mut b = vec![1u8];
-            b.extend_from_slice(j.to_text().as_bytes());
+            b.extend_from_slice(&encoding::to_client(&j.to_text())?);
             b
         }
         // jsonpath_send: likewise
-        Datum::JsonPath(p) => [&[1], p.to_string().as_bytes()].concat(),
+        Datum::JsonPath(p) => [&[1], &*encoding::to_client(&p.to_string())?].concat(),
         // byteasend: the bytes themselves
         Datum::Bytea(v) => v.to_vec(),
         Datum::Geo(g) => rustyelephant_core::adt::geo::send(g),
         Datum::Basic(b) => rustyelephant_core::adt::basic::send(b),
-        Datum::TsVector(v) => rustyelephant_core::adt::tsvector::send(v),
-        Datum::TsQuery(q) => rustyelephant_core::adt::tsquery::send(q),
+        Datum::TsVector(v) => rustyelephant_core::adt::tsvector::send(v)?,
+        Datum::TsQuery(q) => rustyelephant_core::adt::tsquery::send(q)?,
         Datum::Numeric(n) => {
             let mut b = BytesMut::new();
-            NumericWire(n.clone()).to_sql(&Type::NUMERIC, &mut b).ok()?;
+            NumericWire(n.clone()).to_sql(&Type::NUMERIC, &mut b).map_err(|e| PgError::new("XX000", e.to_string()))?;
             b.to_vec()
         }
         Datum::Oid(o) | Datum::Reg(o, _) => o.to_be_bytes().to_vec(),
@@ -579,7 +570,7 @@ fn datum_send(d: &Datum) -> Option<Vec<u8>> {
                 b.extend_from_slice(&lower.to_be_bytes());
             }
             for it in &a.items {
-                match datum_send(it) {
+                match datum_send(it)? {
                     None => b.extend_from_slice(&(-1i32).to_be_bytes()),
                     Some(v) => {
                         b.extend_from_slice(&(v.len() as i32).to_be_bytes());
@@ -590,11 +581,11 @@ fn datum_send(d: &Datum) -> Option<Vec<u8>> {
             b
         }
         // range_send, multirange_send
-        Datum::Range(r) => span_send(r.span.as_ref()),
+        Datum::Range(r) => span_send(r.span.as_ref())?,
         Datum::Multirange(m) => {
             let mut b = (m.ranges.len() as i32).to_be_bytes().to_vec();
             for r in &m.ranges {
-                let v = span_send(Some(r));
+                let v = span_send(Some(r))?;
                 b.extend_from_slice(&(v.len() as i32).to_be_bytes());
                 b.extend_from_slice(&v);
             }
@@ -605,7 +596,7 @@ fn datum_send(d: &Datum) -> Option<Vec<u8>> {
             let mut b = (r.vals.len() as i32).to_be_bytes().to_vec();
             for (v, (_, ty)) in r.vals.iter().zip(r.desc().iter()) {
                 b.extend_from_slice(&ty.oid().to_be_bytes());
-                match datum_send(v) {
+                match datum_send(v)? {
                     None => b.extend_from_slice(&(-1i32).to_be_bytes()),
                     Some(v) => {
                         b.extend_from_slice(&(v.len() as i32).to_be_bytes());
@@ -615,19 +606,19 @@ fn datum_send(d: &Datum) -> Option<Vec<u8>> {
             }
             b
         }
-        other => datetime_send(other)?,
-    })
+        other => return Ok(datetime_send(other)),
+    }))
 }
 
 /// The flags of a range, and its bounds, each behind its length
-fn span_send(s: Option<&(Bound, Bound)>) -> Vec<u8> {
+fn span_send(s: Option<&(Bound, Bound)>) -> PgResult<Vec<u8>> {
     let mut b = vec![rustyelephant_core::adt::rangetypes::flags(s)];
     for v in s.iter().flat_map(|(l, u)| [&l.val, &u.val]).flatten() {
-        let v = datum_send(v).unwrap_or_default();
+        let v = datum_send(v)?.unwrap_or_default();
         b.extend_from_slice(&(v.len() as i32).to_be_bytes());
         b.extend_from_slice(&v);
     }
-    b
+    Ok(b)
 }
 
 /// range_recv(): None if the bytes are not a range
@@ -682,8 +673,8 @@ fn json_recv(b: &[u8], ty: &DataType, binary: bool) -> Result<Datum, PgError> {
         },
         _ => b,
     };
-    let s = std::str::from_utf8(b).map_err(|_| PgError::new("22021", "invalid byte sequence for encoding \"UTF8\""))?;
-    rustyelephant_core::types::datum_from_text(s, ty)
+    let s = if binary { encoding::from_client(b)? } else { String::from_utf8_lossy(b) };
+    rustyelephant_core::types::datum_from_text(&s, ty)
 }
 
 /// array_recv for arrays of simple element types.
@@ -750,7 +741,7 @@ fn value_recv(elem: &DataType, v: &[u8]) -> Option<Datum> {
             DataType::Float8 => Datum::Float8(f64::from_be_bytes(v.try_into().ok()?)),
             DataType::Oid => Datum::Oid(u32::from_be_bytes(v.try_into().ok()?)),
             DataType::Numeric(_) => Datum::Numeric(numeric_recv(v)?),
-            t if t.is_string() => Datum::Text(String::from_utf8(v.to_vec()).ok()?),
+            t if t.is_string() => Datum::Text(encoding::from_client(v).ok()?.into_owned()),
             DataType::Json | DataType::Jsonb | DataType::JsonPath => json_recv(v, elem, true).ok()?,
             t => datetime_recv(t, v)?,
         })
@@ -806,7 +797,16 @@ fn numeric_recv(b: &[u8]) -> Option<Numeric> {
     Numeric::from_nbase(weight, sign, dscale, &digits).ok()
 }
 
+/// pg_server_to_client()
+fn client_bytes(s: String) -> Result<Vec<u8>, PgWireError> {
+    if !encoding::client_differs() {
+        return Ok(s.into_bytes());
+    }
+    encoding::to_client(&s).map(|b| b.into_owned()).map_err(user_error)
+}
+
 fn encode_row(encoder: &mut DataRowEncoder, fields: &[FieldInfo], row: &[Datum]) -> PgWireResult<DataRow> {
+    let differs = encoding::client_differs();
     for (i, d) in row.iter().enumerate() {
         let f = &fields[i];
         let ty = f.datatype().clone();
@@ -815,7 +815,9 @@ fn encode_row(encoder: &mut DataRowEncoder, fields: &[FieldInfo], row: &[Datum])
             // use rustyelephant's own output functions for exact PostgreSQL text output
             // (arrays go out as raw bytes: pgwire would quote them again)
             if let Datum::Array(_) = d {
-                encoder.encode_field_with_type_and_format(&RawWire(d.to_text().unwrap_or_default().into_bytes()), &ty, FieldFormat::Text, &opts)?;
+                encoder.encode_field_with_type_and_format(&RawWire(client_bytes(d.to_text().unwrap_or_default())?), &ty, FieldFormat::Text, &opts)?;
+            } else if differs {
+                encoder.encode_field_with_type_and_format(&d.to_text().map(client_bytes).transpose()?.map(RawWire), &ty, FieldFormat::Text, &opts)?;
             } else {
                 encoder.encode_field_with_type_and_format(&d.to_text(), &ty, FieldFormat::Text, &opts)?;
             }
@@ -830,8 +832,8 @@ fn encode_row(encoder: &mut DataRowEncoder, fields: &[FieldInfo], row: &[Datum])
             Datum::Float4(v) => encoder.encode_field_with_type_and_format(v, &ty, FieldFormat::Binary, &opts)?,
             Datum::Float8(v) => encoder.encode_field_with_type_and_format(v, &ty, FieldFormat::Binary, &opts)?,
             Datum::Numeric(n) => encoder.encode_field_with_type_and_format(&NumericWire(n.clone()), &ty, FieldFormat::Binary, &opts)?,
-            Datum::Text(v) => encoder.encode_field_with_type_and_format(v, &ty, FieldFormat::Binary, &opts)?,
-            other => encoder.encode_field_with_type_and_format(&RawWire(datum_send(other).unwrap_or_default()), &ty, FieldFormat::Binary, &opts)?,
+            Datum::Text(v) if !differs => encoder.encode_field_with_type_and_format(v, &ty, FieldFormat::Binary, &opts)?,
+            other => encoder.encode_field_with_type_and_format(&RawWire(datum_send(other).map_err(user_error)?.unwrap_or_default()), &ty, FieldFormat::Binary, &opts)?,
         }
     }
     Ok(encoder.take_row())
@@ -980,7 +982,10 @@ impl DestReceiver for ToClient {
 
     fn receive(&mut self, row: Vec<Datum>) -> Result<(), PgError> {
         let (fields, encoder) = self.encoder.as_mut().expect("the result has begun");
-        let row = encode_row(encoder, fields, &row).map_err(|e| PgError::new("XX000", e.to_string()))?;
+        let row = encode_row(encoder, fields, &row).map_err(|e| match e {
+            PgWireError::UserError(i) => PgError::new(if i.code == "22P05" { "22P05" } else { "XX000" }, i.message),
+            e => PgError::new("XX000", e.to_string()),
+        })?;
         self.add(PgWireBackendMessage::DataRow(row))
     }
 
@@ -1324,6 +1329,17 @@ impl Backend {
 /// Decode bound parameter values according to the resolved parameter types.
 fn decode_params(portal: &Portal<Parsed>, types: &[DataType]) -> PgWireResult<Vec<Datum>> {
     let mut out = Vec::with_capacity(portal.parameter_len());
+    // pg_client_to_server(): all text
+    let readable = |(i, v): (usize, &Option<bytes::Bytes>)| -> PgResult<Option<bytes::Bytes>> {
+        let Some(v) = v else { return Ok(None) };
+        let text = portal.parameter_format.format_for(i) == FieldFormat::Text || types.get(i).is_none_or(|t| t.is_string() || rustyelephant_core::pgtype::is_users(t));
+        if !text || (v.is_ascii() && !v.contains(&0)) {
+            return Ok(Some(v.clone()));
+        }
+        encoding::from_client(v).map(|s| Some(s.into_owned().into()))
+    };
+    let values = portal.parameters.iter().enumerate().map(readable).collect::<PgResult<Vec<_>>>().map_err(user_error)?;
+    let string = |i: usize| values[i].as_ref().map(|b| String::from_utf8_lossy(b).into_owned());
     for i in 0..portal.parameter_len() {
         let dt = types.get(i).cloned().unwrap_or(DataType::Text);
         let ty = pg_type(&dt);
@@ -1337,7 +1353,7 @@ fn decode_params(portal: &Portal<Parsed>, types: &[DataType]) -> PgWireResult<Ve
             DataType::Date | DataType::Time(_) | DataType::TimeTz(_) | DataType::Timestamp(_) | DataType::TimestampTz(_) | DataType::Interval
                 if portal.parameter_format.format_for(i) == FieldFormat::Binary =>
             {
-                match portal.parameters.get(i).cloned().flatten() {
+                match values[i].clone() {
                     None => None,
                     Some(b) => Some(datetime_recv(&dt, &b).ok_or_else(|| user_error(PgError::new("22P03", "invalid binary date/time parameter")))?),
                 }
@@ -1345,49 +1361,49 @@ fn decode_params(portal: &Portal<Parsed>, types: &[DataType]) -> PgWireResult<Ve
             DataType::Oid if portal.parameter_format.format_for(i) == FieldFormat::Binary => portal.parameter::<u32>(i, &ty)?.map(Datum::Oid),
             DataType::Json | DataType::Jsonb | DataType::JsonPath => {
                 let binary = portal.parameter_format.format_for(i) == FieldFormat::Binary;
-                match portal.parameters.get(i).cloned().flatten() {
+                match values[i].clone() {
                     None => None,
                     Some(b) => Some(json_recv(&b, &dt, binary).map_err(user_error)?),
                 }
             }
             DataType::Geo(g) => {
                 let binary = portal.parameter_format.format_for(i) == FieldFormat::Binary;
-                match portal.parameters.get(i).cloned().flatten() {
+                match values[i].clone() {
                     None => None,
                     Some(b) if binary => Some(rustyelephant_core::adt::geo::datum(rustyelephant_core::adt::geo::recv(g, &b).map_err(user_error)?)),
                     Some(b) => {
-                        let s = std::str::from_utf8(&b).map_err(|_| user_error(PgError::new("22021", "invalid byte sequence for encoding \"UTF8\"")))?;
-                        Some(rustyelephant_core::types::datum_from_text(s, &dt).map_err(user_error)?)
+                        let s = String::from_utf8_lossy(&b);
+                        Some(rustyelephant_core::types::datum_from_text(&s, &dt).map_err(user_error)?)
                     }
                 }
             }
-            DataType::TsVector | DataType::TsQuery if portal.parameter_format.format_for(i) == FieldFormat::Binary => match portal.parameters.get(i).cloned().flatten() {
+            DataType::TsVector | DataType::TsQuery if portal.parameter_format.format_for(i) == FieldFormat::Binary => match values[i].clone() {
                 None => None,
                 Some(b) => Some(text_search_recv(&dt, &b).map_err(user_error)?),
             },
-            DataType::Basic(t) if portal.parameter_format.format_for(i) == FieldFormat::Binary => match portal.parameters.get(i).cloned().flatten() {
+            DataType::Basic(t) if portal.parameter_format.format_for(i) == FieldFormat::Binary => match values[i].clone() {
                 None => None,
                 Some(b) => Some(rustyelephant_core::adt::basic::recv(t, &b).map_err(user_error)?),
             },
             // bytearecv: the bytes themselves
             DataType::Bytea if portal.parameter_format.format_for(i) == FieldFormat::Binary => {
-                portal.parameters.get(i).cloned().flatten().map(|b| rustyelephant_core::adt::bytea::datum(b.to_vec()))
+                values[i].clone().map(|b| rustyelephant_core::adt::bytea::datum(b.to_vec()))
             }
-            DataType::Bytea => match portal.parameters.get(i).cloned().flatten() {
+            DataType::Bytea => match values[i].clone() {
                 None => None,
                 Some(b) => {
-                    let s = String::from_utf8(b.to_vec()).map_err(|_| user_error(PgError::new("22021", "invalid byte sequence for encoding \"UTF8\"")))?;
+                    let s = String::from_utf8_lossy(&b);
                     Some(rustyelephant_core::adt::bytea::datum(rustyelephant_core::adt::bytea::byteain(&s).map_err(user_error)?))
                 }
             },
             DataType::Array(ref e) if portal.parameter_format.format_for(i) == FieldFormat::Binary => {
-                match portal.parameters.get(i).cloned().flatten() {
+                match values[i].clone() {
                     None => None,
                     Some(b) => Some(array_recv(e, &b).ok_or_else(|| user_error(PgError::new("22P03", "invalid binary array parameter")))?),
                 }
             }
             DataType::Numeric(_) if portal.parameter_format.format_for(i) == FieldFormat::Binary => {
-                match portal.parameters.get(i).cloned().flatten() {
+                match values[i].clone() {
                     None => None,
                     Some(b) => Some(Datum::Numeric(numeric_recv(&b).ok_or_else(|| {
                         user_error(PgError::new("22P03", "invalid binary numeric parameter"))
@@ -1396,18 +1412,18 @@ fn decode_params(portal: &Portal<Parsed>, types: &[DataType]) -> PgWireResult<Ve
             }
             DataType::Range(o) | DataType::Multirange(o) if o < rustyelephant_core::pgcat::FIRST_NORMAL_OID => {
                 let binary = portal.parameter_format.format_for(i) == FieldFormat::Binary;
-                match portal.parameters.get(i).cloned().flatten() {
+                match values[i].clone() {
                     None => None,
                     Some(b) if binary => Some(range_recv(&dt, &b).map_err(user_error)?),
                     Some(b) => {
-                        let s = std::str::from_utf8(&b).map_err(|_| user_error(PgError::new("22021", "invalid byte sequence for encoding \"UTF8\"")))?;
-                        Some(rustyelephant_core::types::datum_from_text(s, &dt).map_err(user_error)?)
+                        let s = String::from_utf8_lossy(&b);
+                        Some(rustyelephant_core::types::datum_from_text(&s, &dt).map_err(user_error)?)
                     }
                 }
             }
             // the session knows them
-            ref t if rustyelephant_core::pgtype::is_users(t) => portal.parameter::<String>(i, &Type::TEXT)?.map(Datum::Text),
-            _ => portal.parameter::<String>(i, &Type::TEXT)?.map(|s| {
+            ref t if rustyelephant_core::pgtype::is_users(t) => string(i).map(Datum::Text),
+            _ => string(i).map(|s| {
                 rustyelephant_core::types::datum_from_text(&s, &dt).unwrap_or(Datum::Text(s))
             }),
         };
@@ -1434,6 +1450,9 @@ impl ExtendedQueryHandler for Backend {
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         let name = message.name.clone().unwrap_or_else(|| pgwire::api::DEFAULT_NAME.to_owned());
+        if !own_name(&name).is_empty() && lock(&self.session(client).session).is_prepared(&name) {
+            return Err(user_error(PgError::new("42P05", format!("prepared statement \"{name}\" already exists"))));
+        }
         match StoredStatement::parse(client, &message, self.parser.clone()).await? {
             Some(stmt) => {
                 if !own_name(&name).is_empty() {

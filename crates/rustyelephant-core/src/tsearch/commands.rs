@@ -50,6 +50,7 @@ fn taken(cat: &Catalog, class: Class, key: &str) -> PgResult<()> {
         Class::Template => ("pg_ts_template", "tmpl"),
         Class::Config => ("pg_ts_config", "cfg"),
         Class::Collation => ("pg_collation", "coll"),
+        Class::Conversion => ("pg_conversion", "con"),
     };
     let schema = crate::syscat::ns_oid(cat, key);
     Err(PgError::new(code::UNIQUE_VIOLATION, format!("duplicate key value violates unique constraint \"{table}_{column}name_index\""))
@@ -134,6 +135,7 @@ pub fn create(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, c
             Body::Dictionary { template, options: if options.is_empty() { None } else { Some(objects::write_options(&options)?) } }
         }
         Class::Collation => Body::Collation(crate::collationcmds::define(cat, defs, &[])?),
+        Class::Conversion => return pg_err!(code::INTERNAL_ERROR, "a conversion has no definition"),
         Class::Config => {
             let (mut parser, mut source) = (0, None);
             for d in defs {
@@ -181,6 +183,67 @@ pub fn create_collation(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Sess
         crate::roles::own(storage, txn, cat, Class::Collation.oid(), oid, info.me.role)?;
     }
     Ok(ExecResult::command("CREATE COLLATION"))
+}
+
+/// What the conversion functions say that are to convert an empty string:
+/// check_encoding_conversion_args(). Each is for the pairs of the built-in
+/// conversions
+fn converts(func: u32, from: i32, to: i32) -> PgResult<()> {
+    let pairs: Vec<(i32, i32)> = objects::user_and_builtin(&[]).filter_map(|o| match o.body {
+        Body::Conversion { from, to, func: f, .. } if f == func => Some((from, to)),
+        _ => None,
+    }).collect();
+    if pairs.contains(&(from, to)) {
+        return Ok(());
+    }
+    let name = crate::encoding::name;
+    let Some(first) = pairs.first() else { return Err(invalid(format!("encoding conversion function {} returned incorrect result for empty input", pgcat::proc_row(func).map_or("", |p| p.name)))) };
+    let only = |v: i32, f: fn(&(i32, i32)) -> i32| pairs.iter().all(|p| f(p) == v);
+    if only(first.0, |p| p.0) && from != first.0 {
+        return pg_err!(code::INTERNAL_ERROR, "expected source encoding \"{}\", but got \"{}\"", name(first.0), name(from));
+    }
+    if only(first.1, |p| p.1) && to != first.1 {
+        return pg_err!(code::INTERNAL_ERROR, "expected destination encoding \"{}\", but got \"{}\"", name(first.1), name(to));
+    }
+    let what = if pairs.iter().any(|p| [p.0, p.1].contains(&crate::encoding::number("latin2"))) { "ISO 8859" } else { "WIN" };
+    pg_err!(code::INTERNAL_ERROR, "unexpected encoding ID {} for {what} character sets", if from == crate::encoding::UTF8 { to } else { from })
+}
+
+/// CreateConversionCommand()
+#[allow(clippy::too_many_arguments)]
+pub fn create_conversion(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, name: &str, default: bool, from: &str, to: &str, func: &str) -> PgResult<ExecResult> {
+    const ARGS: [u32; 6] = [INT4OID, INT4OID, 2275, INTERNALOID, INT4OID, 16];
+    let key = names::to_create(cat, &names::path(), name)?;
+    acl::check_create(cat, info, &key)?;
+    let encoding = |n: &str, what: &str| match crate::encoding::number(n) {
+        -1 => pg_err!(code::UNDEFINED_OBJECT, "{what} encoding \"{n}\" does not exist"),
+        e => Ok(e),
+    };
+    let (from, to) = (encoding(from, "source")?, encoding(to, "destination")?);
+    if [from, to].contains(&crate::encoding::SQL_ASCII) {
+        return Err(invalid("encoding conversion to or from \"SQL_ASCII\" is not supported"));
+    }
+    let oid = lookup_function(func, &ARGS)?.ok_or_else(|| no_function(func, &ARGS))?;
+    if pgcat::proc_row(oid).is_none_or(|p| p.ret != INT4OID) {
+        return Err(invalid(format!("encoding conversion function {} must return type integer", names::dotted(func))));
+    }
+    crate::operatorcmds::check_execute(cat, info, oid, func)?;
+    converts(oid, from, to)?;
+    // ConversionCreate()
+    let others = || cat.ts_objects().filter(|o| o.class() == Class::Conversion);
+    if others().any(|o| o.key == key) {
+        return pg_err!(code::DUPLICATE_OBJECT, "conversion \"{}\" already exists", names::bare(&key));
+    }
+    let same = |o: &Object| matches!(o.body, Body::Conversion { from: f, to: t, default: true, .. } if (f, t) == (from, to)) && names::schema_of(&o.key) == names::schema_of(&key);
+    if default && others().any(same) {
+        return pg_err!(code::DUPLICATE_OBJECT, "default conversion for {} to {} already exists", crate::encoding::name(from), crate::encoding::name(to));
+    }
+    let id = storage.alloc_oid();
+    objects::store(storage, txn, &Object { oid: id, key, comment: None, body: Body::Conversion { from, to, func: oid, default } })?;
+    if info.me.role != acl::BOOTSTRAP {
+        crate::roles::own(storage, txn, cat, Class::Conversion.oid(), id, info.me.role)?;
+    }
+    Ok(ExecResult::command("CREATE CONVERSION"))
 }
 
 /// ALTER COLLATION ... REFRESH VERSION

@@ -29,6 +29,7 @@ pub mod btree;
 pub mod codec;
 pub mod locks;
 pub mod predicate;
+pub mod space;
 mod pglz;
 pub mod toast;
 mod undo;
@@ -211,6 +212,8 @@ struct Done {
     ops: OpLog,
     created: Vec<TreeId>,
     dropped: Vec<TreeId>,
+    /// trees whose files go to another tablespace
+    placed: Vec<(TreeId, u32)>,
     /// tables whose index set this transaction changes (CREATE/DROP INDEX);
     /// it holds a lock on them until it ends
     ddl: Vec<TreeId>,
@@ -343,6 +346,7 @@ pub struct Mark {
     ops: usize,
     created: usize,
     dropped: usize,
+    placed: usize,
     locks: usize,
     row_locks: usize,
     notes: usize,
@@ -1174,7 +1178,7 @@ impl Inner {
         let list = std::mem::take(&mut txn.done.borrow_mut().created);
         for t in list {
             for (_, p) in self.drop_trees(t) {
-                let _ = fs::remove_file(p);
+                space::remove(&p);
             }
         }
         txn.done.borrow_mut().ops = OpLog::default();
@@ -1633,7 +1637,7 @@ impl Storage {
 
     pub fn mark(&self, txn: &Txn) -> Mark {
         let mut d = txn.done.borrow_mut();
-        Mark { large: d.large.mark(), wrote: d.wrote.len(), undo: d.undo.len(), ops: d.ops.len(), created: d.created.len(), dropped: d.dropped.len(), locks: d.locks.len(), row_locks: d.row_locks.len(), notes: d.notes.len() }
+        Mark { large: d.large.mark(), wrote: d.wrote.len(), undo: d.undo.len(), ops: d.ops.len(), created: d.created.len(), dropped: d.dropped.len(), placed: d.placed.len(), locks: d.locks.len(), row_locks: d.row_locks.len(), notes: d.notes.len() }
     }
 
     /// Undo everything done after `m` (statement-level rollback).
@@ -1644,13 +1648,14 @@ impl Storage {
         let list = txn.done.borrow_mut().created.split_off(m.created);
         for t in list {
             for (_, p) in g.drop_trees(t) {
-                let _ = fs::remove_file(p);
+                space::remove(&p);
             }
         }
         txn.done.borrow_mut().ops.truncate(m.ops)?;
         txn.done.borrow_mut().notes.truncate(m.notes);
         txn.done.borrow_mut().large.rollback_to(m.large);
         txn.done.borrow_mut().dropped.truncate(m.dropped);
+        txn.done.borrow_mut().placed.truncate(m.placed);
         g.release_row_locks(txn, m.row_locks);
         g.release_locks(txn, m.locks);
         if txn.done.borrow().wrote.len() != m.wrote {
@@ -1892,6 +1897,8 @@ impl Storage {
         self.cv.notify_all();
         let wal_big = g.wal.as_ref().is_some_and(|w| w.size > g.opts.checkpoint_wal_bytes);
         drop(g);
+        let placed = std::mem::take(&mut txn.done.borrow_mut().placed);
+        self.settle(&placed);
         self.purge_all();
         // (unless somebody is at it. The commit is one, whatever comes of
         // this)
@@ -3496,7 +3503,7 @@ impl Plan {
             let _ = fs::remove_file(wal_path(&self.dir, no));
         }
         for p in self.dropped.drain(..) {
-            let _ = fs::remove_file(p);
+            space::remove(&p);
         }
         Ok(())
     }

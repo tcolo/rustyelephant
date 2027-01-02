@@ -522,13 +522,22 @@ impl TsQuery {
 }
 
 /// tsquerysend(), also what is stored
-pub fn send(q: &TsQuery) -> Vec<u8> {
+pub fn send(q: &TsQuery) -> PgResult<Vec<u8>> {
+    write(q, crate::encoding::to_client)
+}
+
+/// The same as the server keeps it
+pub fn pack(q: &TsQuery) -> Vec<u8> {
+    write(q, |s| Ok(s.as_bytes().into())).expect("nothing is converted")
+}
+
+fn write(q: &TsQuery, text: impl for<'a> Fn(&'a str) -> PgResult<std::borrow::Cow<'a, [u8]>>) -> PgResult<Vec<u8>> {
     let mut out = (q.items.len() as i32).to_be_bytes().to_vec();
     for i in &q.items {
         match i {
             Item::Val(v) => {
                 out.extend_from_slice(&[1, v.weight, u8::from(v.prefix)]);
-                out.extend_from_slice(v.word.as_bytes());
+                out.extend_from_slice(&text(&v.word)?);
                 out.push(0);
             }
             Item::Op { oper, distance, .. } => {
@@ -540,11 +549,19 @@ pub fn send(q: &TsQuery) -> Vec<u8> {
             Item::Stop => {}
         }
     }
-    out
+    Ok(out)
 }
 
 /// tsqueryrecv()
 pub fn recv(b: &[u8]) -> PgResult<TsQuery> {
+    read(b, |w| crate::encoding::from_client(w).map(|w| w.into_owned()))
+}
+
+pub fn unpack(b: &[u8]) -> PgResult<TsQuery> {
+    read(b, |w| crate::encoding::to_utf8(crate::encoding::UTF8, w))
+}
+
+fn read(b: &[u8], text: impl Fn(&[u8]) -> PgResult<String>) -> PgResult<TsQuery> {
     let short = || PgError::new("08P01", "insufficient data left in message");
     let mut at = 0;
     let mut take = |n: usize| -> PgResult<&[u8]> {
@@ -569,7 +586,7 @@ pub fn recv(b: &[u8]) -> PgResult<TsQuery> {
                         c => w.push(c),
                     }
                 }
-                let w = String::from_utf8(w).map_err(|_| PgError::new("22021", "invalid byte sequence for encoding \"UTF8\""))?;
+                let w = text(&w)?;
                 if weight > 15 {
                     return Err(internal("invalid tsquery: invalid weight bitmap"));
                 }

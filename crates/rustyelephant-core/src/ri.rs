@@ -540,6 +540,9 @@ fn process(ctx: &mut RiCtx, t: &Table, events: &[Event]) -> PgResult<()> {
                 Event::Update(old, new) if !still_valid(fk, &key_of(old, &fk.columns), &key_of(new, &fk.columns))? => new,
                 _ => continue,
             };
+            let deferred = ctx.state.is_deferred(fk);
+            // (an UPDATE to NULL does not need the trigger)
+            let _counted = (!deferred).then(|| fired(t, (t, fk), 'c', 1));
             let k = key_of(new, &fk.columns);
             let nulls = k.iter().filter(|d| d.is_null()).count();
             if nulls > 0 {
@@ -559,6 +562,15 @@ fn process(ctx: &mut RiCtx, t: &Table, events: &[Event]) -> PgResult<()> {
         }
     }
     Ok(())
+}
+
+/// The trigger of a foreign key, for EXPLAIN ANALYZE
+fn fired(t: &Table, (from, fk): (&Table, &ForeignKey), side: char, calls: usize) -> Option<crate::observe::Firing> {
+    if !crate::observe::on() {
+        return None;
+    }
+    let oid = crate::syscat::fkey_oid(from, from.fkeys.iter().position(|f| f.name == fk.name)?);
+    crate::observe::fire(crate::names::bare(&t.name), &format!("RI_ConstraintTrigger_{side}_{oid}"), Some(&fk.name), calls)
 }
 
 /// ri_KeysEqual() of the referencing table: a period may have shrunk
@@ -647,6 +659,7 @@ fn referenced(ctx: &mut RiCtx, t: &Table, events: &[Event]) -> PgResult<()> {
         }
         let is_update = affected[0].1.is_some();
         let action = if is_update { fk.on_update } else { fk.on_delete };
+        let _counted = if action == FkAction::NoAction && ctx.state.is_deferred(fk) { None } else { fired(t, (c, fk), 'a', affected.len()) };
         if action == FkAction::NoAction {
             for (k, _) in affected {
                 let p = Pending::Unreferenced { table: c.name.clone(), fk: fk.name.clone(), key: k, on: t.name.clone() };
@@ -721,6 +734,7 @@ fn referenced(ctx: &mut RiCtx, t: &Table, events: &[Event]) -> PgResult<()> {
                 // triggers it queues fire afterwards
                 let f = Firing::new(ctx.storage, ctx.txn, cat, ctx.info, c, &[]).map(Firing::after);
                 let deleted = (|| {
+                    let _hidden = crate::observe::hide();
                     before_action(ctx, &f, Op::Delete)?;
                     crate::engine::delete_rows(ctx.storage, ctx.txn, (ctx.cat, ctx.info), c, f.as_ref(), targets, false, &mut Vec::new())
                 })()
@@ -901,6 +915,7 @@ fn sql_context(mut e: PgError, sql: &str) -> PgError {
 /// constraints, then the write
 fn apply_update(ctx: &mut RiCtx, t: &Table, changes: Vec<(Vec<Datum>, Row, Row)>, updated: &[usize]) -> PgResult<Vec<(Row, Row)>> {
     let checks = compile_checks(ctx.cat, ctx.info, t)?;
+    let _hidden = crate::observe::hide();
     let f = Firing::new(ctx.storage, ctx.txn, ctx.cat, ctx.info, t, updated).map(Firing::after);
     before_action(ctx, &f, Op::Update)?;
     let rows = crate::engine::TxnRows::new(ctx.storage, ctx.txn, ctx.cat);

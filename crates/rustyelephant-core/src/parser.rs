@@ -365,7 +365,7 @@ impl<'a> Parser<'a> {
                     let mut s = self.select_stmt()?;
                     // SELECT ... INTO name: CREATE TABLE AS
                     if let Some((name, _)) = s.into.take() {
-                        return Ok(Statement::CreateTableAs { name, if_not_exists: false, columns: vec![], query: Box::new(s), with_data: true, select_into: true, on_commit: OnCommit::None, options: vec![] });
+                        return Ok(Statement::CreateTableAs { name, if_not_exists: false, columns: vec![], query: Box::new(s), with_data: true, select_into: true, on_commit: OnCommit::None, options: vec![], tablespace: None });
                     }
                     Ok(Statement::Select(Box::new(s)))
                 }
@@ -619,6 +619,11 @@ impl<'a> Parser<'a> {
                         CommentOn::Type(self.type_name()?)
                     } else if self.eat_kw("domain") {
                         CommentOn::Domain(self.type_name()?)
+                    } else if self.eat_kw("tablespace") {
+                        let name = self.ident()?;
+                        self.expect_kw("is")?;
+                        let text = if self.eat_kw("null") { None } else { Some(self.sconst()?) };
+                        return Ok(Statement::Tablespace(Box::new(crate::ast::TablespaceStmt { name, cmd: crate::ast::TablespaceCmd::Comment(text) })));
                     } else if self.is_kw("event") && self.is_kw_at(1, "trigger") {
                         self.next();
                         self.next();
@@ -1193,6 +1198,15 @@ impl<'a> Parser<'a> {
             };
             return Ok(Statement::Set { name: "timezone".into(), value });
         }
+        // SET NAMES ['name' | DEFAULT]
+        if self.is_kw("names") && !matches!(self.peek_at(1), Token::Op(o) if o == "=") && !matches!(self.peek_at(1), Token::Dot) && !self.is_kw_at(1, "to") {
+            self.next();
+            if matches!(self.peek(), Token::String(_)) {
+                return Ok(Statement::Set { name: "client_encoding".into(), value: self.sconst()? });
+            }
+            self.eat_kw("default");
+            return Ok(Statement::Reset { name: Some("client_encoding".into()) });
+        }
         // SET SCHEMA 'name'
         if self.is_kw("schema") && matches!(self.peek_at(1), Token::String(_)) {
             self.next();
@@ -1211,7 +1225,7 @@ impl<'a> Parser<'a> {
             match self.peek().clone() {
                 Token::Word(w) => parts.push(w),
                 // flatten_set_variable_args(): a list of names
-                Token::QuotedIdent(s) | Token::String(s) if name.eq_ignore_ascii_case("search_path") => parts.push(crate::pgcat::quote_identifier(&s)),
+                Token::QuotedIdent(s) | Token::String(s) if ["search_path", "temp_tablespaces"].iter().any(|n| name.eq_ignore_ascii_case(n)) => parts.push(crate::pgcat::quote_identifier(&s)),
                 Token::QuotedIdent(s) | Token::String(s) => parts.push(s),
                 Token::Integer(s) | Token::Float(s) => parts.push(s),
                 // NumericOnly
@@ -1370,6 +1384,9 @@ impl<'a> Parser<'a> {
         if self.is_kw("trigger") || (self.is_kw("constraint") && self.is_kw_at(1, "trigger")) {
             return self.create_trigger(or_replace, at);
         }
+        if self.is_kw("tablespace") {
+            return self.create_tablespace();
+        }
         if self.is_kw("event") && self.is_kw_at(1, "trigger") {
             return self.create_event_trigger();
         }
@@ -1381,6 +1398,18 @@ impl<'a> Parser<'a> {
         }
         if let Some(class) = self.op_object() {
             return self.create_op_object(class);
+        }
+        // CreateConversionStmt
+        if self.is_kw("conversion") || (self.is_kw("default") && self.is_kw_at(1, "conversion")) {
+            let default = self.eat_kw("default");
+            self.next();
+            let name = self.qualified_name()?;
+            self.expect_kw("for")?;
+            let from = self.sconst()?;
+            self.expect_kw("to")?;
+            let to = self.sconst()?;
+            self.expect_kw("from")?;
+            return Ok(Statement::CreateConversion { name, default, from, to, func: self.function_name()? });
         }
         if self.eat_kw("collation") {
             let if_not_exists = self.eat_kw("if");
@@ -1509,7 +1538,7 @@ impl<'a> Parser<'a> {
             let options = self.table_options()?;
             return self.create_table_as(name, if_not_exists, vec![], options);
         }
-        if self.is_kw("as") || (self.is_kw("on") && self.is_kw_at(1, "commit")) {
+        if self.is_kw("as") || self.is_kw("tablespace") || (self.is_kw("on") && self.is_kw_at(1, "commit")) {
             return self.create_table_as(name, if_not_exists, vec![], vec![]);
         }
         // create_as_target: name (col, ...) AS ... -- a list of bare names
@@ -1522,7 +1551,7 @@ impl<'a> Parser<'a> {
                     if self.peek() == &Token::LParen {
                         let columns = self.paren_ident_list()?;
                         let options = self.table_options()?;
-                        if self.is_kw("as") || self.is_kw("on") {
+                        if self.is_kw("as") || self.is_kw("on") || self.is_kw("tablespace") {
                             return self.create_table_as(name, if_not_exists, columns, options);
                         }
                         return Err(self.syntax_error());
@@ -1659,6 +1688,7 @@ impl<'a> Parser<'a> {
             foreign = Some(Box::new(crate::ast::ForeignClause { server: String::new(), options: vec![], columns: vec![], stored }));
         }
         let on_commit = self.on_commit()?;
+        let tablespace = self.opt_tablespace()?;
         // the last of them: the query of a materialized view
         let matview = if self.eat_kw("materialized") {
             let empty = self.eat_kw("empty");
@@ -1668,7 +1698,7 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        Ok(Statement::CreateTable(CreateTableStmt { name, loc: name_loc, on_commit, unlogged: false, foreign, if_not_exists, columns, constraints, source, comments, likes, inherits, of, of_type, typed, bound, partition_by, parents, options, replident, matview }))
+        Ok(Statement::CreateTable(CreateTableStmt { name, loc: name_loc, on_commit, unlogged: false, foreign, if_not_exists, columns, constraints, source, comments, likes, inherits, of, of_type, typed, bound, partition_by, parents, options, tablespace, replident, matview }))
     }
 
     /// ColId or DEFAULT
@@ -1947,7 +1977,24 @@ impl<'a> Parser<'a> {
         if self.eat_kw("include") {
             include = self.paren_ident_list()?.into_iter().map(|n| IndexElem { name: Some(n), ..Default::default() }).collect();
         }
-        Ok(IndexTail { include, nulls_not_distinct, with: self.index_options()?, replident: false, clustered: false })
+        Ok(IndexTail { include, nulls_not_distinct, with: self.index_options()?, tablespace: self.index_tablespace()?, replident: false, clustered: false })
+    }
+
+    /// OptTableSpace
+    fn opt_tablespace(&mut self) -> PgResult<Option<String>> {
+        if self.eat_kw("tablespace") { self.ident().map(Some) } else { Ok(None) }
+    }
+
+    /// OptConsTableSpace: USING INDEX TABLESPACE name (in stored definitions
+    /// without the first two words)
+    fn index_tablespace(&mut self) -> PgResult<Option<String>> {
+        if self.is_kw("using") && self.is_kw_at(1, "index") && self.is_kw_at(2, "tablespace") {
+            self.next();
+            self.next();
+            return self.opt_tablespace();
+        }
+        let stored = matches!(self.peek_at(1), Token::QuotedIdent(n) if crate::pgtype::token_oid(n).is_some());
+        if self.is_kw("tablespace") && stored { self.opt_tablespace() } else { Ok(None) }
     }
 
     /// rustyelephant extension, in stored definitions
@@ -2288,6 +2335,59 @@ impl<'a> Parser<'a> {
         Ok(Statement::EventTrigger(Box::new(crate::ast::EventTriggerStmt { name, cmd: crate::ast::EventTriggerCmd::Create { event, when, func } })))
     }
 
+    /// CreateTableSpaceStmt
+    fn create_tablespace(&mut self) -> PgResult<Statement> {
+        self.next();
+        let name = self.ident()?;
+        let owner = if self.eat_kw("owner") { Some(self.role_spec()?) } else { None };
+        self.expect_kw("location")?;
+        let location = self.sconst()?;
+        let options = if self.eat_kw("with") { self.rel_options()? } else { vec![] };
+        Ok(Statement::Tablespace(Box::new(crate::ast::TablespaceStmt { name, cmd: crate::ast::TablespaceCmd::Create { owner, location, options } })))
+    }
+
+    /// AlterTableSpaceOptionsStmt and what else is behind ALTER TABLESPACE
+    fn alter_tablespace(&mut self) -> PgResult<Statement> {
+        use crate::ast::TablespaceCmd as T;
+        self.next();
+        let name = self.ident()?;
+        let cmd = if self.eat_kw("rename") {
+            self.expect_kw("to")?;
+            T::Rename(self.ident()?)
+        } else if self.eat_kw("owner") {
+            self.expect_kw("to")?;
+            T::Owner(self.role_spec()?)
+        } else {
+            let reset = self.eat_kw("reset");
+            if !reset {
+                self.expect_kw("set")?;
+            }
+            T::Options { options: self.rel_options()?, reset }
+        };
+        Ok(Statement::Tablespace(Box::new(crate::ast::TablespaceStmt { name, cmd })))
+    }
+
+    /// AlterTableStmt: ALL IN TABLESPACE name [OWNED BY roles] SET TABLESPACE
+    /// name [NOWAIT]
+    fn move_all(&mut self, kind: char) -> PgResult<Statement> {
+        self.next();
+        self.next();
+        self.next();
+        let from = self.ident()?;
+        let mut roles = vec![];
+        if self.eat_kw("owned") {
+            self.expect_kw("by")?;
+            roles.push(self.role_spec()?);
+            while self.eat(&Token::Comma) {
+                roles.push(self.role_spec()?);
+            }
+        }
+        self.expect_kw("set")?;
+        self.expect_kw("tablespace")?;
+        let to = self.ident()?;
+        Ok(Statement::MoveAll { kind, from, roles, to, nowait: self.eat_kw("nowait") })
+    }
+
     /// AlterEventTrigStmt and what else is behind ALTER EVENT TRIGGER
     fn alter_event_trigger(&mut self) -> PgResult<Statement> {
         use crate::ast::EventTriggerCmd as E;
@@ -2467,6 +2567,9 @@ impl<'a> Parser<'a> {
     /// ALTER TABLE / ALTER INDEX (gram.y AlterTableStmt, RenameStmt)
     fn alter(&mut self) -> PgResult<Statement> {
         self.expect_kw("alter")?;
+        if self.is_kw("tablespace") {
+            return self.alter_tablespace();
+        }
         if self.is_kw("event") && self.is_kw_at(1, "trigger") {
             return self.alter_event_trigger();
         }
@@ -2639,6 +2742,9 @@ impl<'a> Parser<'a> {
             self.next();
             self.next();
             if_exists = true;
+        }
+        if !view && !foreign && self.is_kw("all") && self.is_kw_at(1, "in") && self.is_kw_at(2, "tablespace") {
+            return self.move_all(if is_index { 'i' } else if matview { 'm' } else { 'r' });
         }
         let (table, only, _) = self.relation_expr()?;
         if is_index {
@@ -3335,12 +3441,14 @@ impl<'a> Parser<'a> {
                 col.not_null = true;
                 last_con = 4;
                 col.key_tail[0].with = self.index_options()?;
+                col.key_tail[0].tablespace = self.index_tablespace()?;
             } else if self.is_kw("unique") {
                 self.column_key.get_or_insert(("unique", self.loc()));
                 self.next();
                 col.unique = true;
                 col.key_tail[1].nulls_not_distinct = self.null_treatment()?;
                 col.key_tail[1].with = self.index_options()?;
+                col.key_tail[1].tablespace = self.index_tablespace()?;
                 last_con = 5;
             } else if self.eat_kw("default") {
                 if conflict.is_none() {
@@ -3822,6 +3930,9 @@ impl<'a> Parser<'a> {
     fn text_search(&mut self) -> PgResult<Option<TsClass>> {
         if self.eat_kw("collation") {
             return Ok(Some(TsClass::Collation));
+        }
+        if self.eat_kw("conversion") {
+            return Ok(Some(TsClass::Conversion));
         }
         if !self.is_kw("text") || !self.is_kw_at(1, "search") {
             return Ok(None);
@@ -4655,6 +4766,7 @@ impl<'a> Parser<'a> {
         let include = if self.eat_kw("include") { self.index_elems(false)? } else { vec![] };
         let nulls_not_distinct = self.null_treatment()?;
         let with = self.index_options()?;
+        let tablespace = self.opt_tablespace()?;
         let pred = if self.eat_kw("where") { Some(self.expr()?) } else { None };
         let parent = self.parent_index()?;
         // rustyelephant extension, in stored definitions
@@ -4664,7 +4776,7 @@ impl<'a> Parser<'a> {
             self.next();
             self.next();
         }
-        let tail = IndexTail { include, nulls_not_distinct, with, replident: self.is_replica_identity(), clustered: self.eat_kw("clustered") };
+        let tail = IndexTail { include, nulls_not_distinct, with, tablespace, replident: self.is_replica_identity(), clustered: self.eat_kw("clustered") };
         Ok(Statement::CreateIndex(CreateIndexStmt { name, table, method, elems, pred, unique, if_not_exists, only, parent, invalid, period, tail }))
     }
 
@@ -4842,13 +4954,14 @@ impl<'a> Parser<'a> {
         let columns = if self.peek() == &Token::LParen { self.paren_ident_list()? } else { vec![] };
         self.access_method()?;
         let options = self.table_options()?;
+        let tablespace = self.opt_tablespace()?;
         self.expect_kw("as")?;
         if !(self.is_kw("select") || self.is_kw("values") || self.is_kw("with") || self.is_kw("table") || self.peek() == &Token::LParen) {
             return Err(self.syntax_error());
         }
         let (query, query_sql) = self.query_with_text()?;
         let with_data = self.with_data()?;
-        Ok(Statement::CreateMatView(Box::new(CreateMatViewStmt { name, if_not_exists, unlogged: false, columns, query, query_sql, with_data, options })))
+        Ok(Statement::CreateMatView(Box::new(CreateMatViewStmt { name, if_not_exists, unlogged: false, columns, query, query_sql, with_data, options, tablespace })))
     }
 
     fn query_with_text(&mut self) -> PgResult<(SelectStmt, String)> {
@@ -4933,6 +5046,13 @@ impl<'a> Parser<'a> {
 
     fn drop(&mut self) -> PgResult<Statement> {
         self.expect_kw("drop")?;
+        if self.eat_kw("tablespace") {
+            let if_exists = self.eat_kw("if");
+            if if_exists {
+                self.expect_kw("exists")?;
+            }
+            return Ok(Statement::Tablespace(Box::new(crate::ast::TablespaceStmt { name: self.ident()?, cmd: crate::ast::TablespaceCmd::Drop { if_exists } })));
+        }
         if self.is_kw("event") && self.is_kw_at(1, "trigger") {
             return self.drop_event_trigger();
         }
@@ -5728,13 +5848,19 @@ impl<'a> Parser<'a> {
     /// CreateAsStmt: ... AS SelectStmt [WITH [NO] DATA]
     fn create_table_as(&mut self, name: String, if_not_exists: bool, columns: Vec<String>, options: Vec<crate::reloptions::RelOption>) -> PgResult<Statement> {
         let on_commit = self.on_commit()?;
+        let tablespace = self.opt_tablespace()?;
         self.expect_kw("as")?;
+        if self.is_kw("execute") {
+            let stmt = self.statement()?;
+            let into = Statement::CreateTableAs { name, if_not_exists, columns, query: Default::default(), with_data: self.with_data()?, select_into: false, on_commit, options, tablespace };
+            return Ok(Statement::CreateAsExecute { into: Box::new(into), stmt: Box::new(stmt) });
+        }
         if !(self.is_kw("select") || self.is_kw("values") || self.is_kw("with") || self.is_kw("table") || self.peek() == &Token::LParen) {
             return Err(self.syntax_error());
         }
         let query = self.select_stmt()?;
         let with_data = self.with_data()?;
-        Ok(Statement::CreateTableAs { name, if_not_exists, columns, query: Box::new(query), with_data, select_into: false, on_commit, options })
+        Ok(Statement::CreateTableAs { name, if_not_exists, columns, query: Box::new(query), with_data, select_into: false, on_commit, options, tablespace })
     }
 
     /// PreparableStmt, in a WITH clause
@@ -7143,7 +7269,7 @@ impl<'a> Parser<'a> {
                     Ok(Expr::Between { expr: Box::new(left), low: Box::new(low), high: Box::new(high), negated, symmetric, loc: at })
                 } else if self.eat_kw("in") {
                     self.expect(&Token::LParen)?;
-                    if self.is_kw("select") || self.is_kw("values") || self.is_kw("with") {
+                    if self.is_kw("select") || self.is_kw("values") || self.is_kw("with") || (self.is_kw("table") && matches!(self.peek_at(1), Token::Word(_) | Token::QuotedIdent(_))) {
                         let q = self.select_stmt()?;
                         self.expect(&Token::RParen)?;
                         return Ok(Expr::InSubquery { expr: Box::new(left), query: Box::new(q), negated, loc: at });
@@ -7196,7 +7322,7 @@ impl<'a> Parser<'a> {
             let all = self.is_kw("all");
             self.next();
             self.expect(&Token::LParen)?;
-            if self.is_kw("select") || self.is_kw("values") || self.is_kw("with") {
+            if self.is_kw("select") || self.is_kw("values") || self.is_kw("with") || (self.is_kw("table") && matches!(self.peek_at(1), Token::Word(_) | Token::QuotedIdent(_))) {
                 let q = self.select_stmt()?;
                 self.expect(&Token::RParen)?;
                 return Ok(Expr::AnyAllSubquery { op, left: Box::new(left), query: Box::new(q), all, loc: at });
@@ -7373,7 +7499,7 @@ impl<'a> Parser<'a> {
             }
             Token::LParen => {
                 self.next();
-                if self.is_kw("select") || self.is_kw("values") || self.is_kw("with") {
+                if self.is_kw("select") || self.is_kw("values") || self.is_kw("with") || (self.is_kw("table") && matches!(self.peek_at(1), Token::Word(_) | Token::QuotedIdent(_))) {
                     let q = self.select_stmt()?;
                     self.expect(&Token::RParen)?;
                     return Ok(Expr::ScalarSubquery(Box::new(q), at));

@@ -110,11 +110,19 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Option<Vec<Row>>
             }
         }
         ("pg_catalog", "pg_shdescription") => {
+            for x in cat.tablespaces.iter().filter(|x| x.comment.is_some()) {
+                push(vec![("objoid", o(x.oid)), ("classoid", o(CLASS_TABLESPACE)), ("description", x.comment.as_ref().map_or(Datum::Null, t))]);
+            }
             for r in sec.roles.values().filter(|r| r.comment.is_some()) {
                 push(vec![("objoid", o(r.oid)), ("classoid", o(1260)), ("description", r.comment.as_ref().map_or(Datum::Null, t))]);
             }
         }
         ("pg_catalog", "pg_shdepend") => {
+            for x in &cat.tablespaces {
+                for (oid, ..) in crate::tablespace::dependents(cat, x.oid) {
+                    push(vec![("dbid", o(DATABASE_OID)), ("classid", o(CLASS_REL)), ("objid", o(oid)), ("objsubid", Datum::Int4(0)), ("refclassid", o(CLASS_TABLESPACE)), ("refobjid", o(x.oid)), ("deptype", t(&"t".to_string()))]);
+                }
+            }
             for (class, oid, sub, role, kind) in crate::roles::shared_dependencies(cat) {
                 let shared = matches!(class, CLASS_DATABASE | CLASS_TABLESPACE | 1261);
                 push(vec![
@@ -648,11 +656,9 @@ pub fn has_privilege(ctx: &crate::exec::ExecCtx, a: Asks, args: &[Datum]) -> PgR
         _ => {
             let oid = match name.as_str() {
                 _ if !a.object => object.as_oid().unwrap_or(0),
-                "pg_default" => 1663,
-                "pg_global" => 1664,
-                _ => return pg_err!(code::UNDEFINED_OBJECT, "tablespace \"{name}\" does not exist"),
+                _ => crate::tablespace::named(cat, &name)?,
             };
-            (CLASS_TABLESPACE, oid, oid == 1663 || oid == 1664)
+            (CLASS_TABLESPACE, oid, crate::tablespace::name(cat, oid).is_some())
         }
     };
     if let Some(by_name) = a.column {

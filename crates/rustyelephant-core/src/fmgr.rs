@@ -169,6 +169,7 @@ static TABLE: &[(&str, ScalarFunc, ArgMode)] = &[
     ("array_fill_with_lower_bounds", F::Misc(MiscOp::ArrayFill), Declared),
     ("width_bucket_array", F::Misc(MiscOp::WidthBucket), Declared),
     ("PG_encoding_to_char", F::Misc(MiscOp::EncToChar), Declared),
+    ("pg_client_encoding", F::Misc(MiscOp::ClientEncoding), Declared),
     ("PG_char_to_encoding", F::Misc(MiscOp::CharToEnc), Declared),
     ("date_larger", F::Misc(MiscOp::Larger), Declared),
     ("date_smaller", F::Misc(MiscOp::Smaller), Declared),
@@ -746,6 +747,7 @@ static CAT_TABLE: &[(&str, CatFunc, ArgMode)] = &[
     ("pg_my_temp_schema", C::MyTempSchema, Declared),
     ("pg_is_other_temp_schema", C::IsOtherTempSchema, Declared),
     ("pg_collation_is_visible", C::TextSearch(Ts::Visible(TsClass::Collation)), Declared),
+    ("pg_conversion_is_visible", C::TextSearch(Ts::Visible(TsClass::Conversion)), Declared),
     ("pg_collation_actual_version", C::CollationVersion, Declared),
     ("pg_import_system_collations", C::ImportCollations, Declared),
     ("pg_collation_for", C::CollationVersion, Declared),
@@ -800,8 +802,9 @@ static CAT_TABLE: &[(&str, CatFunc, ArgMode)] = &[
     ("makeaclitem", C::MakeAclItem, Declared),
     ("aclcontains", C::AclContains, Declared),
     ("pg_export_snapshot", C::ExportSnapshot, Declared),
-    // no tablespaces besides the built-in ones
-    ("pg_tablespace_location", C::AlwaysNull, Declared),
+    ("pg_tablespace_location", C::Tablespace { size: false }, Declared),
+    ("pg_tablespace_size_oid", C::Tablespace { size: true }, Declared),
+    ("pg_tablespace_size_name", C::Tablespace { size: true }, Declared),
     // sequence.c
     ("nextval_oid", C::NextVal, Declared),
     ("currval_oid", C::CurrVal, Declared),

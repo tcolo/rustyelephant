@@ -383,6 +383,8 @@ fn class_of(tag: &str) -> u32 {
         "SERVER" => acl::CLASS_SERVER,
         "FOREIGN DATA WRAPPER" => acl::CLASS_WRAPPER,
         "USER MAPPING" => 1418,
+        "COLLATION" => acl::CLASS_COLLATION,
+        "CONVERSION" => acl::CLASS_CONVERSION,
         "TEXT SEARCH CONFIGURATION" => acl::CLASS_TSCONFIG,
         "TEXT SEARCH DICTIONARY" => acl::CLASS_TSDICT,
         "TEXT SEARCH PARSER" => acl::CLASS_TSPARSER,

@@ -102,7 +102,7 @@ pub fn create(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, c: &C
         comments: vec![],
     };
     let view = crate::views::expand_stars(cat, info, &view)?;
-    crate::engine::create_matview_table(&db.storage, txn, cat, info, &c.name, &columns, &c.options, view)?;
+    crate::engine::create_matview_table(&db.storage, txn, cat, info, &c.name, &columns, &c.options, &c.tablespace, view)?;
     if !c.with_data {
         return Ok(ExecResult::command(TAG));
     }

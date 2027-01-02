@@ -1,0 +1,55 @@
+-- CREATE, ALTER and DROP TABLESPACE, and what can be in one
+set allow_in_place_tablespaces=true;
+create tablespace regress_a location '';
+create tablespace regress_b owner postgres location '' with (random_page_cost=1.5);
+create table t (a int primary key, b int unique using index tablespace regress_b, c text) tablespace regress_a;
+create index ti on t(b) tablespace regress_b;
+create table p (a int, b int, primary key (a) using index tablespace regress_b) partition by list (a) tablespace regress_a;
+create table p1 partition of p for values in (1);
+create table p2 partition of p for values in (2) tablespace pg_default;
+create materialized view mv tablespace regress_a as select 1 x;
+select relname, relkind, spcname from pg_class c left join pg_tablespace s on s.oid = reltablespace where relnamespace = 'public'::regnamespace order by 1;
+alter table all in tablespace regress_a set tablespace regress_b;
+alter materialized view all in tablespace regress_a owned by postgres set tablespace regress_b nowait;
+alter index all in tablespace regress_b set tablespace regress_a;
+select relname, relkind, spcname from pg_class c left join pg_tablespace s on s.oid = reltablespace where relnamespace = 'public'::regnamespace order by 1;
+\d+ t
+\d+ p
+\d+ mv
+select spcname, pg_get_userbyid(spcowner), spcacl, spcoptions from pg_tablespace order by 1;
+select schemaname, tablename, tablespace from pg_tables where schemaname='public' order by 2;
+select tablename, indexname, tablespace from pg_indexes where schemaname='public' order by 2;
+select matviewname, tablespace from pg_matviews;
+drop tablespace regress_a; drop tablespace regress_b; drop tablespace if exists nope; drop tablespace nope; drop tablespace pg_default;
+comment on tablespace regress_a is 'hi'; 
+select spcname, spcoptions, shobj_description(oid,'pg_tablespace') from pg_tablespace order by 1;
+begin; create tablespace regress_c location ''; rollback;
+begin; drop tablespace regress_a; rollback;
+set default_tablespace = nope; set default_tablespace = regress_a; set temp_tablespaces = regress_b, nope; set temp_tablespaces = 'a b'; set temp_tablespaces = regress_b;
+show default_tablespace; show temp_tablespaces;
+create table d1 (a int primary key, b int unique); create temp table d2 (a int primary key); create index on d2(a); create table d3 as select 1 a; alter table d3 add unique (a); alter table d3 add column z int unique;
+create table d4 (like t including all); create table d5 (a int unique) partition by range (a);
+select relname, relkind, spcname from pg_class c left join pg_tablespace s on s.oid = reltablespace where relname ~ '^d[0-9]' order by 1;
+reset default_tablespace; reset temp_tablespaces;
+alter table t set tablespace nope; alter table t set tablespace pg_global; alter table t set tablespace regress_a, set tablespace regress_b;
+alter table p set tablespace pg_default; alter table t alter b type bigint; alter index ti set tablespace regress_b;
+create tablespace pg_x location '/tmp'; create tablespace regress_a location '/tmp'; create tablespace regress_z location '/nope'; create tablespace regress_z location 'x''y'; create tablespace regress_z location '/tmp/' with (x=1);
+alter tablespace regress_a rename to regress_b; alter tablespace regress_a rename to pg_q;
+create role regress_r1; alter tablespace regress_a owner to regress_r1; grant create on tablespace regress_b to regress_r1 with grant option; 
+select spcname, pg_get_userbyid(spcowner), spcacl, spcoptions from pg_tablespace order by 1;
+drop role regress_r1;
+select has_tablespace_privilege('regress_r1', 'regress_b', 'create with grant option'), has_tablespace_privilege('regress_r1', 'pg_default', 'create');
+set role regress_r1; create table public.no (a int) tablespace regress_b; create tablespace q location ''; drop tablespace regress_b; alter tablespace regress_b set (seq_page_cost=2); alter tablespace regress_a set (seq_page_cost=2); reset role;
+reassign owned by regress_r1 to postgres; drop owned by regress_r1; drop role regress_r1;
+select pg_tablespace_location(1663), pg_tablespace_location(0), pg_tablespace_size('pg_global') is null, pg_tablespace_size('nope');
+select pg_describe_object(1213, oid, 0) from pg_tablespace order by 1; select pg_identify_object(1213, 1663, 0);
+select classid::regclass, refclassid::regclass, deptype, count(*) from pg_shdepend where refclassid = 1213 group by 1,2,3;
+drop table t, p, d1, d3, d4, d5; drop table d2; drop materialized view mv; 
+drop tablespace if exists regress_a; drop tablespace regress_b;
+prepare q(int) as select $1 as a, i from generate_series(1, 3) i;
+create table ex1 as execute q(5); select * from ex1;
+create temp table ex2 (x, y) as execute q(6) with no data; select * from ex2;
+prepare w as insert into ex1 values (1, 1);
+create table ex3 as execute w; create table ex3 as execute nope; create table ex1 as execute q(1); create table if not exists ex1 as execute q(1);
+explain (costs off) create table ex3 as execute q(1);
+drop table ex1, ex2;

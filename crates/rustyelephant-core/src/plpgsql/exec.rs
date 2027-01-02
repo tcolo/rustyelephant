@@ -1458,7 +1458,10 @@ impl<'a> Exec<'a> {
                 Ok(Output { command: "", columns: Some(vec![col]), rows: vec![vec![Datum::Text(v.clone())]], ..nothing })
             }
             Statement::Explain { options, stmt } => {
-                let r = crate::engine::explain_stmt(self.storage, self.txn, &self.cat, info, options, stmt, params, types, &crate::engine::planner_settings(&info.settings))?;
+                let mut ri = lock(&self.shared.ri).nested();
+                let r = crate::engine::explain_stmt(&self.db, self.txn, &self.cat, info, options, stmt, params, types, &crate::engine::planner_settings(&info.settings), &mut ri)?;
+                lock(&self.shared.ri).deferred.append(&mut ri.deferred);
+                lock(&self.shared.notices).extend(r.notices);
                 Ok(Output { columns: r.columns, rows: r.rows, ..nothing })
             }
             Statement::Copy(c) if c.filename.is_some() => pg_err!(code::FEATURE_NOT_SUPPORTED, "COPY with a file in a PL/pgSQL function is not implemented yet"),

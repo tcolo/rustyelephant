@@ -66,7 +66,7 @@
  "insert-conflict-serializable": {"file": "pass", "pass": 7, "order": 0, "fail": 0, "lost": 0, "total": 7},
  "merge-insert-update": {"file": "fail", "pass": 5, "order": 0, "fail": 3, "lost": 0, "total": 8},
  "merge-delete": {"file": "pass", "pass": 25, "order": 0, "fail": 0, "lost": 0, "total": 25},
- "merge-update": {"file": "fail", "pass": 8, "order": 0, "fail": 9, "lost": 0, "total": 17, "why": {"EXPLAIN ANALYZE is only implemented for queries": 1}},
+ "merge-update": {"file": "fail", "pass": 9, "order": 0, "fail": 8, "lost": 0, "total": 17, "why": {"MERGE command cannot affect row a second time": 1}},
  "merge-match-recheck": {"file": "fail", "pass": 22, "order": 0, "fail": 2, "lost": 0, "total": 24, "why": {"no partition of relation \"target_pa\" found for row": 1}},
  "merge-join": {"file": "fail", "pass": 1, "order": 0, "fail": 3, "lost": 0, "total": 4},
  "delete-abort-savept": {"file": "pass", "pass": 7, "order": 0, "fail": 0, "lost": 0, "total": 7},
@@ -134,7 +134,7 @@
  "matview-write-skew": {"file": "pass", "pass": 8, "order": 0, "fail": 0, "lost": 0, "total": 8},
  "lock-nowait": {"file": "pass", "pass": 1, "order": 0, "fail": 0, "lost": 0, "total": 1},
  "ddl-dependency-locking": {"file": "fail", "pass": 2, "order": 0, "fail": 15, "lost": 0, "total": 17, "why": {"cannot drop schema testschema because other objects depend on it": 1}},
- "tablespace-dependency-locking": {"file": "fail", "pass": 0, "order": 0, "fail": 6, "lost": 0, "total": 6, "why": {"setup failed: ERROR:  CREATE TABLESPACE is not implemented yet": 1}},
+ "tablespace-dependency-locking": {"file": "fail", "pass": 1, "order": 0, "fail": 5, "lost": 0, "total": 6, "why": {"tablespace \"regress_dependency_tablespace\" does not exist": 1}},
  "pub-concurrent-drop": {"file": "fail", "pass": 0, "order": 0, "fail": 1, "lost": 0, "total": 1},
  "type-ddl-locking": {"file": "fail", "pass": 0, "order": 0, "fail": 11, "lost": 0, "total": 11, "why": {"type \"testdom\" does not exist": 1}},
  "drop-owned-grant": {"file": "pass", "pass": 1, "order": 0, "fail": 0, "lost": 0, "total": 1}

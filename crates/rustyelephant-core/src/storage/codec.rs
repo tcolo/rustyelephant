@@ -218,7 +218,7 @@ pub fn encode_datum(out: &mut Vec<u8>, d: &Datum) {
         }
         Datum::TsQuery(q) => {
             out.push(T_TSQUERY);
-            put_bytes(out, &crate::adt::tsquery::send(q));
+            put_bytes(out, &crate::adt::tsquery::pack(q));
         }
         Datum::Geo(g) => {
             out.push(T_GEO);
@@ -345,7 +345,7 @@ pub fn decode_datum(r: &mut Reader) -> Option<Datum> {
         }
         T_BYTEA => Datum::Bytea(std::sync::Arc::new(r.bytes()?.to_vec())),
         T_TSVECTOR => crate::adt::tsvector::datum(crate::adt::tsvector::TsVector::decode(r.bytes()?)?),
-        T_TSQUERY => Datum::TsQuery(std::sync::Arc::new(crate::adt::tsquery::recv(r.bytes()?).ok()?)),
+        T_TSQUERY => Datum::TsQuery(std::sync::Arc::new(crate::adt::tsquery::unpack(r.bytes()?).ok()?)),
         T_GEO => crate::adt::geo::datum(crate::adt::geo::from_stored(r.bytes()?)?),
         T_BASIC => {
             let ty = crate::adt::basic::BasicType::from_oid(u32::from_le_bytes(r.take(4)?.try_into().ok()?))?;
@@ -412,7 +412,7 @@ pub fn encoded_len(row: &[Datum]) -> usize {
             Datum::Jsonb(j) => j.size(),
             Datum::Basic(b) => 9 + crate::adt::basic::send(b).len(),
             Datum::TsVector(v) => 5 + v.encoded_len(),
-            Datum::TsQuery(q) => 5 + crate::adt::tsquery::send(q).len(),
+            Datum::TsQuery(q) => 5 + crate::adt::tsquery::pack(q).len(),
             Datum::JsonPath(p) => 5 + p.to_stored().len(),
             Datum::Int2(_) => 3,
             Datum::Int4(_) | Datum::Float4(_) => 5,
