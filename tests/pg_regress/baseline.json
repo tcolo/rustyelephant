@@ -59,7 +59,7 @@
  "oid8": {"file": "pass", "pass": 49, "order": 0, "fail": 0, "lost": 0, "total": 49},
  "encoding": {"file": "fail", "pass": 3, "order": 0, "fail": 0, "lost": 0, "total": 3, "unaligned": 78},
  "euc_kr": {"file": "fail", "pass": 4, "order": 0, "fail": 1, "lost": 0, "total": 5, "why": {"invalid source encoding name \"EUC_KR\"": 1}},
- "copy": {"file": "fail", "pass": 193, "order": 0, "fail": 9, "lost": 0, "total": 202, "why": {"(no error, but different output)": 8, "foreign-data wrapper \"copytest_wrapper\" has no handler": 1}},
+ "copy": {"file": "fail", "pass": 195, "order": 0, "fail": 7, "lost": 0, "total": 202, "why": {"(no error, but different output)": 6, "foreign-data wrapper \"copytest_wrapper\" has no handler": 1}},
  "copyselect": {"file": "fail", "pass": 35, "order": 0, "fail": 1, "lost": 0, "total": 36, "unaligned": 1, "why": {"SELECT ... INTO is not allowed here": 1}},
  "copydml": {"file": "fail", "pass": 58, "order": 0, "fail": 4, "lost": 0, "total": 62, "why": {"(no error, but different output)": 3, "COPY query must have a RETURNING clause": 1}},
  "copyencoding": {"file": "fail", "pass": 28, "order": 0, "fail": 8, "lost": 0, "total": 36, "why": {"argument to option \"encoding\" must be a valid encoding name": 5, "function pg_read_binary_file(text) is not implemented yet": 2, "(no error, but different output)": 1}},

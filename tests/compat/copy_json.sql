@@ -51,3 +51,17 @@ copy cjp to stdout (format json);
 drop table cj;
 drop table cjl;
 drop table cjp;
+
+-- a partitioned table, and partitions that have their columns in another order
+create table cjp (a int, b text, c int generated always as (a+1) stored) partition by list (a);
+create table cjp1 partition of cjp for values in (1);
+create table cjp2 (c int generated always as (a+1) stored, b text, a int);
+alter table cjp attach partition cjp2 for values in (2);
+insert into cjp values (1, 'x'), (2, 'y');
+copy cjp to stdout;
+copy cjp to stdout (format json);
+copy cjp (b) to stdout (format json, force_array);
+copy cjp (b, a) to stdout (format csv, header);
+create table pa (a int); create table ch (b int) inherits (pa); insert into pa values (1); insert into ch values (2,3);
+copy pa to stdout; copy pa to stdout (format json);
+drop table cjp, pa, ch;

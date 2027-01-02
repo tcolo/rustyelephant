@@ -680,8 +680,8 @@ impl CopyOut {
 /// Where the rows of a COPY TO come from
 pub enum CopySource {
     Query(crate::plan::Query),
-    /// some columns of a table
-    Table(u32, Vec<usize>),
+    /// some columns of a table, or of each partition
+    Tables(Vec<(u32, Vec<usize>)>),
     Rows(Vec<Row>),
 }
 
@@ -690,7 +690,7 @@ impl CopySource {
     pub fn only_reads(&self, storage: &Storage, txn: &Txn, cat: &Catalog) -> PgResult<bool> {
         match self {
             CopySource::Query(q) => crate::engine::TxnRows::new(storage, txn, cat).ready_to_stream(q),
-            CopySource::Table(oid, _) => storage.lock_for_read(txn, *oid).map(|()| true),
+            CopySource::Tables(l) => l.iter().try_for_each(|(oid, _)| storage.lock_for_read(txn, *oid)).map(|()| true),
             CopySource::Rows(_) => Ok(false),
         }
     }
@@ -701,19 +701,22 @@ impl CopySource {
                 let src = crate::engine::TxnRows::new(storage, txn, cat);
                 crate::exec::for_each_row(&q, &ExecCtx::new(cat, &src, params, info), f)
             }
-            CopySource::Table(oid, cols) => {
-                let mut after = None;
-                loop {
-                    let (rows, next) = storage.scan_first(txn, oid, after, 500, None)?;
-                    for mut r in rows {
-                        // (a column can be named once)
-                        f(cols.iter().map(|&c| std::mem::replace(&mut r[c], Datum::Null)).collect())?;
+            CopySource::Tables(l) => {
+                for (oid, cols) in l {
+                    let mut after = None;
+                    loop {
+                        let (rows, next) = storage.scan_first(txn, oid, after, 500, None)?;
+                        for mut r in rows {
+                            // (a column can be named once)
+                            f(cols.iter().map(|&c| std::mem::replace(&mut r[c], Datum::Null)).collect())?;
+                        }
+                        if next.is_none() {
+                            break;
+                        }
+                        after = next;
                     }
-                    if next.is_none() {
-                        return Ok(());
-                    }
-                    after = next;
                 }
+                Ok(())
             }
             CopySource::Rows(rows) => rows.into_iter().try_for_each(f),
         }
@@ -763,7 +766,11 @@ pub fn copy_to_source(
         return Ok((names, rows, Some(cols)));
     }
     let names = cols.iter().map(|&c| (t.columns[c].name.clone(), t.columns[c].ty.clone())).collect();
-    Ok((names, CopySource::Table(t.oid, cols.clone()), Some(cols)))
+    // BeginCopyTo(): a partitioned table's rows are in its partitions, which
+    // may have their columns in another order
+    let of = if t.partitioned() { cat.inheritors(t).into_iter().filter(|p| !p.partitioned()).collect() } else { vec![t] };
+    let place = |p: &Table| cols.iter().map(|&c| p.column_index(&t.columns[c].name).expect("a partition has every column")).collect();
+    Ok((names, CopySource::Tables(of.into_iter().map(|p| (p.oid, place(p))).collect()), Some(cols)))
 }
 
 pub fn force_quote_flags(o: &Options, t: Option<&Table>, names: &[String], cols: &[usize]) -> PgResult<Vec<bool>> {

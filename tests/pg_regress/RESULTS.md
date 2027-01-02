@@ -4,7 +4,7 @@ PostgreSQL 19.0's regression and isolation tests against rustyelephant, 2 Januar
 
 | Suite | Files identical | Passed | Share |
 |---|---:|---:|---:|
-| Regression (SQL) | 65 of 243 | 51,040 of 54,961 statements | 92.9% |
+| Regression (SQL) | 65 of 243 | 51,042 of 54,961 statements | 92.9% |
 | Isolation (concurrent sessions) | 94 of 139 | 1,414 of 1,751 interleavings | 80.8% |
 
 A statement passes only if its whole output is byte for byte PostgreSQL's, messages and plans included. One different statement is enough for a file not to be identical.
@@ -76,7 +76,7 @@ This file is written by `tests/pg_regress/results.py` from the two `baseline.jso
 
 ## Most frequent reasons in the regression files
 
-1,854 statements fail without an error, with different output (often a plan of EXPLAIN or a different message). 324 only follow an earlier error in their transaction. The errors of the others:
+1,852 statements fail without an error, with different output (often a plan of EXPLAIN or a different message). 324 only follow an earlier error in their transaction. The errors of the others:
 
 | Statements | Files | Error |
 |---:|---:|---|
@@ -185,7 +185,7 @@ This file is written by `tests/pg_regress/results.py` from the two `baseline.jso
 | oid8 | yes | 49 / 49 | 100.0% |  |
 | encoding | no | 3 / 3 | 100.0% | different output |
 | euc_kr | no | 4 / 5 | 80.0% | `invalid source encoding name "EUC_KR"` |
-| copy | no | 193 / 202 | 95.5% | `foreign-data wrapper "copytest_wrapper" has no handler` |
+| copy | no | 195 / 202 | 96.5% | `foreign-data wrapper "copytest_wrapper" has no handler` |
 | copyselect | no | 35 / 36 | 97.2% | `SELECT ... INTO is not allowed here` |
 | copydml | no | 58 / 62 | 93.5% | `COPY query must have a RETURNING clause` |
 | copyencoding | no | 28 / 36 | 77.8% | `argument to option "encoding" must be a valid encoding name` |
