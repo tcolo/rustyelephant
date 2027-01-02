@@ -272,7 +272,12 @@ async fn converse(socket: TcpStream, addr: SocketAddr, backend: &Arc<Backend>) {
         let b = || backend.clone();
         let done = tokio::select! {
             biased;
-            r = process_message(msg, &mut client, b(), b(), b(), b(), b()) => r,
+            r = async {
+                match (msg, client.state()) {
+                    (PgWireFrontendMessage::CopyDone(_), PgWireConnectionState::CopyInProgress(false)) => backend.copy_done(&mut client).await,
+                    (msg, _) => process_message(msg, &mut client, b(), b(), b(), b(), b()).await,
+                }
+            } => r,
             _ = &mut over => {
                 if c.refused.load(SeqCst) {
                     let _ = c.out.send(false);

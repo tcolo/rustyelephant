@@ -161,6 +161,7 @@ pub enum Kind {
     TsConfig,
     ForeignDataWrapper,
     Parameter,
+    EventTrigger,
     /// constraints, triggers: "relation"
     Relation,
 }
@@ -199,6 +200,7 @@ impl Kind {
             Kind::OpFamily => "operator family",
             Kind::ForeignDataWrapper => "foreign-data wrapper",
             Kind::Parameter => "parameter",
+            Kind::EventTrigger => "event trigger",
             Kind::Relation => "relation",
         }
     }
@@ -214,7 +216,7 @@ impl Kind {
             Kind::Tablespace => CREATE,
             Kind::LargeObject => SELECT | UPDATE,
             Kind::Parameter => SET | ALTER_SYSTEM,
-            Kind::Operator | Kind::OpClass | Kind::OpFamily | Kind::Statistics | Kind::Publication | Kind::Subscription | Kind::TsParser | Kind::TsDictionary | Kind::TsTemplate | Kind::TsConfig => 0,
+            Kind::Operator | Kind::OpClass | Kind::OpFamily | Kind::Statistics | Kind::Publication | Kind::Subscription | Kind::TsParser | Kind::TsDictionary | Kind::TsTemplate | Kind::TsConfig | Kind::EventTrigger => 0,
             Kind::Aggregate => EXECUTE,
             Kind::Language | Kind::Type | Kind::Domain | Kind::ForeignServer | Kind::ForeignDataWrapper => USAGE,
         }

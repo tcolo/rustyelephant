@@ -1153,6 +1153,7 @@ impl Run<'_> {
         roots.extend(cat.tsearch.iter().filter(|t| t.class().owned() && mine(t.class().oid(), t.oid)).map(|t| (t.oid, O::TextSearch(t.class(), t.oid))));
         roots.extend(cat.opclasses.classes.iter().filter(|t| mine(CLASS_OPCLASS, t.oid)).map(|t| (t.oid, O::OpClass(t.oid))));
         roots.extend(cat.opclasses.families.iter().filter(|t| mine(CLASS_OPFAMILY, t.oid)).map(|t| (t.oid, O::OpFamily(t.oid))));
+        roots.extend(cat.event_triggers.iter().filter(|t| mine(crate::event_trigger::CLASS, t.oid)).map(|t| (t.oid, O::EventTrigger(t.oid))));
         roots.extend(cat.operators.iter().filter(|t| mine(CLASS_OPERATOR, t.row.oid)).map(|t| (t.row.oid, O::Operator(t.row.oid))));
         // the newest first
         roots.sort_by_key(|r| std::cmp::Reverse(r.0));
@@ -1301,6 +1302,7 @@ fn target(cat: &Catalog, class: u32, oid: u32) -> Option<Target> {
         CLASS_SCHEMA => of(Kind::Schema, cat.schemas.iter().find(|s| s.1.oid == oid)?.0),
         CLASS_DATABASE => of(Kind::Database, &cat.sec.database),
         CLASS_LANGUAGE => of(Kind::Language, crate::syscat::language(oid)?),
+        crate::event_trigger::CLASS => of(Kind::EventTrigger, &cat.event_triggers.iter().find(|t| t.oid == oid)?.name),
         crate::large::CLASS => of(Kind::LargeObject, &oid.to_string()),
         CLASS_TABLESPACE => of(Kind::Tablespace, if oid == 1663 { "pg_default" } else { "pg_global" }),
         _ => None,
@@ -2212,6 +2214,7 @@ pub fn clean(db: &Database, txn: &Txn, info: &SessionInfo) -> PgResult<()> {
             CLASS_TSDICT | CLASS_TSCONFIG => new.tsearch.iter().any(|o| o.oid == *oid),
             CLASS_OPFAMILY => new.opclasses.families.iter().any(|o| o.oid == *oid),
             CLASS_SCHEMA => schemas.contains(oid),
+            crate::event_trigger::CLASS => new.event_triggers.iter().any(|t| t.oid == *oid),
             _ => continue,
         };
         if there && r.columns.is_empty() {

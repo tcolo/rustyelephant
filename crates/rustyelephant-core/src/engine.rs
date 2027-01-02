@@ -379,6 +379,13 @@ impl Database {
             if crate::foreign::load(&mut cat.foreign, &kind, &r) {
                 continue;
             }
+            if kind == "evttrigger" {
+                match crate::event_trigger::EventTrigger::load(oid, sql) {
+                    Some(t) => cat.event_triggers.push(t),
+                    None => eprintln!("catalog: the definition of an event trigger (oid {oid}) cannot be read; stored as: {sql}"),
+                }
+                continue;
+            }
             if kind == "lo_comment" {
                 cat.large_comments.insert(oid, sql.clone());
                 continue;
@@ -1200,9 +1207,30 @@ fn lock_tables(db: &Database, txn: &Txn, info: &SessionInfo, names: &[(String, c
     Ok(ExecResult::command("LOCK TABLE"))
 }
 
-/// The commands that define things, and TRUNCATE. None: another statement
+/// What formats the names and types of a catalog finds them in this one
+pub(crate) fn enter_catalog(cat: &Catalog, info: &SessionInfo) {
+    names::enter(cat, info);
+    crate::pgtype::enter(cat.types.clone());
+    crate::pgcat::set_user_procs(Arc::new(crate::functions::visible_procs(cat)));
+    crate::pgcat::set_user_opers(cat.operators.clone());
+    crate::pgcat::set_user_casts(cat.casts.clone());
+    crate::opclasscmds::set_user_classes(cat.opclasses.clone());
+    crate::tsearch::objects::set_user_objects(cat.tsearch.clone());
+}
+
+/// The commands that define things, and TRUNCATE, with the event triggers
+/// around them. None: another statement
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn utility(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, stmt: &Statement, params: &[Datum], param_types: &[Option<DataType>], ri: &mut crate::ri::RiState) -> Option<PgResult<ExecResult>> {
+    if defines(stmt) && crate::event_trigger::concern(cat, info, stmt) {
+        return Some(crate::event_trigger::around(db, txn, info, ri, stmt, &mut |cat, ri| command(db, txn, cat, info, stmt, params, param_types, ri).expect("a command that defines something")));
+    }
+    command(db, txn, cat, info, stmt, params, param_types, ri)
+}
+
+/// The same without them
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn command(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, stmt: &Statement, params: &[Datum], param_types: &[Option<DataType>], ri: &mut crate::ri::RiState) -> Option<PgResult<ExecResult>> {
     if let Err(e) = crate::foreign::check_kinds(cat, stmt) {
         return Some(Err(e));
     }
@@ -1441,6 +1469,7 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
             Statement::DropStats { names, if_exists, cascade } => crate::statext::drop(db, txn, cat, info, names, *if_exists, *cascade, ri),
             Statement::Comment { on: crate::ast::CommentOn::Statistics(name), text } => crate::statext::comment(storage, txn, cat, info, name, text.clone().filter(|t| !t.is_empty())),
             Statement::Policy(s) => crate::policy::run(storage, txn, cat, info, s),
+            Statement::EventTrigger(s) => crate::event_trigger::run(db, txn, cat, info, s),
             Statement::Foreign(s) => crate::foreign::run(db, txn, cat, info, s, ri),
             Statement::Publication(s) => crate::publication::run(storage, txn, cat, info, s),
             Statement::Subscription(s) => crate::subscription::run(db, txn, cat, info, s),
@@ -1802,6 +1831,7 @@ pub(crate) fn defines(stmt: &Statement) -> bool {
             | Statement::DropRule { .. }
             | Statement::RenameRule { .. }
             | Statement::Policy(_)
+            | Statement::EventTrigger(_)
             | Statement::Foreign(_)
             | Statement::Publication(_)
             | Statement::Subscription(_)
@@ -2109,6 +2139,17 @@ pub(crate) fn writes(s: &Statement) -> Option<&'static str> {
         Statement::Publication(p) if matches!(p.cmd, crate::ast::PublicationCmd::Create { .. }) => "CREATE PUBLICATION",
         Statement::Publication(_) => "ALTER PUBLICATION",
         Statement::DropPublication { .. } => "DROP PUBLICATION",
+        Statement::EventTrigger(s) => crate::event_trigger::tag(s),
+        Statement::Grant(g) => if g.grant { "GRANT" } else { "REVOKE" },
+        Statement::DefaultPrivileges { .. } => "ALTER DEFAULT PRIVILEGES",
+        Statement::DropOwned { .. } => "DROP OWNED",
+        Statement::ReassignOwned { .. } => "REASSIGN OWNED",
+        Statement::AlterLargeObject { .. } => "ALTER LARGE OBJECT",
+        Statement::GrantRole { grant, .. } => if *grant { "GRANT ROLE" } else { "REVOKE ROLE" },
+        Statement::CreateRole { .. } => "CREATE ROLE",
+        Statement::AlterRole { .. } | Statement::AlterRoleSet { .. } | Statement::RenameRole { .. } => "ALTER ROLE",
+        Statement::DropRole { .. } => "DROP ROLE",
+        Statement::AlterDatabaseOwner { .. } => "ALTER DATABASE",
         Statement::Subscription(s) => crate::subscription::tag(s),
         Statement::Policy(p) => match p.cmd {
             crate::ast::PolicyCmd::Create { .. } => "CREATE POLICY",
@@ -2153,6 +2194,8 @@ pub struct Session {
     renewed: Option<TxnState>,
     /// a COPY FROM STDIN waiting for its data
     pending_copy: Option<Box<CopyStmt>>,
+    /// what comes after it in the query string
+    after_copy: Vec<Statement>,
     copy_buf: Vec<u8>,
     /// it sent more than a statement may use
     copy_too_large: bool,
@@ -2853,7 +2896,7 @@ impl Session {
         let cursors: Arc<Mutex<Cursors>> = Default::default();
         let prepared: Arc<Mutex<PreparedStatements>> = Default::default();
         let info = SessionInfo { prepared: prepared.clone(), query: "".into(), portal: None, reset_to: Default::default(), counted: Default::default(), activity: Default::default(), user: user.to_string(), me: Default::default(), database: db.name.clone(), settings: Arc::new(settings.clone()), prng: Default::default(), seq: Some(Arc::new(crate::sequence::SeqSession::new(db.clone()))), pid: 0, set_config: Default::default(), txn_snapshot: None, fn_args: None, in_block: false, calls: Default::default(), cursors: cursors.clone(), temp_files: Default::default(), portals: Default::default(), transitions: Default::default(), temp: Arc::new(names::Temporary { schema: format!("pg_temp_{}", db.free_slot()), ..Default::default() }) };
-        Session { db, late_notices: vec![], interrupt: Default::default(), txn: None, info, settings, tz, ri: Default::default(), autocommit_stmt: false, procedure: None, renewed: None, pending_copy: None, copy_buf: Vec::new(), copy_too_large: false, prepared, cursors, guc: None, identity: Default::default(), depth: 0, superuser: false, dest: None, source: None }
+        Session { db, late_notices: vec![], interrupt: Default::default(), txn: None, info, settings, tz, ri: Default::default(), autocommit_stmt: false, procedure: None, renewed: None, pending_copy: None, after_copy: vec![], copy_buf: Vec::new(), copy_too_large: false, prepared, cursors, guc: None, identity: Default::default(), depth: 0, superuser: false, dest: None, source: None }
     }
 
     /// Is the role that logged in a superuser?
@@ -2881,6 +2924,14 @@ impl Session {
             }
         }
         self.guc = None;
+    }
+
+    /// EventTriggerOnLogin(): what the event triggers for it say
+    pub fn on_login(&mut self) -> PgResult<Vec<(&'static str, String)>> {
+        if !self.with_read_txn(|db, txn, info| Ok(db.catalog(txn, info)?.event_triggers.iter().any(|t| t.event == "login")))? {
+            return Ok(vec![]);
+        }
+        self.execute_stmt(&Statement::Login, &[], &[]).map(|r| r.notices)
     }
 
     /// RESET goes back to this value
@@ -3121,14 +3172,21 @@ impl Session {
             }
         };
         // notices from the scanner (identifier truncation) come first
-        let mut scan_notices: Vec<(&'static str, String)> = crate::scan::take_notices().into_iter().map(|n| ("NOTICE", n)).collect();
+        let scan_notices: Vec<(&'static str, String)> = crate::scan::take_notices().into_iter().map(|n| ("NOTICE", n)).collect();
         let implicit = stmts.len() > 1 && self.txn.is_none();
         if implicit {
             self.txn = Some(self.new_txn(true));
         }
         let mut out = Vec::new();
-        for s in &stmts {
-            let mut r = self.execute_stmt(s, &[], &[]);
+        self.execute_list(stmts, scan_notices, &mut out);
+        out
+    }
+
+    /// The statements of a query string, up to one that waits for data
+    fn execute_list(&mut self, stmts: Vec<Statement>, mut scan_notices: Vec<(&'static str, String)>, out: &mut Vec<PgResult<ExecResult>>) {
+        let mut stmts = stmts.into_iter();
+        while let Some(s) = stmts.next() {
+            let mut r = self.execute_stmt(&s, &[], &[]);
             if let Ok(res) = &mut r
                 && !scan_notices.is_empty()
             {
@@ -3139,15 +3197,31 @@ impl Session {
             // (notices that came before the rows went out are gone)
             // the client sends a COPY's data before anything else runs
             let copy_in = matches!(&r, Ok(res) if matches!(res.copy, Some(CopyIo::In { .. })));
-            self.done(&mut out, r);
-            if failed || copy_in {
+            self.done(out, r);
+            if copy_in {
+                self.after_copy = stmts.collect();
+                return;
+            }
+            if failed {
                 break;
             }
         }
-        if implicit && let Err(e) = self.finish_implicit() {
-            self.done(&mut out, Err(e));
+        if let Err(e) = self.finish_implicit() {
+            self.done(out, Err(e));
         }
-        out
+    }
+
+    /// The client's CopyDone after a COPY of the Simple Query protocol: the
+    /// rest of the query string runs, in the same transaction
+    pub fn copy_in_go_on(&mut self) {
+        let _memory = crate::memory::begin_statement();
+        let r = self.copy_in_done();
+        let rest = std::mem::take(&mut self.after_copy);
+        let mut out = vec![];
+        let failed = r.is_err();
+        self.done(&mut out, r);
+        self.execute_list(if failed { vec![] } else { rest }, vec![], &mut out);
+        self.end_query();
     }
 
     /// A statement of a query string is over
@@ -4241,6 +4315,7 @@ impl Session {
         self.pending_copy = None;
         self.copy_buf = Vec::new();
         self.copy_too_large = false;
+        self.after_copy = vec![];
         self.mark_failed();
         PgError::new("57014", format!("COPY from stdin failed: {msg}"))
     }
@@ -4470,7 +4545,14 @@ impl Session {
         let client = stmt.with().is_none_or(|w| w.modifying().is_none()).then_some(self.dest.as_ref());
         let part = Part { storage, cat: &cat, info: &info, params, param_types, ps: &ps, checked: false, client, rewritten: false, keep: source.as_ref().filter(|_| stmt.with().is_none_or(|w| w.modifying().is_none())).map(|(s, now)| (&**s, now)) };
         match stmt {
-            Statement::Reindex(s) => crate::reindex::exec(storage, txn, &cat, &info, s, !self.autocommit_stmt),
+            Statement::Reindex(s) => {
+                let in_block = !self.autocommit_stmt;
+                if crate::event_trigger::concern(&cat, &info, stmt) {
+                    return crate::event_trigger::around(&db, txn, &info, &mut self.ri, stmt, &mut |cat, _| crate::reindex::exec(storage, txn, cat, &info, s, in_block));
+                }
+                crate::reindex::exec(storage, txn, &cat, &info, s, in_block)
+            }
+            Statement::Login => crate::event_trigger::on_login(&db, txn, &info).map(|()| ExecResult::command("login")),
             Statement::Vacuum { vacuum, full, analyze, skip_locked, rels, only } => vacuum_stmt(storage, txn, &cat, &info, *vacuum, *full, *analyze, *skip_locked, rels, only),
             Statement::Explain { options, stmt } => explain_stmt(storage, txn, &cat, &info, options, stmt, params, param_types, &ps),
             Statement::Select(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) => part.run_statement(txn, stmt, &mut self.ri),
@@ -8828,6 +8910,8 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
     crate::sequence::migrate_legacy(storage, &mut t);
     let mut src: Vec<ColSrc> = (0..t.columns.len()).map(ColSrc::Old).collect();
     let mut rewrite = false;
+    // why PostgreSQL would write the table again, if it would (AT_REWRITE_*)
+    let mut reason = 0;
     let mut check_nulls = false;
     // (CLUSTER)
     let mut by_index: Option<String> = None;
@@ -8897,6 +8981,9 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                 }
                 check_nulls |= t.columns[i].not_null;
                 rewrite = true;
+                if t.columns[i].generated == Some(crate::generated::STORED) || t.columns[i].generated.is_none() && default_is_volatile(&t.columns[i]) {
+                    reason |= 2;
+                }
                 for tc in &col.constraints {
                     add_table_constraint(cat, info, &mut t, tc, &taken, &mut verify_checks, &mut verify_fkeys)?;
                 }
@@ -9036,6 +9123,9 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                 if let Some(o) = others.into_iter().find(|o| o.oid != t.oid) {
                     let (to, of) = if *on { ("logged", "unlogged") } else { ("unlogged", "logged") };
                     return pg_err!(code::INVALID_TABLE_DEFINITION, "could not change table \"{bare}\" to {to} because it references {of} table \"{}\"", names::bare(&o.name));
+                }
+                if t.unlogged == *on {
+                    reason |= 1;
                 }
                 t.unlogged = !on;
             }
@@ -9398,9 +9488,21 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                         PgError::new(code::DATATYPE_MISMATCH, format!("default for column \"{column}\" cannot be cast automatically to type {}", to.name()))
                     })?;
                 }
+                if using.as_ref().is_some_and(|u| !matches!(u, Expr::ColumnRef(..))) || crate::event_trigger::needs_rewrite(&t.columns[i].ty, &to, info) {
+                    reason |= 4;
+                }
                 t.columns[i].ty = to;
                 t.columns[i].large = Default::default();
                 src[i] = ColSrc::Expr(e);
+                // (ATPrepAlterColumnType(): so does the sequence of an
+                // identity column)
+                if t.columns[i].identity.is_some() && !t.columns[i].inh.identity {
+                    let ty = t.columns[i].ty.clone();
+                    if let Some(s) = &mut t.columns[i].seq {
+                        let (mut last, mut called) = (s.params.start, false);
+                        crate::sequence::init_params(&[], true, false, Some(&ty), &mut s.params, &mut last, &mut called)?;
+                    }
+                }
                 rewrite = true;
                 retype = true;
             }
@@ -9421,6 +9523,7 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                 }
                 computed.insert(column.clone());
                 rewrite |= kind == crate::generated::STORED;
+                reason |= if kind == crate::generated::STORED { 2 } else { 0 };
                 check_nulls |= t.columns[i].not_null;
                 for c in t.checks.iter().filter(|c| c.enforced && !c.not_valid) {
                     let whole = crate::generated::reference(&t, &c.expr, "", true).is_some();
@@ -9680,6 +9783,9 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
     let new_indexes: Vec<bool> = t.indexes.iter().map(|x| x.oid == 0 || (rewrite && !t.partitioned())).collect();
     let need_rows = rewrite || check_nulls || new_indexes.iter().any(|b| *b) || !verify_checks.is_empty();
     let mut rows: Vec<(Vec<Datum>, Row)> = Vec::new();
+    if !t.partitioned() {
+        crate::event_trigger::table_rewrite(txn, cat, info, t.oid, reason)?;
+    }
     if need_rows {
         let old_rows = match &by_index {
             Some(i) => rows_in_order(storage, txn, old, i)?,

@@ -305,6 +305,10 @@ pub fn exec(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, s: 
         if let Some(i) = idx {
             rebuild(storage, txn, cat, info, t, i)?;
         }
+        let primary = || t.unique.iter().find(|u| u.primary).and_then(|u| crate::inherit::indexes(t).into_iter().find(|i| i.name == u.name)).map(|i| i.oid);
+        if let Some(oid) = idx.map(|i| i.oid).or_else(primary) {
+            crate::event_trigger::reindexed(oid);
+        }
         if s.verbose {
             let n = match idx {
                 Some(i) => i.name.clone(),

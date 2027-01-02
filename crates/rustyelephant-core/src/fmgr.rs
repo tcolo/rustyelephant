@@ -834,6 +834,8 @@ static CAT_TABLE: &[(&str, CatFunc, ArgMode)] = &[
     ("pg_blocking_pids", C::BlockingPids, Declared),
     ("pg_safe_snapshot_blocking_pids", C::SafeSnapshotBlockingPids, Declared),
     ("pg_notify", C::Notify, Declared),
+    ("pg_event_trigger_table_rewrite_oid", C::Rewritten("pg_event_trigger_table_rewrite_oid"), Declared),
+    ("pg_event_trigger_table_rewrite_reason", C::Rewritten("pg_event_trigger_table_rewrite_reason"), Declared),
     ("be_lo_open", C::Large("be_lo_open"), Declared),
     ("be_lo_close", C::Large("be_lo_close"), Declared),
     ("be_loread", C::Large("be_loread"), Declared),

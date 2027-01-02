@@ -279,6 +279,8 @@ pub struct Signature {
     pub procedure: bool,
     /// a trigger function
     pub trigger: bool,
+    /// one of event triggers
+    pub event: bool,
 }
 
 /// PLpgSQL_function
@@ -748,6 +750,13 @@ impl<'a> Gram<'a> {
         }
         if sig.polymorphic_ret && let Some(t) = &sig.ret {
             self.variable("$0", t.clone(), true);
+        }
+        if sig.event {
+            if !sig.params.is_empty() {
+                return Err(PgError::new("42P13", "event trigger functions cannot have declared arguments"));
+            }
+            self.variable("tg_event", PlType::Scalar(DataType::Text), true);
+            self.variable("tg_tag", PlType::Scalar(DataType::Text), true);
         }
         if sig.trigger {
             if !sig.params.is_empty() {

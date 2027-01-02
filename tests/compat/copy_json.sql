@@ -47,4 +47,6 @@ create table cjp (a int, b text) partition by list (a);
 create table cjp1 partition of cjp for values in (1);
 insert into cjp values (1, 'x');
 copy cjp to stdout (format json);
-drop table cj, cjl, cjp;
+drop table cj;
+drop table cjl;
+drop table cjp;

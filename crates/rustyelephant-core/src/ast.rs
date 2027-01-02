@@ -170,6 +170,9 @@ pub enum Statement {
     ReassignOwned { roles: Vec<RoleSpec>, to: RoleSpec },
     DropOwned { roles: Vec<RoleSpec>, cascade: bool },
     AlterDatabaseOwner { database: String, owner: RoleSpec },
+    EventTrigger(Box<EventTriggerStmt>),
+    /// no command: the event triggers for a login
+    Login,
     /// ALTER LARGE OBJECT ... OWNER TO
     AlterLargeObject { oid: u32, owner: RoleSpec },
     /// CHECKPOINT
@@ -1082,6 +1085,25 @@ pub enum CommentOn {
     Type(TypeName),
     Domain(TypeName),
     DomainConstraint(String, TypeName),
+}
+
+/// The commands about event triggers
+#[derive(Debug, Clone, PartialEq)]
+pub struct EventTriggerStmt {
+    pub name: String,
+    pub cmd: EventTriggerCmd,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum EventTriggerCmd {
+    Create { event: String, when: Vec<(String, Vec<String>)>, func: String },
+    /// tgenabled
+    Enable(char),
+    Rename(String),
+    Owner(RoleSpec),
+    /// with the names after the first one
+    Drop { more: Vec<String>, if_exists: bool },
+    Comment(Option<String>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

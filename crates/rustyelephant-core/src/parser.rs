@@ -619,6 +619,13 @@ impl<'a> Parser<'a> {
                         CommentOn::Type(self.type_name()?)
                     } else if self.eat_kw("domain") {
                         CommentOn::Domain(self.type_name()?)
+                    } else if self.is_kw("event") && self.is_kw_at(1, "trigger") {
+                        self.next();
+                        self.next();
+                        let name = self.ident()?;
+                        self.expect_kw("is")?;
+                        let text = if self.eat_kw("null") { None } else { Some(self.sconst()?) };
+                        return Ok(Statement::EventTrigger(Box::new(crate::ast::EventTriggerStmt { name, cmd: crate::ast::EventTriggerCmd::Comment(text) })));
                     } else if self.eat_kw("trigger") {
                         let name = self.ident()?;
                         self.expect_kw("on")?;
@@ -1362,6 +1369,9 @@ impl<'a> Parser<'a> {
         }
         if self.is_kw("trigger") || (self.is_kw("constraint") && self.is_kw_at(1, "trigger")) {
             return self.create_trigger(or_replace, at);
+        }
+        if self.is_kw("event") && self.is_kw_at(1, "trigger") {
+            return self.create_event_trigger();
         }
         if self.is_kw("rule") {
             return self.create_rule(or_replace, start);
@@ -2164,6 +2174,80 @@ impl<'a> Parser<'a> {
     }
 
     /// CreateTrigStmt, after CREATE [OR REPLACE]
+    /// CreateEventTrigStmt, behind CREATE
+    fn create_event_trigger(&mut self) -> PgResult<Statement> {
+        self.expect_kw("event")?;
+        self.expect_kw("trigger")?;
+        let name = self.ident()?;
+        self.expect_kw("on")?;
+        let event = self.label()?;
+        let mut when = vec![];
+        if self.eat_kw("when") {
+            loop {
+                let var = self.ident()?;
+                self.expect_kw("in")?;
+                self.expect(&Token::LParen)?;
+                let mut list = vec![self.sconst()?];
+                while self.eat(&Token::Comma) {
+                    list.push(self.sconst()?);
+                }
+                self.expect(&Token::RParen)?;
+                when.push((var, list));
+                if !self.eat_kw("and") {
+                    break;
+                }
+            }
+        }
+        self.expect_kw("execute")?;
+        if !self.eat_kw("function") {
+            self.expect_kw("procedure")?;
+        }
+        let func = self.qualified_name()?;
+        self.expect(&Token::LParen)?;
+        self.expect(&Token::RParen)?;
+        Ok(Statement::EventTrigger(Box::new(crate::ast::EventTriggerStmt { name, cmd: crate::ast::EventTriggerCmd::Create { event, when, func } })))
+    }
+
+    /// AlterEventTrigStmt and what else is behind ALTER EVENT TRIGGER
+    fn alter_event_trigger(&mut self) -> PgResult<Statement> {
+        use crate::ast::EventTriggerCmd as E;
+        self.next();
+        self.next();
+        let name = self.ident()?;
+        let cmd = if self.eat_kw("enable") {
+            E::Enable(if self.eat_kw("replica") { 'R' } else if self.eat_kw("always") { 'A' } else { 'O' })
+        } else if self.eat_kw("disable") {
+            E::Enable('D')
+        } else if self.eat_kw("rename") {
+            self.expect_kw("to")?;
+            E::Rename(self.ident()?)
+        } else {
+            self.expect_kw("owner")?;
+            self.expect_kw("to")?;
+            E::Owner(self.role_spec()?)
+        };
+        Ok(Statement::EventTrigger(Box::new(crate::ast::EventTriggerStmt { name, cmd })))
+    }
+
+    /// DROP EVENT TRIGGER
+    fn drop_event_trigger(&mut self) -> PgResult<Statement> {
+        self.next();
+        self.next();
+        let if_exists = self.eat_kw("if");
+        if if_exists {
+            self.expect_kw("exists")?;
+        }
+        let name = self.ident()?;
+        let mut more = vec![];
+        while self.eat(&Token::Comma) {
+            more.push(self.ident()?);
+        }
+        if !self.eat_kw("cascade") {
+            self.eat_kw("restrict");
+        }
+        Ok(Statement::EventTrigger(Box::new(crate::ast::EventTriggerStmt { name, cmd: crate::ast::EventTriggerCmd::Drop { more, if_exists } })))
+    }
+
     fn create_trigger(&mut self, or_replace: bool, start: Loc) -> PgResult<Statement> {
         let constraint = self.eat_kw("constraint");
         self.expect_kw("trigger")?;
@@ -2303,6 +2387,9 @@ impl<'a> Parser<'a> {
     /// ALTER TABLE / ALTER INDEX (gram.y AlterTableStmt, RenameStmt)
     fn alter(&mut self) -> PgResult<Statement> {
         self.expect_kw("alter")?;
+        if self.is_kw("event") && self.is_kw_at(1, "trigger") {
+            return self.alter_event_trigger();
+        }
         if let Some(s) = self.alter_role()? {
             return Ok(s);
         }
@@ -4755,6 +4842,9 @@ impl<'a> Parser<'a> {
 
     fn drop(&mut self) -> PgResult<Statement> {
         self.expect_kw("drop")?;
+        if self.is_kw("event") && self.is_kw_at(1, "trigger") {
+            return self.drop_event_trigger();
+        }
         if self.eat_kw("cast") {
             let if_exists = self.eat_kw("if");
             if if_exists {

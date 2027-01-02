@@ -603,6 +603,8 @@ pub struct Catalog {
     /// the objects of CREATE STATISTICS, the oldest first
     pub statexts: Vec<crate::statext::Statext>,
     pub foreign: crate::foreign::Foreign,
+    /// by name
+    pub event_triggers: Vec<crate::event_trigger::EventTrigger>,
     /// the comments on large objects
     pub large_comments: BTreeMap<u32, String>,
     /// by age
@@ -689,6 +691,10 @@ impl<T: Unlisted> Shared<T> {
     }
     pub fn arc(&self, name: &str) -> Option<&std::sync::Arc<T>> {
         self.0.get(name)
+    }
+    /// Without those that are not in the list
+    pub fn only(&self, names: &std::collections::BTreeSet<String>) -> Shared<T> {
+        Shared(names.iter().filter_map(|n| Some((n.clone(), self.0.get(n)?.clone()))).collect())
     }
     pub fn arcs(&self) -> impl Iterator<Item = &std::sync::Arc<T>> {
         self.0.values()

@@ -343,7 +343,8 @@ fn program(cat: &Catalog, call: &Call, info: &SessionInfo) -> PgResult<Program> 
         polymorphic_ret: pgcat::parse_coerce::is_polymorphic_type(f.ret.oid),
         retset: f.retset,
         procedure: f.procedure,
-        trigger: f.is_trigger(),
+        trigger: f.ret.oid == pgcat::TRIGGEROID,
+        event: f.ret.oid == pgcat::EVENT_TRIGGEROID,
     };
     let prog = compile(cat, src, &sig, default_conflict(info))?;
     Ok(new_program(prog, f.signature()))
@@ -419,7 +420,9 @@ pub(crate) fn call<'a>(call: &Call, args: &[Datum], ctx: &ExecCtx<'a>, control: 
         return Ok(vec![]);
     }
     if f.is_trigger() {
-        return pg_err!(code::FEATURE_NOT_SUPPORTED, "trigger functions can only be called as triggers");
+        // (do_compile())
+        let e = PgError::new(code::FEATURE_NOT_SUPPORTED, "trigger functions can only be called as triggers");
+        return Err(e.with_context(format!("compilation of PL/pgSQL function \"{}\" near line 1", f.name)));
     }
     let cat = current_catalog(ctx);
     let p = compiled(call, &cat, ctx)?;
@@ -515,6 +518,23 @@ pub fn call_trigger(func: &Arc<crate::functions::Function>, data: &crate::trigge
         },
         _ => None,
     })
+}
+
+/// plpgsql_exec_event_trigger()
+pub fn call_event_trigger(func: &Arc<crate::functions::Function>, event: &str, tag: &str, ctx: &ExecCtx) -> PgResult<()> {
+    let _path = crate::names::keep();
+    let call = Call::new(ctx.catalog, func.clone(), vec![])?;
+    let cat = current_catalog(ctx);
+    let p = compiled(&call, &cat, ctx)?;
+    let mut x = Exec::new(p, ctx, cat, None)?;
+    (x.volatile, x.oid) = (func.volatile == 'v', func.oid);
+    let info = call.info(ctx.catalog, ctx.session);
+    (x.info.settings, x.info.me, x.info.user) = (info.settings, info.me, info.user);
+    for (name, v) in [("tg_event", event), ("tg_tag", tag)] {
+        let i = x.c.vars.iter().position(|v| var_name(v) == name).expect("a variable of event trigger functions");
+        x.vals[i] = Val::Datum(Datum::Text(v.to_string()));
+    }
+    x.run(&[]).map(|_| ())
 }
 
 /// plpgsql_inline_handler(): DO

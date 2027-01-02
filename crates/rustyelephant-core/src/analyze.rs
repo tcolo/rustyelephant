@@ -4954,7 +4954,7 @@ pub fn select_common_type(types: &[DataType], context: &str) -> PgResult<DataTyp
     }
     crate::syscat::type_by_oid(oid)
         .map(|t| base_type(&t))
-        .ok_or_else(|| PgError::new(code::FEATURE_NOT_SUPPORTED, if oid == pgcat::TRIGGEROID { "trigger functions can only be called as triggers".to_string() } else { format!("type {} is not implemented yet", crate::syscat::format_type(oid, None)) }))
+        .ok_or_else(|| PgError::new(code::FEATURE_NOT_SUPPORTED, if matches!(oid, pgcat::TRIGGEROID | pgcat::EVENT_TRIGGEROID) { "trigger functions can only be called as triggers".to_string() } else { format!("type {} is not implemented yet", crate::syscat::format_type(oid, None)) }))
 }
 
 /// Is the name that of aggregates only (FUNCDETAIL_AGGREGATE)? A call with
@@ -5980,6 +5980,8 @@ impl Binder<'_> {
         let oid = expr_type(n);
         match DataType::from_oid(oid) {
             Some(t) => Ok(crate::syscat::apply_typmod(t, expr_typmod(n))),
+            // (the call says that they are not to be called)
+            None if matches!(oid, pgcat::TRIGGEROID | pgcat::EVENT_TRIGGEROID) => Ok(DataType::Void),
             None => pg_err!(code::FEATURE_NOT_SUPPORTED, "type {} is not implemented yet", pgcat::format_type_be(oid)),
         }
     }

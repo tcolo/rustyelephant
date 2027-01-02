@@ -208,8 +208,11 @@ pub fn rule_oid(view_oid: u32) -> u32 {
     0x3C00_0000 | (view_oid & 0x3FF_FFFF)
 }
 
+/// The oids of NOT NULL constraints start here
+pub const NOT_NULLS: u32 = 0x3000_0000;
+
 pub fn not_null_oid(t: &Table, attnum: usize) -> u32 {
-    0x3000_0000 | ((t.oid << 6) | attnum as u32)
+    NOT_NULLS | ((t.oid << 6) | attnum as u32)
 }
 
 /// Name of the sequence a column owns
@@ -1983,6 +1986,19 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 }
             }
         }
+        (PC, "pg_event_trigger") => {
+            for x in &cat.event_triggers {
+                push(vec![
+                    ("oid", o(x.oid)),
+                    ("evtname", t(&*x.name)),
+                    ("evtevent", t(&*x.event)),
+                    ("evtowner", o(cat.sec.owner(crate::event_trigger::CLASS, x.oid))),
+                    ("evtfoid", o(x.func)),
+                    ("evtenabled", t(x.enabled.to_string())),
+                    ("evttags", if x.tags.is_empty() { Datum::Null } else { ArrayVal::new(x.tags.iter().cloned().map(Datum::Text).collect(), &DataType::Text) }),
+                ]);
+            }
+        }
         (PC, "pg_description") => {
             let mut d = |objoid: u32, classoid: u32, sub: i64, text: &str| {
                 push(vec![("objoid", o(objoid)), ("classoid", o(classoid)), ("objsubid", i4(sub)), ("description", t(text))]);
@@ -1996,6 +2012,9 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             }
             for x in &cat.subscriptions {
                 x.comment.iter().for_each(|c| d(x.oid, 6100, 0, c));
+            }
+            for x in &cat.event_triggers {
+                x.comment.iter().for_each(|c| d(x.oid, crate::event_trigger::CLASS, 0, c));
             }
             cat.large_comments.iter().for_each(|(o, c)| d(*o, crate::large::CLASS, 0, c));
             for x in &cat.statexts {
@@ -2188,6 +2207,20 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ix.more.iter().flat_map(|m| &m.options).filter_map(|x| own(&x.opclass)).for_each(|c| dep_of(1259, ix.oid, 0, 2616, c, 0, "n"));
                 }
                 tb.partition_by.iter().flat_map(|p| &p.keys).filter_map(|k| own(&k.opclass)).for_each(|c| dep_of(1259, tb.oid, 0, 2616, c, 0, "n"));
+            }
+            // the defaults of views' columns
+            for v in cat.views.values() {
+                for (i, _) in v.columns.iter().enumerate().filter(|(_, c)| v.defaults.contains_key(&c.0)) {
+                    dep_of(2604, rel_attrdef_oid(v.oid, i + 1), 0, 1259, v.oid, i as i64 + 1, "a");
+                }
+            }
+            for t in cat.types.list() {
+                if let Some(r) = t.range_of() {
+                    dep_of(1247, t.oid, 0, 1247, r, 0, "i");
+                }
+            }
+            for x in &cat.event_triggers {
+                dep_of(crate::event_trigger::CLASS, x.oid, 0, 1255, x.func, 0, "n");
             }
             // CastCreate()
             for c in cat.casts.iter() {
@@ -2709,6 +2742,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 ("encoding", i4(6)),
                 ("datlocprovider", t("c")),
                 ("datallowconn", b(true)),
+                ("dathasloginevt", b(cat.event_triggers.iter().any(|t| t.event == "login"))),
                 ("datconnlimit", i4(-1)),
                 ("dattablespace", o(1663)),
                 ("datcollate", t("C")),
@@ -3905,6 +3939,8 @@ pub enum CatFunc {
     AdvisoryLock { shared: bool, session: bool, wait: bool },
     AdvisoryUnlock { shared: bool },
     AdvisoryUnlockAll,
+    /// pg_event_trigger_table_rewrite_oid() and _reason()
+    Rewritten(&'static str),
     /// the functions of large objects (see large.rs)
     Large(&'static str),
     /// pg_notify(), pg_notification_queue_usage()
@@ -4366,6 +4402,7 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
         }
         // async.c
         F::Large(f) => crate::large::call(f, &args, ctx)?,
+        F::Rewritten(f) => crate::event_trigger::rewritten(f)?,
         F::Notify => {
             let Some((storage, txn)) = ctx.rows.transaction() else {
                 return pg_err!(code::FEATURE_NOT_SUPPORTED, "pg_notify() cannot be used here");

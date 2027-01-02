@@ -1106,7 +1106,7 @@ pub fn drop(db: &crate::engine::Database, txn: &Txn, cat: &Catalog, info: &Sessi
             _ => false,
         })
     };
-    if crate::schema::reaches_operators(cat, info, &roots) || found.iter().any(views_used) {
+    if crate::schema::reaches_operators(cat, info, &roots) || found.iter().any(views_used) || cat.event_triggers.iter().any(|t| found.iter().any(|f| f.oid == t.func)) {
         crate::schema::drop_objects(db, txn, cat, info, &roots, cascade, ri, &mut r.notices)?;
         return Ok(r);
     }

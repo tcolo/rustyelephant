@@ -281,7 +281,7 @@ fn create(storage: &Storage, txn: &Txn, cat: &Catalog, sess: &SessionInfo, oid: 
 }
 
 fn comment_key(oid: u32) -> String {
-    format!("\u{5}{oid}")
+    format!("\u{5}large {oid}")
 }
 
 /// LargeObjectDrop(), and the comment
@@ -657,7 +657,7 @@ pub fn call(f: &str, args: &[Datum], ctx: &ExecCtx) -> PgResult<Datum> {
             writes("lo_put()")?;
             let mut d = open(oid(0), INV_WRITE)?;
             seek(storage, txn, &mut d, int(1), 0)?;
-            change(&mut || write_at(storage, txn, &mut d, &bytes(2)).map(|_| Datum::Null))?
+            change(&mut || write_at(storage, txn, &mut d, &bytes(2)).map(|_| Datum::Text(String::new())))?
         }
         // pg_largeobject_metadata.lomacl, as it is shown
         "lomacl" => crate::aclcat::shown(&cat.sec, crate::roles::load_acl(&args[0].to_text().unwrap_or_default()).as_ref()),
