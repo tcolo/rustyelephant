@@ -292,7 +292,7 @@ impl Ispell {
             let (word, flags) = line.split_once('/').unwrap_or((line, ""));
             let flags = flags.split(|c: char| !c.is_ascii_graphic()).next().unwrap_or("");
             let word = word.split(is_space).next().unwrap_or("");
-            self.spell.push((word.to_lowercase(), flags.to_string()));
+            self.spell.push((crate::adt::ctype::lower_default(word), flags.to_string()));
             Ok(true)
         })
     }
@@ -444,7 +444,7 @@ impl Ispell {
             let mut rest = line;
             let fields: Vec<&str> = std::iter::from_fn(|| next_field(&mut rest)).take(5).collect();
             let field = |i: usize| fields.get(i).copied().unwrap_or("");
-            let (kind, flag, find, repl, mask) = (field(0).to_lowercase(), field(1), field(2), field(3), field(4));
+            let (kind, flag, find, repl, mask) = (crate::adt::ctype::lower_default(field(0)), field(1), field(2), field(3), field(4));
             if kind.starts_with("af") {
                 if !self.use_aliases {
                     self.use_aliases = true;
@@ -480,10 +480,10 @@ impl Ispell {
                 Some((_, s)) => self.compound_value(&self.flag_set(s)?)?,
                 None => 0,
             };
-            let lower = repl.to_lowercase();
+            let lower = crate::adt::ctype::lower_default(repl);
             let new = if repl.starts_with('0') { "" } else { lower.split('/').next().unwrap_or("") };
-            let find = if find.starts_with('0') { String::new() } else { find.to_lowercase() };
-            self.add_affix(flag, flags | more, &mask.to_lowercase(), &find, new, suffix)?;
+            let find = if find.starts_with('0') { String::new() } else { crate::adt::ctype::lower_default(find) };
+            self.add_affix(flag, flags | more, &crate::adt::ctype::lower_default(mask), &find, new, suffix)?;
             Ok(true)
         })?;
         if self.use_aliases && cur != naffix {
@@ -501,7 +501,7 @@ impl Ispell {
         self.use_aliases = false;
         self.mode = FlagMode::Char;
         file.lines(|line| {
-            let lower = line.to_lowercase();
+            let lower = crate::adt::ctype::lower_default(line);
             if lower.starts_with(['#', '\n']) {
                 return Ok(true);
             }

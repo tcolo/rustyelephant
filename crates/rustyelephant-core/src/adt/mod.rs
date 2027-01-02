@@ -3,6 +3,7 @@
 pub mod basic;
 pub mod bytea;
 pub mod ctype;
+mod unicode_tables;
 pub mod datetime;
 pub mod float;
 pub mod tznames;
