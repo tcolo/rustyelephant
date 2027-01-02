@@ -125,7 +125,7 @@ place of memory contexts. Behavior, SQLSTATEs and messages follow PostgreSQL.
 - **Aggregates:** every plain aggregate of pg_aggregate over the supported types (count, sum, avg, min, max, bool_and/or, every, bit_and/or/xor, any_value, string_agg, array_agg, the variance, stddev, regression and correlation aggregates), run by a port of nodeAgg.c through their transition and final functions, with DISTINCT, FILTER and `ORDER BY` inside the call. Aggregate calls are `Aggref` nodes of the parse tree (parse_agg.c), including aggregates of an outer query level (`select (select sum(o.b)) from t o` aggregates the outer query, and so does `select (select sum((select i.x from u i where i.id = o.id))) from t o`, where the columns that decide it are in a subquery), and subqueries see only the grouped columns of an aggregated outer query.
 - **What nobody reads is not computed:** the select list, `ORDER BY`, `GROUP BY` and `DISTINCT` of a subquery in `EXISTS`, and columns of a subquery in FROM that the query does not use (if they are not volatile), as in PostgreSQL. `EXISTS (SELECT 1/0)` is true.
 - **`WITHIN GROUP`:** the ordered-set aggregates `percentile_cont` (floats and intervals), `percentile_disc` and `mode`, the first two also with an array of percentiles, and the hypothetical-set aggregates `rank`, `dense_rank`, `percent_rank` and `cume_dist`. They work with `FILTER`, `GROUP BY` and grouping sets, in subqueries that refer to the query around them, in views (`pg_get_viewdef` and pg_dump print them) and in `EXPLAIN`. The rows of a group are sorted within `work_mem`, or on disk beyond it, and calls that sort the same input share it. As in PostgreSQL, they cannot be window functions.
-- **COPY:** `COPY table [(cols)] FROM / TO STDIN | STDOUT | 'file' | PROGRAM 'cmd'` and `COPY (query) TO`, also of INSERT, UPDATE, DELETE and MERGE with RETURNING, in the text and CSV formats.
+- **COPY:** `COPY table [(cols)] FROM / TO STDIN | STDOUT | 'file' | PROGRAM 'cmd'` and `COPY (query) TO`, also of INSERT, UPDATE, DELETE and MERGE with RETURNING, in the text and CSV formats; `COPY ... TO` also in the JSON format, one object for each row, with FORCE_ARRAY as one array.
   - Options: the new and old option syntaxes, with DELIMITER, NULL, DEFAULT, HEADER (true, match or a line count), QUOTE, ESCAPE, FORCE_QUOTE / FORCE_NOT_NULL / FORCE_NULL, ENCODING (UTF8, LATIN1), FREEZE, ON_ERROR ignore / set_null with LOG_VERBOSITY and REJECT_LIMIT, and `COPY FROM ... WHERE`.
   - Input: parsed as copyfromparse.c does, with newline-style detection, backslash and octal/hex escapes, quoted CSV fields across lines and the `\.` end marker.
   - Rows: they get their defaults, CHECK, NOT NULL, unique and foreign key checks. Errors carry PostgreSQL's `COPY t, line n[, column c]: "..."` context, including the line-number-only form for rows that PostgreSQL buffers for multi-insert.
@@ -480,7 +480,26 @@ Not yet, or different:
 - **On views with `INSTEAD OF` triggers:** MERGE, some forms of ON CONFLICT, and EXPLAIN.
 - **Trigger functions in C:** only `suppress_redundant_updates_trigger()`.
 - **`pg_trigger`** does not list the internal triggers of foreign keys.
-- **Event triggers** do not exist.
+
+## Event triggers
+
+- **Commands:** `CREATE EVENT TRIGGER ... ON` `ddl_command_start`, `ddl_command_end`, `sql_drop`, `table_rewrite` or `login`, with `WHEN TAG IN (...)`; `ALTER EVENT TRIGGER ... ENABLE [REPLICA | ALWAYS] / DISABLE / OWNER TO / RENAME TO`, `DROP` and `COMMENT ON EVENT TRIGGER`. The functions are in PL/pgSQL, with `TG_EVENT` and `TG_TAG`. The setting `event_triggers` turns them off.
+- **What they can ask:** `pg_event_trigger_ddl_commands()`, `pg_event_trigger_dropped_objects()`, `pg_event_trigger_table_rewrite_oid()` and `_reason()`.
+- **How it works:** the catalog before a command is compared with the one after it. This is done only while there are event triggers; with 1,500 tables a command then takes about 50 ms longer, one that drops something up to 250 ms.
+- **Catalogs:** `pg_event_trigger`, `pg_database.dathasloginevt`, psql's `\dy`, and pg_dump.
+
+Different from PostgreSQL:
+
+- **An error in the names of a command** (a table that does not exist) can come before `ddl_command_start` fires.
+- **Dropped objects** do not list TOAST tables, the triggers of foreign keys, and the functions and the cast that come with a range type.
+- **The `command` column** of `pg_event_trigger_ddl_commands()` is for functions in C, as in PostgreSQL.
+
+## Large objects
+
+- **Functions:** all those of PostgreSQL: `lo_create`, `lo_from_bytea`, `lo_get`, `lo_put`, `lo_open` and the ones for descriptors (`loread`, `lowrite`, `lo_lseek[64]`, `lo_tell[64]`, `lo_truncate[64]`, `lo_close`), `lo_unlink`, `lo_import` and `lo_export`. Clients call them by the FunctionCall message, too, so libpq's `lo_*` functions, psql's `\lo_import`, `\lo_export` and `\lo_list`, and pg_dump work.
+- **Storage:** two tables, `pg_largeobject_metadata` and `pg_largeobject` with pages of 2 kB, in the same trees as all others: they follow transactions, savepoints, snapshots and crash recovery.
+- **Rights and the rest:** `GRANT` and `REVOKE ... ON LARGE OBJECT`, default privileges, `ALTER LARGE OBJECT ... OWNER TO`, `COMMENT ON LARGE OBJECT`, `has_largeobject_privilege()`, `lo_compat_privileges`.
+- **Different:** `pg_shdepend` has no rows for them.
 
 ## Rules
 
@@ -576,7 +595,7 @@ Different from PostgreSQL, or not yet:
 - **There is no TLS.** Passwords are safe on the wire with `scram-sha-256`, but queries and results are readable, and so is everything with the method `password`. Use a tunnel or a private network.
 - **`pg_hba.conf`:** no host names, regular expressions, included files, `samenet`, or other methods (`peer`, `cert`, `ldap`, ...).
 - **Before this version** any user name could connect. Now the role has to exist: create it, or start a new data directory with `-U NAME`.
-- **Privileges** on large objects and parameters are not there. Everybody can change any setting: the few that need a superuser in PostgreSQL do nothing here.
+- **Privileges** on parameters are not there. Everybody can change any setting: the few that need a superuser in PostgreSQL do nothing here.
 - **Triggers that a foreign key's action fires** run as the current role, not as the table's owner.
 
 ## Row-level security
@@ -958,7 +977,7 @@ What they do not say:
 - `pg_table_size` and the other size functions return NULL, because page counts aren't visible to the catalog layer.
 - `pg_database` lists only the current database, with collation `C`, the byte order rustyelephant compares text in.
 
-pg_proc, pg_operator, pg_aggregate, pg_cast, pg_am, pg_opclass, pg_opfamily, pg_amop, pg_amproc and pg_description have the rows that PostgreSQL 19.0 ships (`tools/gen_rows.py`), whether or not what they describe has been ported. The functions for large objects are left out, because clients would call them.
+pg_proc, pg_operator, pg_aggregate, pg_cast, pg_am, pg_opclass, pg_opfamily, pg_amop, pg_amproc and pg_description have the rows that PostgreSQL 19.0 ships (`tools/gen_rows.py`), whether or not what they describe has been ported.
 
 ## pg_dump and pg_restore
 

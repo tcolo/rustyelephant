@@ -3,6 +3,7 @@
 //! like one backend process per connection in PostgreSQL.
 
 mod connection;
+mod fastpath;
 mod hba;
 
 use connection::Connection;
@@ -16,7 +17,7 @@ use futures::{Sink, SinkExt, stream};
 use tokio::net::{TcpListener, TcpStream};
 
 use pgwire::api::auth::{
-    DefaultServerParameterProvider, StartupHandler, finish_authentication, protocol_negotiation,
+    DefaultServerParameterProvider, ServerParameterProvider, StartupHandler, protocol_negotiation,
     save_startup_parameters_to_metadata,
 };
 use pgwire::api::portal::{Format, Portal};
@@ -326,7 +327,17 @@ impl Backend {
             params.is_superuser = s.is_superuser();
         }
         params.session_authorization = Some(user);
-        finish_authentication(client, &params).await
+        client.feed(PgWireBackendMessage::Authentication(pgwire::messages::startup::Authentication::Ok)).await?;
+        for (k, v) in params.server_parameters(client).into_iter().flatten() {
+            client.feed(PgWireBackendMessage::ParameterStatus(pgwire::messages::startup::ParameterStatus::new(k, v))).await?;
+        }
+        let (pid, key) = client.pid_and_secret_key();
+        client.feed(PgWireBackendMessage::BackendKeyData(pgwire::messages::startup::BackendKeyData::new(pid, key))).await?;
+        let notices = caught(|| lock(&sess.session).on_login())?.map_err(fatal_error)?;
+        send_notices(client, &notices).await?;
+        send_ready_for_query(client, TransactionStatus::Idle).await?;
+        client.set_state(PgWireConnectionState::ReadyForQuery);
+        Ok(())
     }
 
     async fn authenticate<C>(&self, client: &mut C, message: PgWireFrontendMessage) -> PgWireResult<()>
@@ -1127,6 +1138,66 @@ fn wire_status(s: TxnStatus) -> TransactionStatus {
     }
 }
 
+impl Backend {
+    /// The end of a query string, or a COPY in it whose data comes now
+    async fn query_over<C>(&self, client: &mut C, sess: &Arc<ConnSession>, result: &Arc<Mutex<Forwarded>>, status: TxnStatus) -> PgWireResult<()>
+    where
+        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let done = std::mem::take(&mut *lock(result));
+        if let Some(e) = done.error {
+            client.feed(PgWireBackendMessage::ErrorResponse(to_wire_error(e).into())).await?;
+        } else if done.statements == 0 {
+            // a query string with no statements (only comments or semicolons)
+            client.feed(PgWireBackendMessage::EmptyQueryResponse(EmptyQueryResponse::new())).await?;
+        }
+        client.set_transaction_status(wire_status(status));
+        if done.copy_in {
+            client.set_state(PgWireConnectionState::CopyInProgress(false));
+            return Ok(());
+        }
+        client.set_state(PgWireConnectionState::ReadyForQuery);
+        let idle = matches!(status, TxnStatus::Idle);
+        if idle {
+            self.send_notifications(client, sess).await?;
+        }
+        send_ready_for_query(client, wire_status(status)).await?;
+        if idle {
+            sess.idle();
+        }
+        Ok(())
+    }
+
+    /// CopyDone in the Simple Query protocol: COPY loads the data, and what
+    /// comes after it in the query string runs
+    pub async fn copy_done<C>(&self, client: &mut C) -> PgWireResult<()>
+    where
+        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let sess = self.session_for_statement(client);
+        client.set_state(PgWireConnectionState::QueryInProgress);
+        let result = Arc::new(Mutex::new(Forwarded::default()));
+        client.flush().await?;
+        let ran = caught(|| {
+            let mut s = lock(&sess.session);
+            s.dest = Some(std::cell::RefCell::new(Box::new(ToClient::new(&sess, result.clone(), Format::UnifiedText, true))));
+            s.copy_in_go_on()
+        });
+        let status = {
+            let mut s = lock(&sess.session);
+            s.dest = None;
+            s.transaction_status()
+        };
+        sess.alive().await;
+        ran?;
+        self.query_over(client, &sess, &result, status).await
+    }
+}
+
 #[async_trait]
 impl SimpleQueryHandler for Backend {
     /// The statements run one after the other, and the client gets what
@@ -1159,28 +1230,7 @@ impl SimpleQueryHandler for Backend {
         };
         sess.alive().await;
         ran?;
-        let done = std::mem::take(&mut *lock(&result));
-        if let Some(e) = done.error {
-            client.feed(PgWireBackendMessage::ErrorResponse(to_wire_error(e).into())).await?;
-        } else if done.statements == 0 {
-            // a query string with no statements (only comments or semicolons)
-            client.feed(PgWireBackendMessage::EmptyQueryResponse(EmptyQueryResponse::new())).await?;
-        }
-        client.set_transaction_status(wire_status(status));
-        if done.copy_in {
-            client.set_state(PgWireConnectionState::CopyInProgress(false));
-            return Ok(());
-        }
-        client.set_state(PgWireConnectionState::ReadyForQuery);
-        let idle = matches!(status, TxnStatus::Idle);
-        if idle {
-            self.send_notifications(client, &sess).await?;
-        }
-        send_ready_for_query(client, wire_status(status)).await?;
-        if idle {
-            sess.idle();
-        }
-        Ok(())
+        self.query_over(client, &sess, &result, status).await
     }
 
     async fn do_query<C>(&self, _client: &mut C, _query: &str) -> PgWireResult<Vec<Response>>
@@ -1654,7 +1704,12 @@ impl CopyHandler for Backend {
         let sess = self.session(client);
         let (e, status) = {
             let mut s = lock(&sess.session);
-            (s.copy_in_fail(&fail.message), s.transaction_status())
+            let e = s.copy_in_fail(&fail.message);
+            // (an implicit block ends with the query string)
+            if matches!(client.state(), PgWireConnectionState::CopyInProgress(false)) {
+                let _ = s.sync();
+            }
+            (e, s.transaction_status())
         };
         if matches!(status, TxnStatus::Idle) && matches!(client.state(), PgWireConnectionState::CopyInProgress(false)) {
             sess.nearly_idle();

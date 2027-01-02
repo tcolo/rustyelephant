@@ -22,6 +22,11 @@ struct Tuple {
 
 impl Tuple {
     fn find(cat: &Catalog, sess: &SessionInfo, table: &str, oid: u32) -> Option<Tuple> {
+        if table == "pg_largeobject_metadata" {
+            // (see large::shown_to())
+            let there = cat.sec.rights.contains_key(&(crate::large::CLASS, oid));
+            return there.then(|| Tuple { cols: &[], row: vec![] });
+        }
         let def = syscat::lookup(&names::qualified("pg_catalog", table)).or_else(|| syscat::lookup(table))?;
         let cols = syscat::columns(def);
         let row = syscat::rows(def, cat, sess).into_iter().find(|r| r[0].as_oid() == Some(oid))?;
@@ -78,6 +83,7 @@ pub fn describe(cat: &Catalog, sess: &SessionInfo, class: u32, oid: u32, sub: i3
         },
         1255 => format!("function {}", syscat::reg_name(cat, sess, RegKind::Procedure, oid)?),
         1247 => format!("type {}", pgcat::type_row(oid).map(|_| ty(oid))?),
+        crate::large::CLASS => find("pg_largeobject_metadata").map(|_| format!("large object {oid}"))?,
         2605 => {
             let t = find("pg_cast")?;
             format!("cast from {} to {}", ty(t.oid("castsource")), ty(t.oid("casttarget")))
@@ -132,6 +138,7 @@ pub fn describe(cat: &Catalog, sess: &SessionInfo, class: u32, oid: u32, sub: i3
             let t = find("pg_policy")?;
             format!("policy {} on {}", &t.text("polname"), relation(t.oid("polrelid"))?)
         }
+        crate::event_trigger::CLASS => format!("event trigger {}", cat.event_triggers.iter().find(|t| t.oid == oid)?.name),
         2615 => format!("schema {}", syscat::namespaces(cat).into_iter().find(|n| n.0 == oid).map(|n| n.1)?),
         1260 => format!("role {}", &cat.sec.role(oid)?.name),
         1262 => format!("database {}", &find("pg_database")?.text("datname")),
@@ -335,7 +342,11 @@ impl Look<'_> {
                 Identity { text: format!("{}.{}({})", quote_identifier(&schema), quote_identifier(&name), args.join(",")), names: vec![schema, name], args }
             }
             1247 => {
-                let n = self.type_name(oid);
+                let mut n = self.type_name(oid);
+                let (real, schema) = (&self.sess.temp.schema, self.schema(t.oid("typnamespace")));
+                if names::or_temp(&schema) == names::TEMP && let Some(rest) = n.strip_prefix(&format!("{real}.")) {
+                    n = format!("{}.{rest}", names::TEMP);
+                }
                 Identity { text: n.clone(), names: vec![n], args: vec![] }
             }
             2605 => {
@@ -470,6 +481,68 @@ pub fn identify(cat: &Catalog, sess: &SessionInfo, args: &[Datum]) -> PgResult<R
         }
     }
     Ok(vec![text(kind), schema, name, text(id.text)])
+}
+
+/// What an event trigger is told of an object
+#[derive(Debug, Clone)]
+pub struct Shown {
+    pub kind: String,
+    pub schema: Option<String>,
+    /// where it says which one it is, with the schema
+    pub name: Option<String>,
+    pub identity: String,
+    pub names: Vec<String>,
+    pub args: Vec<String>,
+    /// it is the session's temporary schema, or something of a table in it
+    pub temp: bool,
+    /// the schema of its table, for an object that has none of its own
+    pub table_schema: Option<String>,
+}
+
+/// The catalogs of the objects that event triggers support
+/// (EventTriggerSupportsObject()), by class
+pub fn catalogs() -> impl Iterator<Item = (u32, &'static str)> {
+    CLASSES.iter().filter(|c| !matches!(c.oid, 1260 | 1261 | 1262 | 1213 | 6243 | 3466 | 2613)).map(|c| (c.oid, c.catalog))
+}
+
+pub fn rows_of(cat: &Catalog, sess: &SessionInfo, table: &str) -> Vec<Row> {
+    syscat::lookup(&names::qualified("pg_catalog", table)).map(|def| syscat::rows(def, cat, sess)).unwrap_or_default()
+}
+
+/// The number of a column in such a row
+pub fn column_of(table: &str, column: &str) -> usize {
+    let def = syscat::lookup(&names::qualified("pg_catalog", table)).expect("a catalog");
+    syscat::columns(def).iter().position(|c| c.0 == column).expect("one of its columns")
+}
+
+/// An object as pg_event_trigger_dropped_objects() and
+/// pg_event_trigger_ddl_commands() show it. None: it does not exist, or is
+/// in the temporary schema of another session
+pub fn shown(cat: &Catalog, sess: &SessionInfo, class: u32, oid: u32, sub: i32) -> PgResult<Option<Shown>> {
+    names::enter(cat, sess);
+    let _path = names::keep();
+    names::enter_system("pg_catalog");
+    let look = Look { cat, sess };
+    let Some(id) = look.identity(class, oid, sub)? else { return Ok(None) };
+    let kind = look.kind(class, oid, sub)?;
+    let c = CLASSES.iter().find(|c| c.oid == class).expect("it has an identity");
+    let t = look.find(c.catalog, oid).expect("it has an identity");
+    let own = |oid: u32| (oid != 0).then(|| names::or_temp(&look.schema(oid)).to_string());
+    let schema = if c.schema.is_empty() { None } else { own(t.oid(c.schema)) };
+    let name = (c.unique && !c.name.is_empty() && sub == 0).then(|| t.text(c.name));
+    let of = match class {
+        2604 => t.oid("adrelid"),
+        2620 => t.oid("tgrelid"),
+        3256 => t.oid("polrelid"),
+        _ => 0,
+    };
+    let table_schema = look.find("pg_class", of).and_then(|r| own(r.oid("relnamespace")));
+    let elsewhere = |s: &Option<String>| s.as_deref().is_some_and(names::is_temp);
+    if elsewhere(&schema) || elsewhere(&table_schema) || class == 2615 && names::or_temp(&t.text("nspname")) != names::TEMP && names::is_temp(&t.text("nspname")) {
+        return Ok(None);
+    }
+    let temp = [&schema, &table_schema].iter().any(|s| s.as_deref() == Some(names::TEMP)) || class == 2615 && names::or_temp(&t.text("nspname")) == names::TEMP;
+    Ok(Some(Shown { kind, schema, name, identity: id.text, names: id.names, args: id.args, temp, table_schema }))
 }
 
 /// pg_identify_object_as_address()

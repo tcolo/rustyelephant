@@ -100,6 +100,7 @@ pub fn create(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, stmt:
         None => info.me.role,
     };
     crate::roles::own_schema(db, txn, info, oid, role)?;
+    crate::event_trigger::collected("CREATE SCHEMA", crate::acl::CLASS_SCHEMA, oid);
     if elements.is_empty() {
         return Ok(r);
     }
@@ -116,7 +117,7 @@ pub fn create(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, stmt:
     for e in schema_elements(elements, &name)? {
         let cat = db.catalog(txn, &inside)?;
         let e = crate::resolve::ready(&cat, &inside, &e)?;
-        let done = crate::engine::utility(db, txn, &cat, &inside, &e, &[], &[], ri).expect("a command that defines something")?;
+        let done = crate::event_trigger::observed(db, txn, &cat, &inside, ri, &e, &mut |cat, ri| crate::engine::command(db, txn, cat, &inside, &e, &[], &[], ri).expect("a command that defines something"))?;
         r.notices.extend(done.notices);
     }
     Ok(r)
@@ -234,6 +235,7 @@ pub enum Object {
     OpFamily(u32),
     Statistics(u32),
     Publication(u32),
+    EventTrigger(u32),
     /// a foreign-data wrapper, a server and a user mapping
     Wrapper(u32),
     Server(u32),
@@ -299,6 +301,7 @@ impl Found<'_> {
             Object::Publication(o) => crate::publication::describe(self.cat, 6104, *o).unwrap_or_default(),
             Object::Published(o, _) => crate::publication::describe(self.cat, 6106, *o).unwrap_or_default(),
             Object::Statistics(o) => crate::statext::by_oid(self.cat, *o).map_or(String::new(), |s| s.describe()),
+            Object::EventTrigger(o) => self.cat.event_triggers.iter().find(|t| t.oid == *o).map_or(String::new(), |t| format!("event trigger {}", t.name)),
             Object::Cast(o) => self.cat.casts.iter().find(|c| c.oid == *o).map(crate::castcmds::describe).unwrap_or_default(),
             Object::Operator(o) => format!("operator {}", crate::operatorcmds::format(*o).unwrap_or_default()),
             Object::Column(t, c) => format!("column {} of {}", c, relation_described(self.cat, t)),
@@ -383,6 +386,7 @@ impl Found<'_> {
             crate::sequence::dependent_defaults(cat, seq).into_iter().map(of).collect::<Vec<_>>()
         };
         match o {
+            Object::EventTrigger(_) => {}
             Object::Schema(s) => {
                 let here = |k: &str| names::schema_of(k) == s;
                 v.extend(cat.tables.values().filter(|t| here(&t.name)).map(|t| (t.oid, Object::Table(t.name.clone()))));
@@ -456,6 +460,7 @@ impl Found<'_> {
                 let io = |t: &crate::pgtype::UserType| func && t.base().is_some_and(|b| b.oids[..6].contains(o));
                 v.extend(cat.types.list().into_iter().filter(|t| io(t)).map(|t| (t.oid, Object::Type(t.oid))));
                 v.extend(cat.casts.iter().filter(|c| c.row.func == *o).map(|c| (c.oid, Object::Cast(c.oid))));
+                v.extend(cat.event_triggers.iter().filter(|t| t.func == *o).map(|t| (t.oid, Object::EventTrigger(t.oid))));
                 v.extend(cat.operators.iter().filter(|x| [x.row.code, x.rest, x.join].contains(o)).map(|x| (x.row.oid, Object::Operator(x.row.oid))));
                 for d in crate::functions::dependents(cat, self.info, *o) {
                     v.push(match d {
@@ -634,6 +639,12 @@ pub fn drop_objects(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo,
             Object::Statistics(o) => {
                 if let Some(s) = crate::statext::by_oid(&cat, *o) {
                     crate::statext::delete(&db.storage, txn, s)?;
+                }
+                continue;
+            }
+            Object::EventTrigger(o) => {
+                if let Some(t) = cat.event_triggers.iter().find(|t| t.oid == *o) {
+                    crate::event_trigger::drop(&db.storage, txn, t)?;
                 }
                 continue;
             }

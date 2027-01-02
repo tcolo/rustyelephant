@@ -208,8 +208,11 @@ pub fn rule_oid(view_oid: u32) -> u32 {
     0x3C00_0000 | (view_oid & 0x3FF_FFFF)
 }
 
+/// The oids of NOT NULL constraints start here
+pub const NOT_NULLS: u32 = 0x3000_0000;
+
 pub fn not_null_oid(t: &Table, attnum: usize) -> u32 {
-    0x3000_0000 | ((t.oid << 6) | attnum as u32)
+    NOT_NULLS | ((t.oid << 6) | attnum as u32)
 }
 
 /// Name of the sequence a column owns
@@ -1361,10 +1364,7 @@ fn shipped(def: &RelDef) -> &'static [Row] {
                 datum_from_text(&text, ty).unwrap_or(Datum::Null)
             }
         };
-        // (libpq calls the functions of large objects by a message that is not
-        // implemented, once it finds them)
-        let large = |l: &str| def.name == "pg_proc" && l.split('\t').nth(1).is_some_and(|n| n.starts_with("lo_") || matches!(n, "loread" | "lowrite"));
-        FILES[k].1.lines().filter(|l| !large(l)).map(|l| l.split('\t').zip(cols).map(|(s, c)| value(s, &c.1)).collect()).collect()
+        FILES[k].1.lines().map(|l| l.split('\t').zip(cols).map(|(s, c)| value(s, &c.1)).collect()).collect()
     })
 }
 
@@ -1986,6 +1986,19 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 }
             }
         }
+        (PC, "pg_event_trigger") => {
+            for x in &cat.event_triggers {
+                push(vec![
+                    ("oid", o(x.oid)),
+                    ("evtname", t(&*x.name)),
+                    ("evtevent", t(&*x.event)),
+                    ("evtowner", o(cat.sec.owner(crate::event_trigger::CLASS, x.oid))),
+                    ("evtfoid", o(x.func)),
+                    ("evtenabled", t(x.enabled.to_string())),
+                    ("evttags", if x.tags.is_empty() { Datum::Null } else { ArrayVal::new(x.tags.iter().cloned().map(Datum::Text).collect(), &DataType::Text) }),
+                ]);
+            }
+        }
         (PC, "pg_description") => {
             let mut d = |objoid: u32, classoid: u32, sub: i64, text: &str| {
                 push(vec![("objoid", o(objoid)), ("classoid", o(classoid)), ("objsubid", i4(sub)), ("description", t(text))]);
@@ -2000,6 +2013,10 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             for x in &cat.subscriptions {
                 x.comment.iter().for_each(|c| d(x.oid, 6100, 0, c));
             }
+            for x in &cat.event_triggers {
+                x.comment.iter().for_each(|c| d(x.oid, crate::event_trigger::CLASS, 0, c));
+            }
+            cat.large_comments.iter().for_each(|(o, c)| d(*o, crate::large::CLASS, 0, c));
             for x in &cat.statexts {
                 x.comment.iter().for_each(|c| d(x.oid, 3381, 0, c));
             }
@@ -2190,6 +2207,20 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ix.more.iter().flat_map(|m| &m.options).filter_map(|x| own(&x.opclass)).for_each(|c| dep_of(1259, ix.oid, 0, 2616, c, 0, "n"));
                 }
                 tb.partition_by.iter().flat_map(|p| &p.keys).filter_map(|k| own(&k.opclass)).for_each(|c| dep_of(1259, tb.oid, 0, 2616, c, 0, "n"));
+            }
+            // the defaults of views' columns
+            for v in cat.views.values() {
+                for (i, _) in v.columns.iter().enumerate().filter(|(_, c)| v.defaults.contains_key(&c.0)) {
+                    dep_of(2604, rel_attrdef_oid(v.oid, i + 1), 0, 1259, v.oid, i as i64 + 1, "a");
+                }
+            }
+            for t in cat.types.list() {
+                if let Some(r) = t.range_of() {
+                    dep_of(1247, t.oid, 0, 1247, r, 0, "i");
+                }
+            }
+            for x in &cat.event_triggers {
+                dep_of(crate::event_trigger::CLASS, x.oid, 0, 1255, x.func, 0, "n");
             }
             // CastCreate()
             for c in cat.casts.iter() {
@@ -2711,6 +2742,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 ("encoding", i4(6)),
                 ("datlocprovider", t("c")),
                 ("datallowconn", b(true)),
+                ("dathasloginevt", b(cat.event_triggers.iter().any(|t| t.event == "login"))),
                 ("datconnlimit", i4(-1)),
                 ("dattablespace", o(1663)),
                 ("datcollate", t("C")),
@@ -3907,6 +3939,10 @@ pub enum CatFunc {
     AdvisoryLock { shared: bool, session: bool, wait: bool },
     AdvisoryUnlock { shared: bool },
     AdvisoryUnlockAll,
+    /// pg_event_trigger_table_rewrite_oid() and _reason()
+    Rewritten(&'static str),
+    /// the functions of large objects (see large.rs)
+    Large(&'static str),
     /// pg_notify(), pg_notification_queue_usage()
     Notify,
     QueueUsage,
@@ -3988,9 +4024,9 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
         F::IsOtherTempSchema => b(cat.schemas.iter().any(|(n, s)| s.oid == oid_arg(0) && names::is_temp(n) && *n != sess.temp.schema)),
         F::RecordOf(f) => {
             let desc = crate::sysfuncs::columns(f).unwrap_or_default().iter().map(|(n, t)| (n.to_string(), t.clone())).collect();
-            crate::types::RecordVal::datum(crate::objectaddress::call(f, cat, sess, &args)?, std::sync::Arc::new(desc))
+            crate::types::RecordVal::datum(crate::objectaddress::call(f, &*crate::large::shown_by(ctx, f == 3954, &args)?, sess, &args)?, std::sync::Arc::new(desc))
         }
-        F::DescribeObject => crate::objectaddress::describe(cat, sess, oid_arg(0), oid_arg(1), args[2].as_i64().unwrap_or(0) as i32).map_or(Datum::Null, t),
+        F::DescribeObject => crate::objectaddress::describe(&*crate::large::shown_to(ctx, oid_arg(0), oid_arg(1))?, sess, oid_arg(0), oid_arg(1), args[2].as_i64().unwrap_or(0) as i32).map_or(Datum::Null, t),
         F::TextSearch(f) => crate::tsearch::call(f, &args, ctx)?,
         F::OpObjectIsVisible { class } => {
             names::enter(cat, sess);
@@ -4200,7 +4236,7 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
             }
             b(crate::publication::publishable(cat, o))
         }
-        F::HasPrivilege(a) => crate::aclcat::has_privilege(cat, sess, a, &args)?,
+        F::HasPrivilege(a) => crate::aclcat::has_privilege(ctx, a, &args)?,
         F::HasRole(u, r) => crate::aclcat::has_role(cat, sess, (u, r), &args)?,
         F::MakeAclItem => crate::aclcat::make_item(&cat.sec, &args)?,
         F::AclContains => crate::aclcat::contains(&cat.sec, &args)?,
@@ -4365,6 +4401,8 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
             }
         }
         // async.c
+        F::Large(f) => crate::large::call(f, &args, ctx)?,
+        F::Rewritten(f) => crate::event_trigger::rewritten(f)?,
         F::Notify => {
             let Some((storage, txn)) = ctx.rows.transaction() else {
                 return pg_err!(code::FEATURE_NOT_SUPPORTED, "pg_notify() cannot be used here");

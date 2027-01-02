@@ -603,6 +603,10 @@ pub struct Catalog {
     /// the objects of CREATE STATISTICS, the oldest first
     pub statexts: Vec<crate::statext::Statext>,
     pub foreign: crate::foreign::Foreign,
+    /// by name
+    pub event_triggers: Vec<crate::event_trigger::EventTrigger>,
+    /// the comments on large objects
+    pub large_comments: BTreeMap<u32, String>,
     /// by age
     pub publications: Vec<crate::publication::Publication>,
     pub subscriptions: Vec<crate::subscription::Subscription>,
@@ -645,9 +649,24 @@ impl<T> Default for Shared<T> {
     }
 }
 
-impl<T: Clone> Shared<T> {
+/// What is found by its name, but is not listed
+pub trait Unlisted: Clone + 'static {
+    fn unlisted(_name: &str) -> Option<&'static Self> {
+        None
+    }
+}
+
+impl Unlisted for View {}
+
+impl Unlisted for Table {
+    fn unlisted(name: &str) -> Option<&'static Table> {
+        crate::large::table(name)
+    }
+}
+
+impl<T: Unlisted> Shared<T> {
     pub fn get(&self, name: &str) -> Option<&T> {
-        self.0.get(name).map(|t| &**t)
+        self.0.get(name).map(|t| &**t).or_else(|| T::unlisted(name))
     }
     pub fn get_mut(&mut self, name: &str) -> Option<&mut T> {
         self.0.get_mut(name).map(std::sync::Arc::make_mut)
@@ -672,6 +691,10 @@ impl<T: Clone> Shared<T> {
     }
     pub fn arc(&self, name: &str) -> Option<&std::sync::Arc<T>> {
         self.0.get(name)
+    }
+    /// Without those that are not in the list
+    pub fn only(&self, names: &std::collections::BTreeSet<String>) -> Shared<T> {
+        Shared(names.iter().filter_map(|n| Some((n.clone(), self.0.get(n)?.clone()))).collect())
     }
     pub fn arcs(&self) -> impl Iterator<Item = &std::sync::Arc<T>> {
         self.0.values()
@@ -756,7 +779,7 @@ impl Catalog {
     }
 
     pub fn table_by_oid(&self, oid: u32) -> Option<&Table> {
-        self.tables.get(self.oids.get(&oid)?)
+        self.tables.get(self.oids.get(&oid).map(String::as_str).or_else(|| crate::large::name_of(oid))?)
     }
 
     /// find_inheritance_children()

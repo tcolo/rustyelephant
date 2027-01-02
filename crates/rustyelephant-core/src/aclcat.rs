@@ -538,6 +538,7 @@ pub fn asks(prosrc: &str) -> Option<Asks> {
         "foreign_data_wrapper" => Kind::ForeignDataWrapper,
         "tablespace" => Kind::Tablespace,
         "type" => Kind::Type,
+        "largeobject" => Kind::LargeObject,
         _ => return None,
     };
     let column = if what == "column" { how.pop() } else { None };
@@ -575,7 +576,8 @@ fn modes(s: &str, all: AclMode) -> PgResult<AclMode> {
     Ok(out)
 }
 
-pub fn has_privilege(cat: &Catalog, sess: &SessionInfo, a: Asks, args: &[Datum]) -> PgResult<Datum> {
+pub fn has_privilege(ctx: &crate::exec::ExecCtx, a: Asks, args: &[Datum]) -> PgResult<Datum> {
+    let (cat, sess) = (ctx.catalog, ctx.session);
     let sec = &cat.sec;
     let mut args = args.iter();
     let mut next = || args.next().cloned().unwrap_or(Datum::Null);
@@ -585,6 +587,10 @@ pub fn has_privilege(cat: &Catalog, sess: &SessionInfo, a: Asks, args: &[Datum])
     };
     let object = next();
     let name = object.to_text().unwrap_or_default();
+    if a.kind == Kind::LargeObject {
+        let mode = modes(&next().to_text().unwrap_or_default(), a.kind.all())?;
+        return Ok(crate::large::has_privilege(ctx, role, object.as_oid().unwrap_or(0), mode)?.map_or(Datum::Null, b));
+    }
     // the object, by the rules of its kind
     let (class, oid, there) = match a.kind {
         Kind::Table | Kind::Column | Kind::Sequence => {

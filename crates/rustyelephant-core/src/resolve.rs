@@ -972,6 +972,11 @@ pub fn statement(cat: &Catalog, info: &SessionInfo, s: &mut Statement) -> PgResu
             c.when.iter_mut().for_each(|e| Walk::new(&mut kept).expr(e));
             c.func = function(cat, path, &c.func);
         }
+        Statement::EventTrigger(e) => {
+            if let crate::ast::EventTriggerCmd::Create { func, .. } = &mut e.cmd {
+                *func = function(cat, path, func);
+            }
+        }
         Statement::DropTrigger { table, if_exists, .. } | Statement::DropRule { table, if_exists, .. } => existing(table, *if_exists)?,
         Statement::RenameTrigger { table, .. } | Statement::RenameRule { table, .. } => existing(table, false)?,
         Statement::CreateRule(r) => {
@@ -1192,7 +1197,7 @@ pub fn statement(cat: &Catalog, info: &SessionInfo, s: &mut Statement) -> PgResu
             CommentOn::Operator(_) | CommentOn::OpObject { .. } | CommentOn::Statistics(_) | CommentOn::Publication(_) | CommentOn::Subscription(_) | CommentOn::TextSearch(..) => {}
             CommentOn::Cast(a, b) => [a, b].into_iter().for_each(|t| type_name(cat, path, t)),
             CommentOn::Type(t) | CommentOn::Domain(t) | CommentOn::DomainConstraint(_, t) => type_name(cat, path, t),
-            CommentOn::Schema(_) | CommentOn::Role(_) => {}
+            CommentOn::Schema(_) | CommentOn::Role(_) | CommentOn::LargeObject(_) => {}
         },
         _ => {}
     }

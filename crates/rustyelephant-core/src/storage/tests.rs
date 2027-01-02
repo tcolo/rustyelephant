@@ -1013,7 +1013,8 @@ fn deleted_rows_leave_without_vacuum() {
     assert!(check_tree(&s, 700) * 20 < full);
     delete(&s, 700, (0..20000).filter(|i| i % 50 == 0));
     assert_eq!((tuples(&s, 700), check_tree(&s, 700), s.stats().undo_records), (0, 1, 0));
-    assert_eq!(s.lock().bt.page_count(), 2, "one page for each tree");
+    // (the catalog, this table and the two of large objects)
+    assert_eq!(s.lock().bt.page_count(), 4, "one page for each tree");
 }
 
 #[test]

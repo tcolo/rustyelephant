@@ -267,6 +267,11 @@ fn uint64in(s: &str, ty: &str) -> PgResult<u64> {
 }
 
 /// uint32in_subr()
+/// oidin()
+pub fn oidin(s: &str) -> PgResult<u32> {
+    uint32in(s, "oid")
+}
+
 fn uint32in(s: &str, ty: &str) -> PgResult<u32> {
     let v = uint64in(s, ty)?;
     let r = v as u32;
