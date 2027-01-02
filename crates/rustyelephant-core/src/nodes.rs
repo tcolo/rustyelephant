@@ -75,6 +75,9 @@ pub enum Node {
     CoerceToDomain { arg: Box<Node>, ty: u32, format: CoercionForm },
     ArrayCoerceExpr { arg: Box<Node>, elem: Box<Node>, ty: u32, typmod: i32, format: CoercionForm },
     CollateExpr { arg: Box<Node>, collation: String },
+    /// inputcollid of the node within, as far as it matters: what `what`, a
+    /// function or an operator, takes for letters
+    Collated { arg: Box<Node>, ctype: crate::collate::Ctype, what: &'static str, collation: u32 },
     CaseExpr { ty: u32, arg: Option<Box<Node>>, whens: Vec<(Node, Node)>, defresult: Box<Node> },
     CaseTestExpr { ty: u32, typmod: i32 },
     ArrayExpr { array_ty: u32, elem_ty: u32, elements: Vec<Node>, multidims: bool },
@@ -191,6 +194,7 @@ impl Node {
             Node::CoerceViaIO { arg, ty, format } => Node::CoerceViaIO { arg: one(arg, f), ty, format },
             Node::ArrayCoerceExpr { arg, elem, ty, typmod, format } => Node::ArrayCoerceExpr { arg: one(arg, f), elem, ty, typmod, format },
             Node::CollateExpr { arg, collation } => Node::CollateExpr { arg: one(arg, f), collation },
+            Node::Collated { arg, ctype, what, collation } => Node::Collated { arg: one(arg, f), ctype, what, collation },
             Node::CaseExpr { ty, arg, whens, defresult } => Node::CaseExpr {
                 ty,
                 arg: arg.map(|a| one(a, f)),
@@ -259,7 +263,7 @@ pub fn expr_type(n: &Node) -> u32 {
         Node::DistinctExpr { .. } | Node::ScalarArrayOpExpr { .. } | Node::BoolExpr { .. } | Node::NullTest { .. } | Node::BooleanTest { .. } | Node::RowCompare { .. } => {
             pgcat::BOOLOID
         }
-        Node::CollateExpr { arg, .. } => expr_type(arg),
+        Node::CollateExpr { arg, .. } | Node::Collated { arg, .. } => expr_type(arg),
         Node::ArrayExpr { array_ty, .. } => *array_ty,
         Node::Var { ty, .. } | Node::Param { ty, .. } | Node::Bound { ty, .. } | Node::SubscriptingRef { ty, .. } | Node::FieldSelect { ty, .. } | Node::SubLink { ty, .. } | Node::SubValue { ty, .. } => ty.oid(),
     }
@@ -284,7 +288,7 @@ pub fn expr_typmod(n: &Node) -> i32 {
             if matches!(*ty, 1083 | 1266 | 1114 | 1184) { *typmod } else { -1 }
         }
         Node::FuncExpr { .. } => length_coercion_typmod(n).unwrap_or(-1),
-        Node::CollateExpr { arg, .. } => expr_typmod(arg),
+        Node::CollateExpr { arg, .. } | Node::Collated { arg, .. } => expr_typmod(arg),
         Node::Json(j) => j.typmod(),
         Node::CaseExpr { ty, whens, defresult, .. } => {
             // all results the same type and typmod

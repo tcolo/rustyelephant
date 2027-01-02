@@ -26,17 +26,6 @@ fn float(d: &Datum) -> f64 {
     d.as_f64().unwrap_or(0.0)
 }
 
-/// initcap()
-pub fn initcap(s: &str) -> String {
-    let mut out = String::new();
-    let mut prev_alnum = false;
-    for c in s.chars() {
-        if prev_alnum { out.extend(c.to_lowercase()) } else { out.extend(c.to_uppercase()) }
-        prev_alnum = crate::adt::ctype::is_alnum(c);
-    }
-    out
-}
-
 /// split_part(); `n` is not zero
 pub fn split_part(s: &str, sep: &str, n: i64) -> String {
     let parts: Vec<&str> = if sep.is_empty() { vec![s] } else { s.split(sep).collect() };
@@ -172,10 +161,11 @@ pub fn call(f: ScalarFunc, a: Vec<Datum>, ty: &DataType, session: &SessionInfo) 
     let t = |s: String| Ok(Datum::Text(s));
     let f8 = |v: f64| Ok(Datum::Float8(v));
     match f {
-        F::Lower => t(text(&a[0]).to_lowercase()),
-        F::Upper => t(text(&a[0]).to_uppercase()),
+        F::Lower => t(crate::adt::ctype::lower(&text(&a[0]))),
+        F::CaseFold => t(crate::adt::ctype::casefold(&text(&a[0]))),
+        F::Upper => t(crate::adt::ctype::upper(&text(&a[0]))),
         F::InitCap => {
-            t(initcap(&text(&a[0])))
+            t(crate::adt::ctype::initcap(&text(&a[0])))
         }
         F::Length => Ok(Datum::Int4(text(&a[0]).chars().count() as i32)),
         F::Reverse => t(text(&a[0]).chars().rev().collect()),

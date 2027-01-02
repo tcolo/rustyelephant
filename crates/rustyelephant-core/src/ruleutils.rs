@@ -163,12 +163,16 @@ pub fn looks_like_function(n: &Node) -> bool {
         Node::FuncExpr { format, .. } => matches!(format, CoercionForm::ExplicitCall | CoercionForm::SqlSyntax),
         Node::CoalesceExpr { .. } | Node::MinMaxExpr { .. } | Node::NullIfExpr { .. } | Node::SqlValueFunction { .. } => true,
         Node::Json(j) => matches!(**j, crate::sqljson::JsonNode::Func(_)),
+        Node::Collated { arg, .. } => looks_like_function(arg),
         _ => false,
     }
 }
 
 /// get_simple_binary_op_name(): a one-character binary operator's name
 fn simple_binary_op_name(n: &Node) -> Option<&'static str> {
+    if let Node::Collated { arg, .. } = n {
+        return simple_binary_op_name(arg);
+    }
     let Node::OpExpr { opno, args, .. } = n else { return None };
     if args.len() != 2 {
         return None;
@@ -179,6 +183,7 @@ fn simple_binary_op_name(n: &Node) -> Option<&'static str> {
 
 fn parent_is_cast_or_sql_syntax(parent: &Node) -> Option<bool> {
     match parent {
+        Node::Collated { arg, .. } => parent_is_cast_or_sql_syntax(arg),
         Node::FuncExpr { format, .. } => Some(matches!(format, CoercionForm::ExplicitCast | CoercionForm::ImplicitCast | CoercionForm::SqlSyntax)),
         _ => None,
     }
@@ -186,7 +191,11 @@ fn parent_is_cast_or_sql_syntax(parent: &Node) -> Option<bool> {
 
 /// isSimpleNode()
 fn is_simple_node(node: &Node, parent: &Node, flags: u32) -> bool {
+    if let Node::Collated { arg, .. } = parent {
+        return is_simple_node(node, arg, flags);
+    }
     match node {
+        Node::Collated { arg, .. } => is_simple_node(arg, parent, flags),
         Node::Json(j) => match &**j {
             crate::sqljson::JsonNode::Value { raw, .. } => is_simple_node(raw, node, flags),
             crate::sqljson::JsonNode::Is { .. } => match parent_is_cast_or_sql_syntax(parent) {
@@ -666,10 +675,18 @@ impl Ctx {
                     self.coercion_expr(arg, *ty, *typmod, node);
                 }
             }
+            Node::Collated { arg, .. } => self.rule_expr(arg, showimplicit),
+            // the planner leaves it at constants only (get_const_collation())
+            Node::CollateExpr { arg, collation } if self.explain => {
+                self.rule_expr(arg, showimplicit);
+                if matches!(**arg, Node::Const { .. }) {
+                    self.buf.push_str(&format!(" COLLATE {}", crate::collate::shown(crate::collate::oid_of(collation))));
+                }
+            }
             Node::CollateExpr { arg, collation } => {
                 self.open();
                 self.rule_expr_paren(arg, showimplicit, node);
-                self.buf.push_str(&format!(" COLLATE {}", quote_identifier(collation)));
+                self.buf.push_str(&format!(" COLLATE {}", crate::collate::shown(crate::collate::oid_of(collation))));
                 self.close();
             }
             Node::CaseExpr { arg, whens, defresult, .. } => {
@@ -1379,7 +1396,8 @@ impl Ctx {
                 self.varprefix = saved;
             }
             _ => {
-                let need = self.pretty_paren() || matches!(e, Node::FuncExpr { .. } | Node::Aggref { .. } | Node::WindowFunc { .. });
+                let plain = if let Node::Collated { arg, .. } = e { arg } else { e };
+                let need = self.pretty_paren() || matches!(plain, Node::FuncExpr { .. } | Node::Aggref { .. } | Node::WindowFunc { .. });
                 if need {
                     self.buf.push('(');
                 }

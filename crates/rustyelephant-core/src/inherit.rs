@@ -94,6 +94,7 @@ fn inherited_column(p: &Table, c: &Column) -> Column {
     Column {
         name: c.name.clone(),
         ty: c.ty.clone(),
+        collation: c.collation,
         not_null: nn,
         default: default_of(c),
         generated: c.generated,
@@ -156,6 +157,9 @@ pub fn base(cat: &Catalog, info: &SessionInfo, c: &CreateTableStmt, notices: &mu
             if old.ty != new.ty {
                 return Err(PgError::new(code::DATATYPE_MISMATCH, format!("inherited column \"{}\" has a type conflict", new.name)).with_detail(format!("{} versus {}", type_text(&old.ty), type_text(&new.ty))));
             }
+            if old.collation() != new.collation() {
+                return Err(PgError::new("42P21", format!("inherited column \"{}\" has a collation conflict", new.name)).with_detail(format!("\"{}\" versus \"{}\"", crate::collate::name(old.collation()), crate::collate::name(new.collation()))));
+            }
             if old.storage() != new.storage() {
                 return Err(PgError::new(code::DATATYPE_MISMATCH, format!("inherited column \"{}\" has a storage parameter conflict", new.name)).with_detail(format!("{} versus {}", crate::catalog::storage_name(old.storage()), crate::catalog::storage_name(new.storage()))));
             }
@@ -216,6 +220,9 @@ impl Base {
         }
         if old.ty != new.ty {
             return Err(PgError::new(code::DATATYPE_MISMATCH, format!("column \"{}\" has a type conflict", new.name)).with_detail(format!("{} versus {}", type_text(&old.ty), type_text(&new.ty))));
+        }
+        if old.collation() != new.collation() {
+            return Err(PgError::new("42P21", format!("column \"{}\" has a collation conflict", new.name)).with_detail(format!("\"{}\" versus \"{}\"", crate::collate::name(old.collation()), crate::collate::name(new.collation()))));
         }
         old.inh.column.local = true;
         Self::own_constraints(old, new, &mut self.conflicts)?;
@@ -785,6 +792,10 @@ pub fn apply(db: &Database, txn: &Txn, info: &SessionInfo, oid: u32, act: &Alter
                 let have = &t.columns[i];
                 if have.ty != col.type_name.resolve()? {
                     return pg_err!(code::DATATYPE_MISMATCH, "child table \"{name}\" has different type for column \"{}\"", col.name);
+                }
+                let given = crate::collate::effective(&have.ty, crate::collate::of_column(&have.ty, col.collate.as_ref())?);
+                if have.collation() != given {
+                    return Err(PgError::new("42P21", format!("child table \"{name}\" has different collation for column \"{}\"", col.name)).with_detail(format!("\"{}\" versus \"{}\"", crate::collate::name(have.collation()), crate::collate::name(given))));
                 }
                 edit(db, txn, info, oid, |t| column_mut(t, &col.name).inh.column.count += 1)?;
                 notices.push(("NOTICE", format!("merging definition of column \"{}\" for child \"{name}\"", col.name)));
@@ -1589,6 +1600,9 @@ fn merge_existing(p: &Table, c: &Table) -> PgResult<Table> {
         let x = &mut t.columns[k];
         if x.ty != pc.ty {
             return Err(mismatch(format!("child table \"{name}\" has different type for column \"{}\"", pc.name)));
+        }
+        if x.collation() != pc.collation() {
+            return Err(PgError { sqlstate: "42P21", ..mismatch(format!("child table \"{name}\" has different collation for column \"{}\"", pc.name)) });
         }
         if pc.not_null && !pc.inh.no_inherit {
             if !x.not_null {

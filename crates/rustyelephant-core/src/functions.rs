@@ -2040,7 +2040,7 @@ pub(crate) fn call_procedure<'a>(call: &Call, args: &[Datum], ctx: &ExecCtx<'a>,
     };
     let mut r = ExecResult::command("CALL");
     if let Some(cols) = &call.columns {
-        r.columns = Some(cols.iter().map(|(n, t)| OutputColumn { name: n.clone(), ty: t.clone(), table_oid: None, attnum: None }).collect());
+        r.columns = Some(cols.iter().map(|(n, t)| OutputColumn { name: n.clone(), ty: t.clone(), table_oid: None, attnum: None, collation: Default::default() }).collect());
         rows.truncate(1);
         r.rows = vec![match rows.pop() {
             Some(Datum::Record(v)) => v.vals.clone(),

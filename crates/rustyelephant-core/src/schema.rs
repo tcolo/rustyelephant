@@ -327,20 +327,22 @@ impl Found<'_> {
         let token = format!("\"{}\"", crate::pgtype::token(oid));
         let uses = |t: &crate::types::DataType| crate::pgtype::mentions(t, oid);
         let in_expr = |e: &Expr| e.to_sql().contains(&token);
+        // (or it is a collation)
+        let has = |c: &crate::catalog::Column| uses(&c.ty) || c.collation() == oid;
         let mut v = Vec::new();
         for t in cat.tables.values() {
             for c in &t.columns {
-                if uses(&c.ty) && crate::inherit::in_key(t, &c.name).is_some() {
+                if has(c) && crate::inherit::in_key(t, &c.name).is_some() {
                     v.push((t.oid, Object::Table(t.name.clone())));
-                } else if uses(&c.ty) {
+                } else if has(c) {
                     v.push((t.oid, Object::Column(t.name.clone(), c.name.clone())));
                 } else if c.default.as_ref().is_some_and(in_expr) {
                     v.push((t.oid, Object::Default(t.name.clone(), c.name.clone())));
                 }
             }
             // (what goes with a column that is in the list is not)
-            let own = |e: &Expr| in_expr(e) && !crate::ri::check_columns(t, e).iter().any(|n| t.columns.iter().any(|c| c.name == *n && uses(&c.ty)));
-            let goes = |i: &crate::catalog::Index| (0..t.columns.len()).any(|c| uses(&t.columns[c].ty) && i.uses(t, c));
+            let own = |e: &Expr| in_expr(e) && !crate::ri::check_columns(t, e).iter().any(|n| t.columns.iter().any(|c| c.name == *n && has(c)));
+            let goes = |i: &crate::catalog::Index| (0..t.columns.len()).any(|c| has(&t.columns[c]) && i.uses(t, c));
             v.extend(t.checks.iter().filter(|c| own(&c.expr)).map(|c| (t.oid, Object::Constraint(t.name.clone(), c.name.clone()))));
             v.extend(t.indexes.iter().filter(|i| i.exprs().any(in_expr) && !goes(i)).map(|i| (i.oid, Object::Index(t.name.clone(), i.name.clone()))));
         }
@@ -451,6 +453,25 @@ impl Found<'_> {
                 }
             }
             Object::Cast(_) | Object::OpMember(_) | Object::Statistics(_) | Object::Publication(_) | Object::Published(..) | Object::Wrapper(_) | Object::Server(_) | Object::Mapping(_) => {}
+            Object::TextSearch(TsClass::Collation, o) => {
+                v.extend(self.users_of_type(*o));
+                let is = |n: &str| crate::collate::oid_of(n) == *o;
+                for t in cat.tables.values() {
+                    if t.partition_by.as_ref().is_some_and(|p| p.keys.iter().any(|k| k.collation.as_deref().is_some_and(is))) {
+                        v.push((t.oid, Object::Table(t.name.clone())));
+                    }
+                    let of = |i: &&crate::catalog::Index| i.more.as_ref().is_some_and(|m| m.options.iter().any(|x| x.collation.as_deref().is_some_and(is))) && !i.exprs().any(|e| crate::pgtype::named_in(&e.to_sql()).contains(o)) && !(0..t.columns.len()).any(|c| t.columns[c].collation == *o && i.uses(t, c));
+                    v.extend(t.indexes.iter().filter(of).map(|i| (i.oid, Object::Index(t.name.clone(), i.name.clone()))));
+                }
+                for t in cat.types.list().into_iter().filter(|t| t.own()) {
+                    match &t.kind {
+                        crate::pgtype::Kind::Domain(d) if d.collation == *o => v.push((t.oid, Object::Type(t.oid))),
+                        crate::pgtype::Kind::Range(r) if r.collation == *o => v.push((t.oid, Object::Type(t.oid))),
+                        crate::pgtype::Kind::Composite(c) => v.extend(c.collations.iter().filter(|c| c.1 == *o).map(|c| (t.oid, Object::Attribute(t.oid, c.0.clone())))),
+                        _ => {}
+                    }
+                }
+            }
             Object::TextSearch(c, o) => v.extend(cat.tsearch.iter().filter(|x| x.needs().contains(&(*c, *o))).map(|x| (x.oid, Object::TextSearch(x.class(), x.oid)))),
             Object::Function(o) | Object::Operator(o) => {
                 let func = matches!(self.cat.functions.get(o), Some(_));
@@ -610,7 +631,12 @@ pub fn drop_objects(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo,
         notices.push(("NOTICE", cascade_notice(&extra.iter().map(|(o, _)| found.describe(o)).collect::<Vec<_>>())));
     }
     use crate::ast::{AlterAction, AlterTableStmt};
-    for (o, _) in &found.out {
+    // (an inherited column goes with its parent's; what is left of one that
+    // was there before, goes then)
+    let first_cat = db.catalog(txn, info)?;
+    let inherited = |o: &Object| matches!(o, Object::Column(t, c) if first_cat.tables.get(t).is_some_and(|t| t.columns.iter().any(|x| x.name == *c && x.inh.column.count > 0)));
+    let (late, early): (Vec<_>, Vec<_>) = found.out.iter().partition(|(o, _)| inherited(o));
+    for (o, _) in early.into_iter().chain(late) {
         if goes(o) && !matches!(o, Object::Table(_) | Object::Type(_) | Object::OpClass(_) | Object::OpMember(_)) {
             continue;
         }
@@ -670,7 +696,7 @@ pub fn drop_objects(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo,
                 crate::operatorcmds::remove(&db.storage, txn, &cat, info, *o)?;
                 continue;
             }
-            Object::Column(t, c) if cat.tables.contains_key(t) => table(t, AlterAction::DropColumn { name: c.clone(), if_exists, cascade }),
+            Object::Column(t, c) if cat.tables.get(t).is_some_and(|t| t.columns.iter().any(|x| x.name == *c)) => table(t, AlterAction::DropColumn { name: c.clone(), if_exists, cascade }),
             Object::Default(t, c) if cat.tables.contains_key(t) => table(t, AlterAction::SetDefault { column: c.clone(), default: None }),
             Object::Constraint(t, c) if cat.tables.contains_key(t) => table(t, AlterAction::DropConstraint { name: c.clone(), if_exists, cascade }),
             Object::Index(t, i) if cat.tables.get(t).is_some_and(|t| t.indexes.iter().any(|x| x.name == *i)) => Statement::DropIndex { names: vec![names::beside(t, i)], if_exists },

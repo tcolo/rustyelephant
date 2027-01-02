@@ -1233,7 +1233,7 @@ impl<'a> Exec<'a> {
     fn sql_rows(&mut self, x: &PExpr, broken: Option<(&mut Option<PgError>, bool)>) -> PgResult<Output> {
         let Parsed::Sql(stmt) = &x.parsed else {
             let (v, ty) = self.eval(x, None)?;
-            let col = OutputColumn { name: "?column?".into(), ty, table_oid: None, attnum: None };
+            let col = OutputColumn { name: "?column?".into(), ty, table_oid: None, attnum: None, collation: Default::default() };
             return Ok(Output { command: "", columns: Some(vec![col]), rows: vec![vec![v]], processed: Some(1), select: true, changes: false });
         };
         if let Statement::Select(s) = stmt
@@ -1454,7 +1454,7 @@ impl<'a> Exec<'a> {
                 let Some(v) = self.info.settings.get(&name.to_lowercase()) else {
                     return pg_err!(code::UNDEFINED_OBJECT, "unrecognized configuration parameter \"{name}\"");
                 };
-                let col = OutputColumn { name: name.clone(), ty: DataType::Text, table_oid: None, attnum: None };
+                let col = OutputColumn { name: name.clone(), ty: DataType::Text, table_oid: None, attnum: None, collation: Default::default() };
                 Ok(Output { command: "", columns: Some(vec![col]), rows: vec![vec![Datum::Text(v.clone())]], ..nothing })
             }
             Statement::Explain { options, stmt } => {

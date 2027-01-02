@@ -663,8 +663,9 @@ fn identity(exprs: &[BExpr], width: usize) -> bool {
 }
 
 /// show_sortorder_options()
-fn sort_options(desc: bool, nulls_first: bool) -> String {
-    match (desc, nulls_first) {
+fn sort_options(collation: crate::plan::SortCollation, desc: bool, nulls_first: bool) -> String {
+    let own = if collation.0 == 0 { String::new() } else { format!(" COLLATE {}", crate::collate::shown(collation.0)) };
+    own + match (desc, nulls_first) {
         (false, false) => "",
         (false, true) => " NULLS FIRST",
         (true, true) => " DESC",
@@ -1907,7 +1908,7 @@ impl Explainer<'_> {
     fn append_order(&mut self, a: &crate::plan::Append, ex: &mut Ex, out: &[Node], env: &Env) {
         ex.ordered = !a.order.is_empty();
         if a.merge {
-            let keys = a.order.iter().map(|k| (self.expr(&k.expr, out, env), sort_options(k.desc, k.nulls_first))).collect();
+            let keys = a.order.iter().map(|k| (self.expr(&k.expr, out, env), sort_options(k.collation, k.desc, k.nulls_first))).collect();
             ex.props.push(("Sort Key", Prop::Keys(keys)));
         }
     }
@@ -2527,7 +2528,7 @@ impl Explainer<'_> {
                 let there = c.partitioned && c.sname == "Append" && sets.is_empty();
                 let keys: Vec<Node> = group_keys.iter().map(|k| self.expr(k, &own, env)).map(|k| if there && !matches!(k, Node::Var { .. } | Node::Below(_)) { below(k) } else { k }).collect();
                 if !sort.is_empty() {
-                    let ks = sort.iter().map(|k| (below(self.expr(k.expr, &own, env)), sort_options(k.desc, k.nulls_first))).collect();
+                    let ks = sort.iter().map(|k| (below(self.expr(k.expr, &own, env)), sort_options(Default::default(), k.desc, k.nulls_first))).collect();
                     let output = c.output.iter().cloned().map(below).collect();
                     let rows = node_key(input);
                     c = Ex { children: vec![c], output, projects: false, derived: Some((rows, rows)), props: vec![("Sort Key", Prop::Keys(ks))], for_aggregates: true, ..Ex::new("Sort", p) };
@@ -2654,7 +2655,7 @@ impl Explainer<'_> {
                     let n = this.expr(&k.expr, &out, env);
                     if computed && !matches!(k.expr, BExpr::Column(_)) { below(n) } else { n }
                 };
-                let ks: Vec<(Node, String)> = keys.iter().map(|k| (one(self, k), sort_options(k.desc, k.nulls_first))).collect();
+                let ks: Vec<(Node, String)> = keys.iter().map(|k| (one(self, k), sort_options(k.collation, k.desc, k.nulls_first))).collect();
                 // (without their directions)
                 let first = ks[..*presorted].iter().map(|k| (k.0.clone(), String::new())).collect();
                 let mut ex = Ex { children: vec![c], projects: false, for_aggregates: computed, props: vec![("Sort Key", Prop::Keys(ks))], ..Ex::new(if *presorted > 0 { "Incremental Sort" } else { "Sort" }, p) };
@@ -2856,7 +2857,7 @@ impl Explainer<'_> {
             });
             let keys = |this: &mut Self, own: &[Node]| -> (Vec<(Node, String)>, Vec<(Node, String)>) {
                 let part = w.partition.iter().map(|e| (this.expr(e, own, env), String::new())).collect();
-                let ord = w.order.iter().map(|k| (this.expr(&k.expr, own, env), sort_options(k.desc, k.nulls_first))).collect();
+                let ord = w.order.iter().map(|k| (this.expr(&k.expr, own, env), sort_options(k.collation, k.desc, k.nulls_first))).collect();
                 (part, ord)
             };
             let sorted = !w.partition.is_empty() || !w.order.is_empty();

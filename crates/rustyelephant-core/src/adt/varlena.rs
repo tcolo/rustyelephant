@@ -19,6 +19,8 @@ pub enum TextOp {
     Overlay,
     Translate,
     StartsWith,
+    /// text_pattern_lt() and so on: by bytes, whatever the collation
+    Pattern { op: crate::plan::CmpOp, padded: bool },
     /// string_to_array(str, sep [, null_str]): not strict
     TextToArray,
     /// format(fmt, ...): not strict; `variadic` when called with VARIADIC
@@ -125,6 +127,10 @@ pub fn call(op: TextOp, a: &[Datum]) -> PgResult<Datum> {
                 }
             }
             t(out)
+        }
+        TextOp::Pattern { op, padded } => {
+            let o = text(&a[0]).trim_end_matches(|c| c == ' ' && padded).as_bytes().cmp(text(&a[1]).trim_end_matches(|c| c == ' ' && padded).as_bytes());
+            Ok(Datum::Bool(op.holds(o)))
         }
         TextOp::StartsWith => Ok(Datum::Bool(text(&a[0]).starts_with(&text(&a[1])))),
         TextOp::ToHex32 => t(format!("{:x}", a[0].as_i64().unwrap_or(0) as i32 as u32)),

@@ -99,11 +99,11 @@ pub(crate) fn check_identity(t: &Table, sets: &[(usize, SetTo)]) -> PgResult<()>
 }
 
 /// An InferenceElem: with the operator class (Some(None): the default one)
-/// and the collation, where given
+/// and the collation, where given (after it, the one that the expression has)
 struct Elem {
     expr: BExpr,
     opclass: Option<Option<String>>,
-    collation: Option<String>,
+    collation: Option<(u32, u32)>,
 }
 
 /// The clause after parse analysis, over the target's row and the one of
@@ -155,8 +155,9 @@ pub(crate) fn analyze(b: &mut Binder, rel: &TargetRel, c: &OnConflict, returning
                 }
                 b.set_expr_kind("index expressions");
                 let (x, ty) = b.bind_scalar(&e.expr)?;
+                let natural = crate::collate::last().of(&ty);
                 let opclass = e.opclass.as_ref().map(|o| crate::syscat::check_opclass(o, &ty).map_err(|er| errpos(er, None))).transpose()?;
-                out.push(Elem { expr: x, opclass, collation: e.collation.as_ref().map(|c| crate::names::bare(c).to_string()) });
+                out.push(Elem { expr: x, opclass, collation: e.collation.as_ref().map(|c| Ok::<_, PgError>((crate::collate::existing(c)?, natural))).transpose()? });
             }
             elems = Some(out);
         }
@@ -261,7 +262,7 @@ impl Arbiter<'_> {
                 let o = more.and_then(|m| m.options.get(k)).cloned().unwrap_or_default();
                 *key == e.expr
                     && e.opclass.as_ref().is_none_or(|c| family(c.as_deref()) == family(o.opclass.as_deref()))
-                    && e.collation.as_ref().is_none_or(|c| c == o.collation.as_deref().unwrap_or("default"))
+                    && e.collation.is_none_or(|(c, natural)| c == o.collation.as_deref().map_or(natural, crate::collate::oid_of))
             })
         };
         if !given.iter().filter(|e| e.opclass.is_some() || e.collation.is_some()).all(fits) {

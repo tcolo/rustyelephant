@@ -2793,6 +2793,11 @@ pub fn eval(e: &BExpr, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> PgRes
             }
             arith(*op, ty, &l, &r)
         }
+        BExpr::Collated { expr, ctype: crate::collate::Ctype::Unknown, what } => match eval(expr, row, ctx, outer)? {
+            Datum::Null => Ok(Datum::Null),
+            _ => Err(crate::collate::undetermined(what)),
+        },
+        BExpr::Collated { expr, ctype, .. } => crate::collate::with_ctype(*ctype, || eval(expr, row, ctx, outer)),
         BExpr::Neg { ty, expr } => {
             let v = eval(expr, row, ctx, outer)?;
             if v.is_null() {

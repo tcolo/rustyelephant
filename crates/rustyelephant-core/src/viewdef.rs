@@ -435,6 +435,7 @@ impl<'c> Analyzer<'c> {
     /// Analyze one SELECT. `names`: the result column names (the view's),
     /// which its own clauses do not know
     pub fn query(&mut self, s: &SelectStmt, names: Option<&[String]>) -> PgResult<DQuery> {
+        let _level = crate::collate::enter_list();
         let mut q = self.own_query(s)?;
         if let Some(n) = names {
             give_names(&mut q, n);
@@ -972,7 +973,7 @@ impl ParseState for Analyzer<'_> {
             .targets
             .iter()
             .zip(&q.types)
-            .map(|((_, name), t)| crate::plan::OutputColumn { name: name.clone(), ty: DataType::from_oid(*t).unwrap_or(DataType::Unknown), table_oid: None, attnum: None })
+            .map(|((_, name), t)| crate::plan::OutputColumn { name: name.clone(), ty: DataType::from_oid(*t).unwrap_or(DataType::Unknown), table_oid: None, attnum: None, collation: Default::default() })
             .collect();
         self.subs.push(q);
         Ok(sublink_marker(self.subs.len() - 1, columns))

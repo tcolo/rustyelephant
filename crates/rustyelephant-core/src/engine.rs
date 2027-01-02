@@ -235,7 +235,7 @@ impl Database {
         let mut types = crate::pgtype::load(&own, &mut report);
         self.mark_new_labels(txn, &own, &mut types)?;
         for (name, oid, _) in &relations {
-            types.add(crate::pgtype::of_relation(*oid, name, vec![]));
+            types.add(crate::pgtype::of_relation(*oid, name, vec![], vec![]));
         }
         crate::pgtype::enter(Arc::new(types.clone()));
         // functions first: other definitions call them
@@ -545,7 +545,7 @@ impl Database {
             let y = match known.get(&v.oid) {
                 Some((RowTypeOf::View(x), y)) if Arc::ptr_eq(x, v) => y.clone(),
                 _ => {
-                    let y = Arc::new(crate::pgtype::of_relation(v.oid, &v.name, v.columns.clone()));
+                    let y = Arc::new(crate::pgtype::of_relation(v.oid, &v.name, v.columns.clone(), v.collations.clone()));
                     known.insert(v.oid, (RowTypeOf::View(v.clone()), y.clone()));
                     y
                 }
@@ -1316,6 +1316,23 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
             crate::schema::drop_objects(db, txn, cat, info, &roots, *cascade, ri, &mut r.notices)?;
             return Ok(r);
         }
+        // (those that are not there are skipped, with IF EXISTS)
+        if let Statement::DropTable { names, if_exists: true, cascade, foreign } = stmt
+            && names.iter().any(|n| !cat.relation_exists(n) && !cat.broken.contains_key(n))
+            && names.iter().all(|n| cat.tables.contains_key(n) && !cat.is_matview(n) || !cat.relation_exists(n) && !cat.broken.contains_key(n) && !cat.composite_named(n))
+        {
+            let (a, b): (Vec<String>, Vec<String>) = names.iter().cloned().partition(|n| cat.relation_exists(n));
+            let skipped: Vec<_> = b.iter().map(|n| ("NOTICE", skipping(cat, if *foreign { "foreign table" } else { "table" }, n))).collect();
+            if a.is_empty() {
+                let mut r = ExecResult::command(if *foreign { "DROP FOREIGN TABLE" } else { "DROP TABLE" });
+                r.notices = skipped;
+                return Ok(r);
+            }
+            let rest = Statement::DropTable { names: a, if_exists: true, cascade: *cascade, foreign: *foreign };
+            let mut r = utility_inside(db, txn, cat, info, &rest, params, param_types, ri).expect("it is a command")?;
+            r.notices.splice(0..0, skipped);
+            return Ok(r);
+        }
         if let Statement::DropTable { names, cascade, .. } | Statement::DropView { names, cascade, .. } = stmt
             && !names.iter().any(|n| cat.is_matview(n))
             && (crate::schema::row_types_used(cat, info, names) || matches!(stmt, Statement::DropTable { .. }) && names.iter().filter_map(|n| cat.tables.get(n)).any(|t| cat.children_of(t.oid).any(|c| !names.contains(&c.name))) && names.iter().all(|n| cat.tables.contains_key(n)))
@@ -1351,6 +1368,8 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
             Statement::Comment { on: crate::ast::CommentOn::Cast(s, t), text } => crate::castcmds::comment(storage, txn, cat, info, s, t, text.clone().filter(|t| !t.is_empty())),
             Statement::CreateOperator { name, defs } => crate::operatorcmds::create(storage, txn, cat, info, name, defs),
             Statement::CreateTsObject { class, name, defs } => crate::tsearch::commands::create(storage, txn, cat, info, *class, name, defs),
+            Statement::CreateCollation { name, defs, locs, if_not_exists } => crate::tsearch::commands::create_collation(storage, txn, cat, info, name, defs, locs, *if_not_exists),
+            Statement::RefreshCollation { name } => crate::tsearch::commands::refresh_collation(storage, txn, cat, info, name),
             Statement::AlterTsDictionary { name, defs } => crate::tsearch::commands::alter_dictionary(storage, txn, cat, info, name, defs),
             Statement::AlterTsConfig(c) => crate::tsearch::commands::alter_config(storage, txn, cat, info, c),
             Statement::AlterTsObject { class, name, action } => crate::tsearch::commands::alter(storage, txn, cat, info, *class, name, action),
@@ -1418,6 +1437,13 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
                     defs.push((cname, ty));
                 }
                 let mut c = table_of_columns(name, &defs)?;
+                for (x, own) in c.columns.iter_mut().zip(crate::collate::of_query(&q.columns, columns)?) {
+                    x.collate = own;
+                }
+                // (its text does not have the collations)
+                if c.columns.iter().any(|x| x.collate.is_some()) {
+                    c.source.clear();
+                }
                 c.on_commit = *on_commit;
                 c.options = options.clone();
                 create_table(storage, txn, cat, info, &c)?;
@@ -1502,6 +1528,7 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
             Statement::CreateSequence { name, if_not_exists, options, .. } => crate::sequence::create_sequence(storage, txn, cat, name, *if_not_exists, options),
             Statement::AlterSequence { name, if_exists, action } => crate::sequence::alter_sequence(storage, txn, cat, info, name, *if_exists, action),
             Statement::DropSequence { names, if_exists, cascade } => crate::sequence::drop_sequences(storage, txn, cat, names, *if_exists, *cascade),
+            Statement::AlterTable(a) if !cat.tables.contains_key(&a.table) && cat.index_owner(&a.table).is_some() => alter_index_as_table(storage, txn, cat, info, a),
             Statement::AlterTable(a) => {
                 crate::matview::check_alter(cat, a)?;
                 let queries = crate::colrefs::before(cat, info, stmt);
@@ -1517,7 +1544,7 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
                 }
                 Ok(r)
             }
-            Statement::AlterIndexOptions { name, if_exists, options, reset } => alter_index_options(storage, txn, cat, name, *if_exists, options, *reset),
+            Statement::AlterIndexOptions { name, if_exists, actions } => alter_index_options(storage, txn, cat, name, *if_exists, actions),
             Statement::AlterIndexRename { name, to, if_exists } => alter_index_rename(storage, txn, cat, info, name, to, *if_exists),
             Statement::DropIndex { names, if_exists } => {
                 let mut notices = vec![];
@@ -1562,6 +1589,9 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
                         if *if_exists {
                             notices.push(("NOTICE", skipping(cat, if *foreign { "foreign table" } else { "table" }, n)));
                             continue;
+                        }
+                        if cat.composite_named(n) {
+                            return Err(PgError::new(code::WRONG_OBJECT_TYPE, format!("\"{}\" is not a table", names::bare(n))).with_hint("Use DROP TYPE to remove a type."));
                         }
                         return pg_err!(code::UNDEFINED_TABLE, "{}table \"{n}\" does not exist", if *foreign { "foreign " } else { "" });
                     }
@@ -1707,6 +1737,11 @@ fn table_of_columns(name: &str, columns: &[(String, DataType)]) -> PgResult<Crea
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn create_matview_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, name: &str, columns: &[(String, DataType)], options: &[crate::reloptions::RelOption], query: crate::ast::CreateViewStmt) -> PgResult<()> {
     let mut c = table_of_columns(name, columns)?;
+    let names: Vec<String> = columns.iter().map(|x| x.0.clone()).collect();
+    let q = Binder::plain(cat, info).bind_select(&query.query)?;
+    for (x, own) in c.columns.iter_mut().zip(crate::collate::of_query(&q.columns, &names)?) {
+        x.collate = own;
+    }
     c.options = options.to_vec();
     c.matview = Some(Box::new((query.query, query.query_sql, false)));
     // (the text of the statement does not have the query)
@@ -1862,6 +1897,8 @@ pub(crate) fn defines(stmt: &Statement) -> bool {
             | Statement::Cluster(_)
             | Statement::DropCast { .. }
             | Statement::CreateTsObject { .. }
+            | Statement::CreateCollation { .. }
+            | Statement::RefreshCollation { .. }
             | Statement::AlterTsDictionary { .. }
             | Statement::AlterTsConfig(_)
             | Statement::AlterTsObject { .. }
@@ -2103,7 +2140,10 @@ pub(crate) fn writes(s: &Statement) -> Option<&'static str> {
             TsClass::Dictionary => "CREATE TEXT SEARCH DICTIONARY",
             TsClass::Template => "CREATE TEXT SEARCH TEMPLATE",
             TsClass::Config => "CREATE TEXT SEARCH CONFIGURATION",
+            TsClass::Collation => "CREATE COLLATION",
         },
+        Statement::CreateCollation { .. } => "CREATE COLLATION",
+        Statement::RefreshCollation { .. } => "ALTER COLLATION",
         Statement::AlterTsDictionary { .. } => "ALTER TEXT SEARCH DICTIONARY",
         Statement::AlterTsConfig(_) => "ALTER TEXT SEARCH CONFIGURATION",
         Statement::AlterTsObject { class, .. } => match class {
@@ -2111,12 +2151,14 @@ pub(crate) fn writes(s: &Statement) -> Option<&'static str> {
             TsClass::Dictionary => "ALTER TEXT SEARCH DICTIONARY",
             TsClass::Template => "ALTER TEXT SEARCH TEMPLATE",
             TsClass::Config => "ALTER TEXT SEARCH CONFIGURATION",
+            TsClass::Collation => "ALTER COLLATION",
         },
         Statement::DropTsObject { class, .. } => match class {
             TsClass::Parser => "DROP TEXT SEARCH PARSER",
             TsClass::Dictionary => "DROP TEXT SEARCH DICTIONARY",
             TsClass::Template => "DROP TEXT SEARCH TEMPLATE",
             TsClass::Config => "DROP TEXT SEARCH CONFIGURATION",
+            TsClass::Collation => "DROP COLLATION",
         },
         Statement::AlterOperator { .. } => "ALTER OPERATOR",
         Statement::DropOperator { .. } => "DROP OPERATOR",
@@ -3580,11 +3622,11 @@ impl Session {
                 Statement::Select(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) => describe_statement(&mut b, &stmt)?,
                 Statement::Call(e) => {
                     let (call, _) = b.bind_call(e)?;
-                    call.columns.as_ref().map(|c| c.iter().map(|(n, t)| OutputColumn { name: n.clone(), ty: t.clone(), table_oid: None, attnum: None }).collect())
+                    call.columns.as_ref().map(|c| c.iter().map(|(n, t)| OutputColumn { name: n.clone(), ty: t.clone(), table_oid: None, attnum: None, collation: Default::default() }).collect())
                 }
                 Statement::Explain { options, .. } => Some(explain_columns(crate::explain::options(options)?.format)),
-                Statement::Show { name } if name.eq_ignore_ascii_case("all") => Some(["name", "setting", "description"].map(|n| OutputColumn { name: n.into(), ty: DataType::Text, table_oid: None, attnum: None }).to_vec()),
-                Statement::Show { name } => Some(vec![OutputColumn { name: crate::guc::find(name).map_or_else(|| name.clone(), |g| g.name.to_string()), ty: DataType::Text, table_oid: None, attnum: None }]),
+                Statement::Show { name } if name.eq_ignore_ascii_case("all") => Some(["name", "setting", "description"].map(|n| OutputColumn { name: n.into(), ty: DataType::Text, table_oid: None, attnum: None, collation: Default::default() }).to_vec()),
+                Statement::Show { name } => Some(vec![OutputColumn { name: crate::guc::find(name).map_or_else(|| name.clone(), |g| g.name.to_string()), ty: DataType::Text, table_oid: None, attnum: None, collation: Default::default() }]),
                 _ => None,
             };
             // SendRowDescriptionMessage(): a domain is its base type
@@ -4966,7 +5008,7 @@ impl Session {
             Statement::Show { name } => {
                 let key = name.to_lowercase();
                 if key == "all" {
-                    let columns = ["name", "setting", "description"].map(|n| OutputColumn { name: n.into(), ty: DataType::Text, table_oid: None, attnum: None });
+                    let columns = ["name", "setting", "description"].map(|n| OutputColumn { name: n.into(), ty: DataType::Text, table_oid: None, attnum: None, collation: Default::default() });
                     return Ok(ExecResult { columns: Some(columns.to_vec()), rows: crate::guc::show_all(&cat.sec, &info), ..ExecResult::command("SHOW") });
                 }
                 let guc = crate::guc::find(&key);
@@ -4979,7 +5021,7 @@ impl Session {
                 // SHOW labels the column with the parameter's canonical name
                 let label = guc.map_or(key.as_str(), |g| g.name);
                 Ok(ExecResult {
-                    columns: Some(vec![OutputColumn { name: label.to_string(), ty: DataType::Text, table_oid: None, attnum: None }]),
+                    columns: Some(vec![OutputColumn { name: label.to_string(), ty: DataType::Text, table_oid: None, attnum: None, collation: Default::default() }]),
                     rows: vec![vec![Datum::Text(v)]],
                     tag: "SHOW".into(),
                     notices: vec![],
@@ -5243,6 +5285,7 @@ fn build_table(c: &CreateTableStmt, oid: u32, info: &SessionInfo, validate: bool
             name: t.name.clone(),
             oid,
             columns: t.columns.iter().map(|c| (c.name.clone(), c.ty.clone())).collect(),
+            collations: t.columns.iter().map(|c| c.collation).collect(),
             query: m.0.clone(),
             query_sql: m.1.clone(),
             check_option: None,
@@ -5386,7 +5429,8 @@ fn column_from_def(cd: &crate::ast::ColumnDef, ty: DataType, table: &str, valida
         storage: cd.storage.as_ref().map(|s| crate::catalog::storage_of(&ty, s)).transpose()?,
         compression: cd.compression.as_ref().map(|c| crate::catalog::compression_of(&ty, c)).transpose()?.flatten(),
     };
-    Ok(Column { large, tuning: cd.tuning.clone(), name: cd.name.clone(), ty, not_null: cd.not_null, default, generated: cd.generated, serial: cd.serial, identity, seq, not_null_name: cd.not_null_name.clone(), inh: crate::catalog::ColInherit { column: cd.inherited, not_null: cd.not_null_inherited, no_inherit: cd.not_null_no_inherit, not_valid: cd.not_null_not_valid, identity: false } })
+    let collation = crate::collate::of_column(&ty, cd.collate.as_ref())?;
+    Ok(Column { collation, large, tuning: cd.tuning.clone(), name: cd.name.clone(), ty, not_null: cd.not_null, default, generated: cd.generated, serial: cd.serial, identity, seq, not_null_name: cd.not_null_name.clone(), inh: crate::catalog::ColInherit { column: cd.inherited, not_null: cd.not_null_inherited, no_inherit: cd.not_null_no_inherit, not_valid: cd.not_null_not_valid, identity: false } })
 }
 
 /// A default as stored: nextval() names its sequence without a schema,
@@ -6198,7 +6242,7 @@ fn plan_statement(b: &mut Binder, cat: &Catalog, info: &SessionInfo, stmt: &Stat
 /// ExplainResultDesc()
 fn explain_columns(f: crate::explain::Format) -> Vec<OutputColumn> {
     let ty = if f == crate::explain::Format::Json { DataType::Json } else { DataType::Text };
-    vec![OutputColumn { name: "QUERY PLAN".into(), ty, table_oid: None, attnum: None }]
+    vec![OutputColumn { name: "QUERY PLAN".into(), ty, table_oid: None, attnum: None, collation: Default::default() }]
 }
 
 fn explain_result(lines: Vec<String>, f: crate::explain::Format) -> ExecResult {
@@ -8595,6 +8639,8 @@ pub(crate) fn table_sql(t: &Table) -> String {
             s.push_str(&format!(" TUNED {}", crate::sequence::quote_literal(&crate::pgtype::pack(&f))));
         }
         s.push_str(&inherited_sql(&c.inh.column));
+        // (the grammar has it with the constraints)
+        s.push_str(&crate::collate::clause(c.collation));
         if let Some(sq) = &c.seq {
             s.push_str(&format!(" OWNED SEQUENCE {}", quote_ident(&sq.name)));
             if let Some(o) = sq.oid {
@@ -8947,7 +8993,88 @@ pub(crate) fn existing_index(cat: &Catalog, t: &Table, tc: &TableConstraint) -> 
 }
 
 /// ALTER INDEX ... SET and RESET
-fn alter_index_options(storage: &Storage, txn: &Txn, cat: &Catalog, name: &str, if_exists: bool, options: &[crate::reloptions::RelOption], reset: bool) -> PgResult<ExecResult> {
+/// ATExecSetStatistics(): the number given
+fn statistics_target(target: Option<i64>, notices: &mut Vec<(&'static str, String)>) -> PgResult<Option<i16>> {
+    Ok(match target.filter(|n| *n != -1) {
+        Some(n) if n < 0 => return pg_err!(code::INVALID_PARAMETER_VALUE, "statistics target {n} is too low"),
+        Some(n) if n > 10000 => {
+            notices.push(("WARNING", "lowering statistics target to 10000".into()));
+            Some(10000)
+        }
+        n => n.map(|n| n as i16),
+    })
+}
+
+/// alter_table_type_to_string()
+pub(crate) fn alter_action_name(a: &AlterAction) -> Option<&'static str> {
+    Some(match a {
+        AlterAction::AddColumn { .. } => "ADD COLUMN",
+        AlterAction::DropColumn { .. } => "DROP COLUMN",
+        AlterAction::AlterType { .. } => "ALTER COLUMN ... SET DATA TYPE",
+        AlterAction::AddConstraint(_) => "ADD CONSTRAINT",
+        AlterAction::DropConstraint { .. } => "DROP CONSTRAINT",
+        AlterAction::SetDefault { .. } => "ALTER COLUMN ... SET DEFAULT",
+        AlterAction::SetNotNull { not_null: true, .. } => "ALTER COLUMN ... SET NOT NULL",
+        AlterAction::SetNotNull { .. } => "ALTER COLUMN ... DROP NOT NULL",
+        AlterAction::AttachPartition { .. } => "ATTACH PARTITION",
+        AlterAction::DetachPartition { .. } => "DETACH PARTITION",
+        AlterAction::Inherit { on, .. } => if *on { "INHERIT" } else { "NO INHERIT" },
+        _ => return None,
+    })
+}
+
+/// ALTER TABLE with the name of an index
+fn alter_index_as_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, a: &AlterTableStmt) -> PgResult<ExecResult> {
+    use crate::ast::AlterIndexAction as A;
+    if a.view || a.matview || a.foreign {
+        let what = if a.view { "view" } else if a.matview { "materialized view" } else { "foreign table" };
+        return pg_err!(code::WRONG_OBJECT_TYPE, "\"{}\" is not a {what}", names::bare(&a.table));
+    }
+    let mut actions = Vec::new();
+    let mut notices = Vec::new();
+    for x in &a.actions {
+        let what = match x {
+            AlterAction::RenameTable { to } => return alter_index_rename(storage, txn, cat, info, &a.table, to, a.if_exists).map(|mut r| {
+                r.tag = "ALTER TABLE".into();
+                r
+            }),
+            AlterAction::SetRelOptions { options, reset } => {
+                actions.push(A::Options { options: options.clone(), reset: *reset });
+                continue;
+            }
+            AlterAction::SetTablespace(n) => {
+                actions.push(A::Tablespace(n.clone()));
+                continue;
+            }
+            AlterAction::SetStatistics { column, target } => {
+                let column = column.strip_prefix('\u{1}').map_or(Err(column.clone()), |n| Ok(n.parse().unwrap_or(0)));
+                actions.push(A::Statistics { column, target: *target });
+                continue;
+            }
+            AlterAction::OwnerTo { role } => {
+                if crate::roles::role_oid(cat, info, role)? == cat.sec.owner(crate::acl::CLASS_REL, cat.index_owner(&a.table).map_or(0, |t| t.oid)) {
+                    continue;
+                }
+                let hint = "Change the ownership of the index's table instead.";
+                notices.push(("WARNING", format!("cannot change owner of index \"{}\"\u{1}\u{1}{hint}", names::bare(&a.table))));
+                continue;
+            }
+            AlterAction::SetSchema { .. } => return Err(PgError::new(code::WRONG_OBJECT_TYPE, format!("cannot change schema of index \"{}\"", names::bare(&a.table))).with_hint("Change the schema of the table instead.")),
+            x => match alter_action_name(x) {
+                Some(w) => w,
+                None => return pg_err!(code::WRONG_OBJECT_TYPE, "\"{}\" is not a table", names::bare(&a.table)),
+            },
+        };
+        return Err(PgError::new(code::WRONG_OBJECT_TYPE, format!("ALTER action {what} cannot be performed on relation \"{}\"", names::bare(&a.table))).with_detail("This operation is not supported for indexes."));
+    }
+    let mut r = alter_index_options(storage, txn, cat, &a.table, a.if_exists, &actions)?;
+    r.tag = "ALTER TABLE".into();
+    r.notices.splice(0..0, notices);
+    Ok(r)
+}
+
+fn alter_index_options(storage: &Storage, txn: &Txn, cat: &Catalog, name: &str, if_exists: bool, actions: &[crate::ast::AlterIndexAction]) -> PgResult<ExecResult> {
+    use crate::ast::AlterIndexAction as A;
     let Some(t) = cat.index_owner(name) else {
         if cat.relation_exists(name) {
             return pg_err!(code::WRONG_OBJECT_TYPE, "\"{}\" is not an index", names::bare(name));
@@ -8961,13 +9088,44 @@ fn alter_index_options(storage: &Storage, txn: &Txn, cat: &Catalog, name: &str, 
     storage.mark_ddl(txn, t.oid)?;
     let mut t = t.clone();
     let partitioned = t.partitioned();
-    let change = |more: &mut Option<Arc<crate::catalog::IndexMore>>, method: u32| -> PgResult<()> {
+    let mut result = ExecResult::command("ALTER INDEX");
+    let index = crate::syscat::table_indexes(&t).into_iter().find(|i| i.name == bare).expect("the table has it");
+    let keys = index.columns.len();
+    let titles = indexing::column_names(&t, &index.all(), index.more.as_deref());
+    let mut change = |more: &mut Option<Arc<crate::catalog::IndexMore>>, method: u32| -> PgResult<()> {
         let mut m = more.as_deref().cloned().unwrap_or_default();
-        m.with = crate::reloptions::changed(&m.with, options, reset)?;
-        if partitioned {
-            return Err(PgError::new(code::WRONG_OBJECT_TYPE, format!("ALTER action {} cannot be performed on relation \"{bare}\"", if reset { "RESET" } else { "SET" })).with_detail("This operation is not supported for partitioned indexes."));
+        for action in actions {
+        match action {
+            A::Options { options, reset } => {
+                m.with = crate::reloptions::changed(&m.with, options, *reset)?;
+                if partitioned {
+                    return Err(PgError::new(code::WRONG_OBJECT_TYPE, format!("ALTER action {} cannot be performed on relation \"{bare}\"", if *reset { "RESET" } else { "SET" })).with_detail("This operation is not supported for partitioned indexes."));
+                }
+                crate::reloptions::check_index_options(method, &m.with)?;
+            }
+            A::Statistics { column, target } => {
+                let target = statistics_target(*target, &mut result.notices)?;
+                let (k, shown) = match column {
+                    Ok(n) => (*n as usize - 1, format!("number {n}")),
+                    Err(n) => (titles.iter().position(|t| t == n).unwrap_or(usize::MAX), format!("\"{n}\"")),
+                };
+                let Some(title) = titles.get(k) else { return pg_err!(code::UNDEFINED_COLUMN, "column {shown} of relation \"{bare}\" does not exist") };
+                if k >= keys {
+                    return pg_err!(code::FEATURE_NOT_SUPPORTED, "cannot alter statistics on included column \"{title}\" of index \"{bare}\"");
+                }
+                if index.columns[k] != EXPR {
+                    return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("cannot alter statistics on non-expression column \"{title}\" of index \"{bare}\"")).with_hint("Alter statistics on table column instead."));
+                }
+                m.options.resize(m.options.len().max(keys), Default::default());
+                m.options[k].target = target;
+            }
+            A::Tablespace(n) => match n.as_str() {
+                "pg_default" => {}
+                "pg_global" => return pg_err!(code::INVALID_PARAMETER_VALUE, "only shared relations can be placed in pg_global tablespace"),
+                _ => return pg_err!(code::UNDEFINED_OBJECT, "tablespace \"{n}\" does not exist"),
+            },
         }
-        crate::reloptions::check_index_options(method, &m.with)?;
+        }
         *more = m.settled();
         Ok(())
     };
@@ -8979,7 +9137,7 @@ fn alter_index_options(storage: &Storage, txn: &Txn, cat: &Catalog, name: &str, 
         change(&mut t.indexes[k].more, method)?;
         write_index_def(storage, txn, &t, &t.indexes[k])?;
     }
-    Ok(ExecResult::command("ALTER INDEX"))
+    Ok(result)
 }
 
 fn constraint_cols(t: &Table, names: &[String]) -> PgResult<Vec<usize>> {
@@ -9046,6 +9204,9 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
         }
         if a.if_exists {
             return Ok(ExecResult::command("ALTER TABLE").with_notice(format!("relation \"{}\" does not exist, skipping", a.table)));
+        }
+        if crate::syscat::lookup(&a.table).is_some_and(|d| d.schema == "pg_catalog") {
+            return pg_err!(code::INSUFFICIENT_PRIVILEGE, "permission denied: \"{}\" is a system catalog", names::bare(&a.table));
         }
         return Err(cat.missing(&a.table));
     };
@@ -9556,7 +9717,7 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                     t.indexes.retain(|x| !(x.constraint && x.name == u.name));
                 }
             }
-            AlterAction::AlterType { column, type_name, using, loc } => {
+            AlterAction::AlterType { column, type_name, collate, using, loc } => {
                 let i = col_of(&t, column)?;
                 if let Some(v) = crate::views::views_using_column(cat, info, &old.name, column).first() {
                     return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "cannot alter type of a column used by a view or rule")
@@ -9651,6 +9812,7 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                 if using.as_ref().is_some_and(|u| !matches!(u, Expr::ColumnRef(..))) || crate::event_trigger::needs_rewrite(&t.columns[i].ty, &to, info) {
                     reason |= 4;
                 }
+                t.columns[i].collation = crate::collate::of_column(&to, collate.as_ref())?;
                 t.columns[i].ty = to;
                 t.columns[i].large = Default::default();
                 src[i] = ColSrc::Expr(e);
@@ -9661,6 +9823,15 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                     if let Some(s) = &mut t.columns[i].seq {
                         let (mut last, mut called) = (s.params.start, false);
                         crate::sequence::init_params(&[], true, false, Some(&ty), &mut s.params, &mut last, &mut called)?;
+                    }
+                }
+                // (the indexes on it are made again, without their targets)
+                for k in 0..t.indexes.len() {
+                    if t.indexes[k].uses(&t, i)
+                        && let Some(m) = &mut t.indexes[k].more
+                        && m.options.iter().any(|o| o.target.is_some())
+                    {
+                        Arc::make_mut(m).options.iter_mut().for_each(|o| o.target = None);
                     }
                 }
                 rewrite = true;
@@ -9701,22 +9872,15 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                 t.columns[i].large.storage = Some(crate::catalog::storage_of(ty, storage)?).filter(|c| crate::syscat::type_storage(ty) != c.to_string());
             }
             AlterAction::SetStatistics { column, target } => {
-                // ATExecSetStatistics()
-                let mut target = target.filter(|n| *n != -1);
-                if let Some(n) = target {
-                    if n < 0 {
-                        return pg_err!(code::INVALID_PARAMETER_VALUE, "statistics target {n} is too low");
-                    }
-                    if n > 10000 {
-                        notices.push(("WARNING", "lowering statistics target to 10000".into()));
-                        target = Some(10000);
-                    }
+                if column.starts_with('\u{1}') {
+                    return pg_err!(code::FEATURE_NOT_SUPPORTED, "cannot refer to non-index column by number");
                 }
+                let target = statistics_target(*target, &mut notices)?;
                 let i = col_or_system(&t, column)?;
                 if t.columns[i].generated == Some(crate::generated::VIRTUAL) {
                     return pg_err!(code::FEATURE_NOT_SUPPORTED, "cannot alter statistics on virtual generated column \"{column}\"");
                 }
-                t.columns[i].tuning.target = target.map(|n| n as i16);
+                t.columns[i].tuning.target = target;
             }
             AlterAction::SetColumnOptions { column, options, reset } => {
                 // ATExecSetOptions()
@@ -10232,6 +10396,13 @@ fn quote_ident_min(s: &str) -> String {
 
 fn alter_index_rename(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, name: &str, to: &str, if_exists: bool) -> PgResult<ExecResult> {
     let Some(t) = cat.index_owner(name) else {
+        // (RenameRelation(): another relation may have the name, too)
+        if cat.relation_exists(name) {
+            let a = AlterTableStmt { view: false, foreign: false, matview: false, only: false, table: name.into(), if_exists, actions: vec![AlterAction::RenameTable { to: to.into() }] };
+            let mut r = alter_table(storage, txn, cat, info, &a)?;
+            r.tag = "ALTER INDEX".into();
+            return Ok(r);
+        }
         if if_exists {
             return Ok(ExecResult::command("ALTER INDEX").with_notice(format!("relation \"{name}\" does not exist, skipping")));
         }

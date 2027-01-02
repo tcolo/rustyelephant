@@ -770,7 +770,7 @@ impl<'a> Planner<'a> {
             step.quals.extend(asked.iter().map(|q| q.map_columns(&|i| step.map.as_ref().map_or(i, |m| m[i]))));
         }
         let plan = Plan::Append(Box::new(Append { parts, rel: source.rel.clone(), tag: source.tag, steps, removed: 0, joined: None, order: vec![], merge: false, within: false, arms: source.arms, parallel: 0, alone: 0, places: vec![] }));
-        let columns = (l.offset..l.offset + l.width).map(|c| crate::plan::OutputColumn { name: String::new(), ty: self.types[c].clone(), table_oid: None, attnum: None }).collect();
+        let columns = (l.offset..l.offset + l.width).map(|c| crate::plan::OutputColumn { name: String::new(), ty: self.types[c].clone(), table_oid: None, attnum: None, collation: Default::default() }).collect();
         (crate::plan::Query { plan, columns }, s.parts.iter().map(|p| p.1.loops).collect())
     }
 
@@ -1192,7 +1192,7 @@ impl<'a> Planner<'a> {
         let key = |k: &Key| {
             let there = || self.classes[k.class].members.iter().filter(|m| m.1 != 0 && within(m.1, rels) && row_columns(&m.0).into_iter().all(|c| place(c).is_some()));
             let e = there().find(|m| row_columns(&m.0).into_iter().all(given)).or_else(|| there().next()).expect("a member there");
-            SortKey { expr: e.0.map_columns(&|c| place(c).expect("tested")), desc: k.desc, nulls_first: k.nulls_first }
+            SortKey { expr: e.0.map_columns(&|c| place(c).expect("tested")), desc: k.desc, nulls_first: k.nulls_first, collation: Default::default() }
         };
         keys.iter().map(key).collect()
     }

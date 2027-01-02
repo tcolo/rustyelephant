@@ -61,6 +61,10 @@ pub trait ParseState {
     }
     /// transformParamRef(): $n (1-based)
     fn param_ref(&mut self, n: usize) -> PgResult<Node>;
+    /// The collation of a column: what its table or subquery has for it
+    fn var_collation(&self, _n: &Node) -> Option<u32> {
+        None
+    }
     /// variable_coerce_param_hook(): an unknown parameter takes the type it
     /// is first coerced to; the node that replaces it
     fn coerce_param(&mut self, index: usize, target: &DataType) -> PgResult<Node>;
@@ -178,9 +182,13 @@ impl ParseState for DefaultState {
 struct CheckState<'c> {
     table: &'c str,
     cols: &'c [(String, DataType)],
+    collations: &'c [u32],
 }
 
 impl ParseState for CheckState<'_> {
+    fn var_collation(&self, n: &Node) -> Option<u32> {
+        if let Node::Var { index, .. } = n { self.collations.get(*index).copied() } else { None }
+    }
     fn grouping(&mut self, _args: &[Expr], loc: Option<usize>) -> PgResult<Node> {
         Err(crate::analyze::errpos(PgError::new(code::GROUPING_ERROR, "grouping operations are not allowed in check constraints"), loc))
     }
@@ -223,17 +231,37 @@ impl ParseState for CheckState<'_> {
 
 /// The analyzed tree of a CHECK constraint (as conbin holds it)
 pub fn cook_check(e: &Expr, table: &str, cols: &[(String, DataType)]) -> PgResult<Node> {
-    let mut st = CheckState { table, cols };
+    let mut st = CheckState { table, cols, collations: &[] };
     let mut tx = Transformer { ps: &mut st };
     let n = tx.transform_expr(e)?;
     tx.coerce_to_boolean(n, "CHECK", None)
 }
 
+/// exprCollation() of an expression over a table's columns
+pub fn collation_of(e: &Expr, t: &crate::catalog::Table) -> u32 {
+    let cols: Vec<(String, DataType)> = t.columns.iter().map(|c| (c.name.clone(), c.ty.clone())).collect();
+    let collations: Vec<u32> = t.columns.iter().map(|c| c.collation()).collect();
+    let mut st = CheckState { table: &t.name, cols: &cols, collations: &collations };
+    crate::collate::apart(|| {
+        let n = Transformer { ps: &mut st }.transform_expr(e).ok()?;
+        let state = crate::collate::last();
+        Some(if state.strength == crate::collate::Strength::None { type_collation(expr_type(&n)) } else if state.strength == crate::collate::Strength::Conflict { 0 } else { state.collation })
+    })
+    .unwrap_or(0)
+}
+
+fn type_collation(t: u32) -> u32 {
+    crate::collate::of_type(t)
+}
+
 /// An expression over a table's columns
 pub fn cook_value(e: &Expr, table: &str, cols: &[(String, DataType)]) -> PgResult<Node> {
-    let mut st = CheckState { table, cols };
+    let mut st = CheckState { table, cols, collations: &[] };
     Transformer { ps: &mut st }.transform_expr(e)
 }
+
+/// A field of a row: the node, where a literal is, and its collation
+type Item = (Node, Option<usize>, crate::collate::State);
 
 /// transformExpr() and the coercion builders, over a ParseState
 pub struct Transformer<'a> {
@@ -260,7 +288,7 @@ fn unsupported(what: &str) -> PgError {
 
 /// The expression of a generated column, coerced to its type
 pub fn cook_assigned(e: &Expr, table: &str, cols: &[(String, DataType)], to: &DataType) -> PgResult<Node> {
-    let mut st = CheckState { table, cols };
+    let mut st = CheckState { table, cols, collations: &[] };
     let mut tx = Transformer { ps: &mut st };
     let n = tx.transform_expr(e)?;
     let ty = expr_type(&n);
@@ -293,6 +321,57 @@ pub fn cook_default_in(e: &Expr, col: &DataType, visible: bool) -> PgResult<Node
             pgcat::format_type_be(ty)
         ),
     }
+}
+
+/// exprSetInputCollation(): where a function or an operator has another
+/// collation than the database's, and looks at it
+fn mark_collation(n: Node, state: &crate::collate::State) -> PgResult<Node> {
+    use crate::collate::{ctype, Ctype, Strength};
+    let conflict = state.strength == Strength::Conflict;
+    if let Node::FuncExpr { funcid: 3162, args, .. } = &n {
+        // pg_collation_for()
+        let t = args.first().map_or(0, expr_type);
+        if !type_is_collatable(t) && t != UNKNOWNOID {
+            return pg_err!(code::DATATYPE_MISMATCH, "collations are not supported by type {}", pgcat::format_type_be(t));
+        }
+        return Ok(Node::Collated { arg: Box::new(n), ctype: Ctype::default(), what: "pg_collation_for", collation: if conflict { 0 } else { state.collation } });
+    }
+    if !conflict && matches!(state.collation, 0 | crate::collate::DEFAULT) {
+        return Ok(n);
+    }
+    let operator = |o: u32| pgcat::oper_row(o).map_or(0, |r| r.code);
+    let (func, args) = match &n {
+        Node::FuncExpr { funcid, args, .. } => (*funcid, args),
+        Node::OpExpr { opno, args, .. } | Node::DistinctExpr { opno, args } | Node::NullIfExpr { opno, args, .. } | Node::ScalarArrayOpExpr { opno, args, .. } => (operator(*opno), args),
+        _ => return Ok(n),
+    };
+    let Some(what) = pgcat::proc_row(func).and_then(|p| crate::collate::needed_for(p.src)) else { return Ok(n) };
+    if conflict {
+        return Ok(Node::Collated { arg: Box::new(n), ctype: Ctype::Unknown, what, collation: 0 });
+    }
+    // (an ICU collation cannot be used for anything)
+    let c = ctype(state.collation)?;
+    // a regular expression without classes, which is the usual case
+    let plain = what == "regular expression" && !pgcat::proc_row(func).is_some_and(|p| p.src.contains("ic")) && matches!(args.get(1), Some(Node::Const { value: Datum::Text(p), .. }) if args.len() == 2 && p.is_ascii() && !p.contains("[:") && !p.contains("(?") && !p.contains("***") && !p.as_bytes().windows(2).any(|w| w[0] == b'\\' && w[1].is_ascii_alphabetic()));
+    if c == Ctype::default() || !crate::collate::by_letters(what) || plain {
+        return Ok(n);
+    }
+    // what is below it and has the database's has to say so
+    let mut first = true;
+    let n = n.map(&mut |x| {
+        if std::mem::take(&mut first) {
+            return None;
+        }
+        let func = match x {
+            Node::Collated { .. } => return Some(x.clone()),
+            Node::FuncExpr { funcid, .. } => *funcid,
+            Node::OpExpr { opno, .. } => operator(*opno),
+            _ => return None,
+        };
+        let what = pgcat::proc_row(func).and_then(|p| crate::collate::needed_for(p.src)).filter(|w| crate::collate::by_letters(w))?;
+        Some(Node::Collated { arg: Box::new(x.clone()), ctype: Ctype::default(), what, collation: crate::collate::DEFAULT })
+    });
+    Ok(Node::Collated { arg: Box::new(n), ctype: c, what, collation: state.collation })
 }
 
 fn type_is_collatable(t: u32) -> bool {
@@ -371,13 +450,43 @@ impl Transformer<'_> {
     pub fn transform_expr(&mut self, e: &Expr) -> PgResult<Node> {
         use crate::analyze::{errpos, is_input_error, own_location, sole_literal_child};
         crate::stack::check_stack_depth()?;
-        if let Some(r) = self.ps.before_transform(e) {
-            return r;
+        let level = crate::collate::enter();
+        let n = match self.ps.before_transform(e) {
+            Some(r) => r,
+            None => self.transform_expr_node(e).map_err(|err| {
+                let err = if is_input_error(&err) { errpos(err, sole_literal_child(e)) } else { err };
+                errpos(err, own_location(e))
+            }),
+        }?;
+        let below = level.state();
+        let own = self.collation_state(e, &n, below);
+        level.leave(own)?;
+        // (the comparisons that IN stands for)
+        match n {
+            Node::BoolExpr { op, args } if matches!(e, Expr::InList { .. }) => Ok(Node::BoolExpr { op, args: args.into_iter().map(|a| mark_collation(a, &below)).collect::<PgResult<_>>()? }),
+            n => mark_collation(n, &below),
         }
-        self.transform_expr_node(e).map_err(|err| {
-            let err = if is_input_error(&err) { errpos(err, sole_literal_child(e)) } else { err };
-            errpos(err, own_location(e))
-        })
+    }
+
+    /// Where the collation of this does not count for what it is in
+    fn transform_apart(&mut self, e: &Expr) -> PgResult<Node> {
+        crate::collate::apart(|| self.transform_expr(e))
+    }
+
+    /// assign_collations_walker()
+    fn collation_state(&self, e: &Expr, n: &Node, below: crate::collate::State) -> crate::collate::State {
+        use crate::collate::{of_type, State, Strength, DEFAULT};
+        let loc = e.location();
+        match (e, n) {
+            (Expr::Collate { loc, .. }, Node::CollateExpr { collation, .. }) => State { collation: crate::collate::oid_of(collation), strength: Strength::Explicit, loc: loc.get(), ..State::default() },
+            (Expr::ColumnRef(..), _) if below.strength == Strength::None => State::implicit(self.ps.var_collation(n).unwrap_or_else(|| of_type(expr_type(n))), loc),
+            (_, Node::FieldSelect { arg, name, ty, .. }) => State::implicit(crate::pgtype::attribute_collation(crate::pgtype::base_oid(expr_type(arg)), name, ty), loc),
+            (Expr::Field { .. }, _) => State::implicit(self.ps.var_collation(n).unwrap_or_else(|| of_type(expr_type(n))), loc),
+            (Expr::Row { .. }, _) => State::default(),
+            (_, Node::SubLink { kind: crate::plan::SubLinkKind::Scalar | crate::plan::SubLinkKind::Array, query, .. }) => query.columns.first().map_or(State::default(), |c| State::implicit(c.collation.of(&c.ty), loc)),
+            (_, Node::CoerceToDomain { ty, .. }) if !matches!(of_type(*ty), 0 | DEFAULT) => State::implicit(of_type(*ty), loc),
+            _ => crate::collate::of_node(below, expr_type(n), loc),
+        }
     }
 
     fn transform_expr_node(&mut self, e: &Expr) -> PgResult<Node> {
@@ -441,7 +550,7 @@ impl Transformer<'_> {
                     return pg_err!(code::SYNTAX_ERROR, "unequal number of entries in row expressions");
                 }
                 let mut args = Vec::new();
-                for ((a, _), (b, _)) in l.into_iter().zip(r) {
+                for ((a, ..), (b, ..)) in l.into_iter().zip(r) {
                     let Node::OpExpr { opno, ret, args: oa } = self.make_op("=", Some(a), b)? else { return Err(unsupported("IS DISTINCT FROM")) };
                     if ret != BOOLOID {
                         return pg_err!(code::DATATYPE_MISMATCH, "IS DISTINCT FROM requires = operator to yield boolean");
@@ -560,10 +669,12 @@ impl Transformer<'_> {
                     (true, true) => "NOT BETWEEN SYMMETRIC",
                 };
                 let mut pair = |lo: &Expr, hi: &Expr| -> PgResult<Node> {
-                    let (x, l) = (self.transform_expr(expr)?, self.transform_expr(lo)?);
-                    let a1 = self.make_op(o1, Some(x), l)?;
-                    let (x, h) = (self.transform_expr(expr)?, self.transform_expr(hi)?);
-                    let a2 = self.make_op(o2, Some(x), h)?;
+                    let mut one = |op: &str, y: &Expr| {
+                        let _level = crate::collate::enter();
+                        let (x, y) = (self.transform_expr(expr)?, self.transform_expr(y)?);
+                        self.make_op(op, Some(x), y)
+                    };
+                    let (a1, a2) = (one(o1, lo)?, one(o2, hi)?);
                     Ok(Node::BoolExpr { op: bop, args: vec![self.coerce_to_boolean(a1, ctx, None)?, self.coerce_to_boolean(a2, ctx, None)?] })
                 };
                 let first = pair(low, high)?;
@@ -626,14 +737,12 @@ impl Transformer<'_> {
             Expr::Collate { expr, collation, .. } => {
                 let arg = self.transform_expr(expr)?;
                 // transformCollateClause(): LookupCollation(), then the type check
-                if !matches!(collation.as_str(), "default" | "C" | "POSIX" | "ucs_basic") {
-                    return pg_err!(code::UNDEFINED_OBJECT, "collation \"{collation}\" for encoding \"UTF8\" does not exist");
-                }
+                let Some(collation) = crate::collate::lookup(collation)? else { return Err(crate::collate::no_collation(collation)) };
                 let t = expr_type(&arg);
                 if t != UNKNOWNOID && !type_is_collatable(t) {
                     return pg_err!(code::DATATYPE_MISMATCH, "collations are not supported by type {}", pgcat::format_type_be(t));
                 }
-                Ok(Node::CollateExpr { arg: Box::new(arg), collation: collation.clone() })
+                Ok(Node::CollateExpr { arg: Box::new(arg), collation })
             }
             _ => self.ps.fallback(e),
         }
@@ -729,7 +838,7 @@ impl Transformer<'_> {
                     return Err(crate::analyze::errpos(PgError::new(code::DATATYPE_MISMATCH, "jsonb subscript does not support slices"), e.location()));
                 }
                 let Some(index) = &sub.upper else { return pg_err!(code::DATATYPE_MISMATCH, "jsonb subscript does not support slices") };
-                let i = self.transform_expr(index)?;
+                let i = self.transform_apart(index)?;
                 let it = expr_type(&i);
                 let int = matches!(it, 21 | 23);
                 let (want, ctx) = if int { (INT4OID, CoercionContext::Assignment) } else { (pgcat::TEXTOID, CoercionContext::Implicit) };
@@ -754,7 +863,7 @@ impl Transformer<'_> {
         // array_subscript_transform(): with a slice among them, [n] is [1:n]
         let slice = subs.iter().any(|s| s.slice);
         let mut int = |e: &Expr| -> PgResult<Node> {
-            let i = self.transform_expr(e)?;
+            let i = self.transform_apart(e)?;
             let it = expr_type(&i);
             self.coerce_to_target_type(i, it, INT4OID, -1, CoercionContext::Assignment, CoercionForm::ImplicitCast)
                 .map_err(|x| if crate::analyze::is_input_error(&x) { crate::analyze::errpos(x, e.location()) } else { x })?
@@ -791,13 +900,14 @@ impl Transformer<'_> {
         let mut q = self.ps.subquery(query)?;
         let l = match left {
             Expr::Row { items, .. } => self.row_items(items)?,
-            e => vec![(self.transform_expr(e)?, if matches!(e, Expr::Literal(Literal::String(_), _)) { e.location() } else { None })],
+            e => vec![(self.transform_apart(e)?, if matches!(e, Expr::Literal(Literal::String(_), _)) { e.location() } else { None }, crate::collate::last())],
         };
         let (have, want) = (q.columns.len(), l.len());
         if have != want {
             return Err(errpos(PgError::new(code::SYNTAX_ERROR, format!("subquery has too {} columns", if have > want { "many" } else { "few" })), loc));
         }
-        let right = q.columns.iter().enumerate().map(|(index, c)| (Node::SubValue { index, ty: c.ty.clone() }, None)).collect();
+        let right: Vec<Item> = q.columns.iter().enumerate().map(|(index, c)| (Node::SubValue { index, ty: c.ty.clone() }, None, if c.collation.strength == crate::collate::Strength::Conflict { Default::default() } else { crate::collate::State::implicit(c.collation.of(&c.ty), None) })).collect();
+        let mixed = Self::row_collations(&l, &right)?;
         let test = self.row_comparison(op, l, right).map_err(|e| errpos(e, loc))?;
         // subplan_is_hashable(), testexpr_is_hashable(): columns that are
         // equal to values of their own type can be looked up
@@ -808,13 +918,17 @@ impl Transformer<'_> {
             };
             let mut keys = Vec::new();
             let mut types = Vec::new();
-            for (o, c) in ops.iter().zip(&q.columns) {
+            for ((o, c), mixed) in ops.iter().zip(&q.columns).zip(mixed) {
+                let o = if let Node::Collated { arg, .. } = o { arg } else { o };
                 let Node::OpExpr { args, .. } = o else { break };
                 let (a, b) = (expr_type(&args[0]), expr_type(&args[1]));
                 // int4 = int8 and the like: as the type that has both
                 let common = if a == b { Some(a) } else { self.select_common_type(&args[..], "IN", &[]).ok() };
                 let Some(ty) = common.and_then(DataType::from_oid) else { break };
                 keys.push(if a == ty.oid() { args[0].clone() } else { self.coerce_to_common_type(args[0].clone(), ty.oid(), "IN")? });
+                if mixed && let Some(k) = keys.pop() {
+                    keys.push(Node::Collated { arg: Box::new(k), ctype: crate::collate::Ctype::Unknown, what: "string hashing", collation: 0 });
+                }
                 types.push(if c.ty.oid() == ty.oid() { c.ty.clone() } else { ty });
             }
             if keys.len() == have {
@@ -846,7 +960,7 @@ impl Transformer<'_> {
     /// their <>, and the ordering operators a RowCompareExpr
     /// The fields of a row constructor (transformExpressionList: name.*
     /// stands for its columns), and where a literal among them is
-    fn row_items(&mut self, items: &[Expr]) -> PgResult<Vec<(Node, Option<usize>)>> {
+    fn row_items(&mut self, items: &[Expr]) -> PgResult<Vec<Item>> {
         let mut out = Vec::new();
         for i in items {
             let star = matches!(i, Expr::ColumnRef(p, _) if p.len() > 1 && p.last().is_some_and(|l| l == "*"));
@@ -858,31 +972,44 @@ impl Transformer<'_> {
                 && !matches!(n, Node::RowExpr { .. })
                 && self.fields_of(&n).is_some()
             {
-                out.extend(self.expand_row(&row)?.into_iter().map(|(n, _)| (n, None)));
+                out.extend(self.expand_row(&row)?.into_iter().map(|(n, _)| (n, None, Default::default())));
                 continue;
             }
             if let Expr::ColumnRef(p, _) = i
                 && star
                 && let Some(fields) = self.ps.star(p)?
             {
-                out.extend(fields.into_iter().map(|n| (n, None)));
+                out.extend(fields.into_iter().map(|n| (n, None, Default::default())));
                 continue;
             }
             if let Expr::Field { expr, name, .. } = i
                 && name == "*"
             {
-                out.extend(self.expand_row(expr)?.into_iter().map(|(n, _)| (n, None)));
+                out.extend(self.expand_row(expr)?.into_iter().map(|(n, _)| (n, None, Default::default())));
                 continue;
             }
-            match self.transform_expr(i)? {
-                Node::RowExpr { args, explicit: false, .. } if star => out.extend(args.into_iter().map(|n| (n, None))),
-                n => out.push((n, if matches!(i, Expr::Literal(Literal::String(_), _)) { i.location() } else { None })),
+            match self.transform_apart(i)? {
+                Node::RowExpr { args, explicit: false, .. } if star => out.extend(args.into_iter().map(|n| (n, None, Default::default()))),
+                n => out.push((n, if matches!(i, Expr::Literal(Literal::String(_), _)) { i.location() } else { None }, crate::collate::last())),
             }
         }
         Ok(out)
     }
 
-    fn row_comparison(&mut self, op: &str, l: Vec<(Node, Option<usize>)>, r: Vec<(Node, Option<usize>)>) -> PgResult<Node> {
+    /// The fields of two rows are compared by pairs, each with a collation of
+    /// its own: has a pair none?
+    fn row_collations(l: &[Item], r: &[Item]) -> PgResult<Vec<bool>> {
+        l.iter()
+            .zip(r)
+            .map(|(a, b)| {
+                let mut s = a.2;
+                s.merge(b.2)?;
+                Ok(s.strength == crate::collate::Strength::Conflict)
+            })
+            .collect()
+    }
+
+    fn row_comparison(&mut self, op: &str, l: Vec<Item>, r: Vec<Item>) -> PgResult<Node> {
         if l.len() != r.len() {
             return pg_err!(code::SYNTAX_ERROR, "unequal number of entries in row expressions");
         }
@@ -890,9 +1017,10 @@ impl Transformer<'_> {
             return pg_err!(code::FEATURE_NOT_SUPPORTED, "cannot compare rows of zero length");
         }
         let single = l.len() == 1;
+        let mixed = Self::row_collations(&l, &r)?;
         let mut ops = Vec::new();
         let mut eqs = Vec::new();
-        for ((x, a), (y, b)) in l.into_iter().zip(r) {
+        for (((x, a, _), (y, b, _)), mixed) in l.into_iter().zip(r).zip(mixed) {
             // a literal field fails its input at its own location
             let lit = a.or(b);
             let c = self
@@ -904,9 +1032,11 @@ impl Transformer<'_> {
             if returns_set(&c) {
                 return pg_err!(code::DATATYPE_MISMATCH, "row comparison operator must not return a set");
             }
-            ops.push(c);
+            // (the executor finds that out)
+            let undecided = |n: Node| if mixed { Node::Collated { arg: Box::new(n), ctype: crate::collate::Ctype::Unknown, what: "string comparison", collation: 0 } } else { n };
+            ops.push(undecided(c));
             if matches!(op, "<" | "<=" | ">" | ">=") && !single {
-                eqs.push(self.make_op("=", Some(x), y)?);
+                eqs.push(undecided(self.make_op("=", Some(x), y)?));
             }
         }
         match op {
@@ -982,7 +1112,8 @@ impl Transformer<'_> {
                 if self.ps.own_aggregate(&o.expr) {
                     return Err(nested(&o.expr));
                 }
-                let n = self.transform_expr(&o.expr)?;
+                let n = self.transform_apart(&o.expr)?;
+                crate::collate::last().settled()?;
                 let desc = match DataType::from_oid(expr_type(&n)) {
                     Some(t) => crate::analyze::sort_desc(o, if t == DataType::Unknown { &DataType::Text } else { &t })?,
                     None => o.desc,
@@ -997,7 +1128,7 @@ impl Transformer<'_> {
                 Some(f) if self.ps.own_aggregate(f) => return Err(errpos(PgError::new(code::GROUPING_ERROR, "aggregate functions are not allowed in FILTER"), first_agg_location(f))),
                 Some(f) => {
                     self.ps.begin_filter();
-                    let n = self.transform_expr(f);
+                    let n = self.transform_apart(f);
                     self.ps.end_filter();
                     Some(Box::new(self.coerce_to_boolean(n?, "FILTER", f.location())?))
                 }
@@ -1131,7 +1262,7 @@ impl Transformer<'_> {
             Some(f) if contains_window(f) => return Err(errpos(PgError::new("42P20", "window functions are not allowed in FILTER"), first_window_location(f))),
             Some(f) => {
                 self.ps.begin_filter();
-                let n = self.transform_expr(f);
+                let n = self.transform_apart(f);
                 self.ps.end_filter();
                 Some(Box::new(self.coerce_to_boolean(n?, "FILTER", f.location())?))
             }
@@ -1615,7 +1746,7 @@ impl Transformer<'_> {
         let srfs = self.ps.last_srf().0;
         let arg = match operand {
             Some(o) => {
-                let a = self.transform_expr(o)?;
+                let a = self.transform_apart(o)?;
                 let t = expr_type(&a);
                 Some(if t == UNKNOWNOID { self.coerce_type(a, UNKNOWNOID, TEXTOID, -1, CoercionContext::Implicit, CoercionForm::ImplicitCast)? } else { a })
             }
@@ -1625,7 +1756,7 @@ impl Transformer<'_> {
         let mut conds = Vec::new();
         let mut results = Vec::new();
         for (w, r) in whens {
-            let c = self.transform_expr(w)?;
+            let c = self.transform_apart(w)?;
             let c = match &placeholder {
                 // a literal WHEN value fails its input at its own location
                 Some(p) => self.make_op("=", Some(p.clone()), c).map_err(|e| {

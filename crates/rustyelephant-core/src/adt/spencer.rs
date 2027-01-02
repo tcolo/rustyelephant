@@ -778,7 +778,7 @@ impl<'a> Exec<'a> {
         }
         let s = &self.subject.s;
         // casecmp()
-        let same = |a: char, b: char| a == b || self.re.icase && (a.to_lowercase().eq(b.to_lowercase()));
+        let same = |a: char, b: char| a == b || self.re.icase && super::ctype::same_letter(a, b);
         s[begin..end].chunks(len).all(|c| c.iter().zip(&s[from..to]).all(|(a, b)| same(*a, *b)))
     }
 

@@ -57,7 +57,7 @@ pub fn name_of(oid: u32) -> Option<&'static str> {
 pub fn table(name: &str) -> Option<&'static Table> {
     static TABLES: LazyLock<[Table; 2]> = LazyLock::new(|| {
         let make = |name: &str, oid: u32, columns: &[(&str, DataType)], index: &str, key: Vec<usize>| {
-            let column = |(n, ty): &(&str, DataType)| Column {
+            let column = |(n, ty): &(&str, DataType)| Column { collation: 0,
                 name: n.to_string(),
                 ty: ty.clone(),
                 not_null: true,

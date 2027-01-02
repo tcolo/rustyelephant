@@ -398,9 +398,9 @@ fn min_max(input: &Plan, aggs: &[AggSpec], cat: &Catalog, s: &Settings) -> Optio
             p => filter(p, vec![there]),
         };
         let rows = Plan::Project { input: Box::new(from), exprs: vec![arg.clone()] };
-        let sorted = Plan::Sort { input: Box::new(rows), keys: vec![SortKey { expr: BExpr::Column(0), desc: max, nulls_first: max }], presorted: 0, keep: None };
+        let sorted = Plan::Sort { input: Box::new(rows), keys: vec![SortKey { expr: BExpr::Column(0), desc: max, nulls_first: max, collation: Default::default() }], presorted: 0, keep: None };
         let p = Plan::Limit { input: Box::new(sorted), limit: Some(BExpr::Const(Datum::Int8(1))), offset: None };
-        let columns = vec![OutputColumn { name: "agg_target".into(), ty: a.result_type.clone(), table_oid: None, attnum: None }];
+        let columns = vec![OutputColumn { name: "agg_target".into(), ty: a.result_type.clone(), table_oid: None, attnum: None, collation: Default::default() }];
         let q = Query { plan: p, columns };
         // (one level further down)
         let q = if outer { crate::rewrite::deeper(&q, 1) } else { q };
@@ -817,7 +817,7 @@ fn columns_in_order(n: usize, w: &Want) -> Vec<SortKey> {
     for c in (0..n).map(BExpr::Column) {
         if !v.iter().any(|x| x.expr == c) {
             // (the direction is that of ORDER BY)
-            v.push(w.order.iter().find(|k| k.expr == c).cloned().unwrap_or(SortKey { expr: c, desc: false, nulls_first: false }));
+            v.push(w.order.iter().find(|k| k.expr == c).cloned().unwrap_or(SortKey { expr: c, desc: false, nulls_first: false, collation: Default::default() }));
         }
     }
     v
@@ -1092,7 +1092,7 @@ fn aggregate_all(input: Plan, group_keys: Vec<BExpr>, sets: Vec<Vec<usize>>, agg
     // what aggregates with ORDER BY or DISTINCT want after the keys
     // (adjust_group_pathkeys_for_groupagg())
     let more: Vec<SortKey> = match sets.is_empty() {
-        true => crate::exec::presorted_aggregates(&group_keys, &aggs).0.iter().filter(|k| !group_keys.contains(k.expr)).map(|k| SortKey { expr: k.expr.clone(), desc: k.desc, nulls_first: k.nulls_first }).collect(),
+        true => crate::exec::presorted_aggregates(&group_keys, &aggs).0.iter().filter(|k| !group_keys.contains(k.expr)).map(|k| SortKey { expr: k.expr.clone(), desc: k.desc, nulls_first: k.nulls_first, collation: Default::default() }).collect(),
         false => vec![],
     };
     let ordered = sets.is_empty() && aggs.iter().any(|a| a.distinct || !a.order.is_empty());
@@ -1409,7 +1409,7 @@ fn union(all: bool, left: Plan, right: Plan, by: SetBy, cat: &Catalog, s: &Setti
     if !by.sort {
         return hashed;
     }
-    let order: Vec<SortKey> = (0..by.width).map(|c| SortKey { expr: BExpr::Column(c), desc: false, nulls_first: false }).collect();
+    let order: Vec<SortKey> = (0..by.width).map(|c| SortKey { expr: BExpr::Column(c), desc: false, nulls_first: false, collation: Default::default() }).collect();
     let once = |p: Plan, disabled: u32| (Plan::DistinctOn { input: Box::new(p), keys: (0..by.width).collect(), sorted: true }, Sorted { disabled, ..order_there(&order, &|_| false, w) });
     let sort = Plan::Sort { input: Box::new(chain(true)), keys: order.clone(), presorted: 0, keep: None };
     let mut sorted = once(sort, disabled + u32::from(!s.enable.sort));
@@ -1471,7 +1471,7 @@ fn intersect_except(op: crate::ast::SetOp, all: bool, left: Plan, right: Plan, b
     if !by.sort {
         return hashed;
     }
-    let order: Vec<SortKey> = (0..by.width).map(|c| SortKey { expr: BExpr::Column(c), desc: false, nulls_first: false }).collect();
+    let order: Vec<SortKey> = (0..by.width).map(|c| SortKey { expr: BExpr::Column(c), desc: false, nulls_first: false, collation: Default::default() }).collect();
     let side = |p: Plan| {
         let fixed = constant_columns(&p);
         let order: Vec<SortKey> = order.iter().enumerate().filter(|(i, _)| !fixed.contains(i)).map(|k| k.1.clone()).collect();
@@ -1497,7 +1497,7 @@ fn distinct_on(input: Plan, keys: Vec<usize>, cat: &Catalog, s: &Settings, w: &W
     let mut order = own.clone();
     for k in &keys {
         if !order.iter().any(|o| o.expr == BExpr::Column(*k)) {
-            order.push(SortKey { expr: BExpr::Column(*k), desc: false, nulls_first: false });
+            order.push(SortKey { expr: BExpr::Column(*k), desc: false, nulls_first: false, collation: Default::default() });
         }
     }
     let on = |k: &SortKey| matches!(k.expr, BExpr::Column(c) if keys.contains(&c));
@@ -1546,7 +1546,7 @@ fn window_agg(input: Plan, windows: Vec<WindowClause>, funcs: Vec<WinFunc>, cat:
     }
     // make_pathkeys_for_window()
     let keys = |c: &WindowClause| {
-        let part = c.partition.iter().map(|e| SortKey { expr: e.clone(), desc: false, nulls_first: false });
+        let part = c.partition.iter().map(|e| SortKey { expr: e.clone(), desc: false, nulls_first: false, collation: Default::default() });
         part.chain(c.order.iter().cloned()).fold(Vec::new(), |mut v: Vec<SortKey>, k| {
             if !v.iter().any(|x| x.expr == k.expr) {
                 v.push(k);

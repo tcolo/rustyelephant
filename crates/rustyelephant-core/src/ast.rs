@@ -69,7 +69,7 @@ pub enum Statement {
     AttachIndex { index: String, partition: String, loc: Loc },
     AlterIndexRename { name: String, to: String, if_exists: bool },
     /// ALTER INDEX ... SET (...) and RESET (...)
-    AlterIndexOptions { name: String, if_exists: bool, options: Vec<crate::reloptions::RelOption>, reset: bool },
+    AlterIndexOptions { name: String, if_exists: bool, actions: Vec<AlterIndexAction> },
     /// TRUNCATE [TABLE] names [RESTART IDENTITY | CONTINUE IDENTITY] [CASCADE]
     /// `only`: the names after ONLY
     Truncate { names: Vec<String>, only: Vec<String>, cascade: bool, restart_identity: bool },
@@ -115,6 +115,8 @@ pub enum Statement {
     DropCast { source: TypeName, target: TypeName, if_exists: bool, cascade: bool },
     /// CREATE TEXT SEARCH PARSER, DICTIONARY, TEMPLATE, CONFIGURATION
     CreateTsObject { class: TsClass, name: String, defs: Vec<DefElem> },
+    CreateCollation { name: String, defs: Vec<DefElem>, locs: Vec<Loc>, if_not_exists: bool },
+    RefreshCollation { name: String },
     AlterTsDictionary { name: String, defs: Vec<DefElem> },
     AlterTsConfig(Box<AlterTsConfigStmt>),
     AlterTsObject { class: TsClass, name: String, action: AlterOpObject },
@@ -676,6 +678,16 @@ pub struct OnConflict {
 }
 
 /// InferClause: the unique index meant
+/// What ALTER INDEX does beside RENAME and ATTACH PARTITION
+#[derive(Debug, Clone, PartialEq)]
+pub enum AlterIndexAction {
+    /// SET (option, ...) and RESET
+    Options { options: Vec<crate::reloptions::RelOption>, reset: bool },
+    /// ALTER COLUMN n SET STATISTICS (None: DEFAULT)
+    Statistics { column: Result<i64, String>, target: Option<i64> },
+    Tablespace(String),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct InferClause {
     pub elems: Vec<InferElem>,
@@ -906,6 +918,8 @@ pub struct IndexElem {
     pub nulls_first: Option<bool>,
     /// WITH operator, in EXCLUDE
     pub excl: Option<ExclOp>,
+    /// (only in stored definitions) attstattarget
+    pub target: Option<i16>,
     pub loc: Loc,
 }
 
@@ -1026,6 +1040,8 @@ pub struct CreateViewStmt {
     pub columns: Vec<String>,
     /// stored definitions: each column's type
     pub col_types: Vec<TypeName>,
+    /// (only in stored definitions) their collations
+    pub col_collations: Vec<Option<String>>,
     pub query: SelectStmt,
     /// the query as written
     pub query_sql: String,
@@ -1334,6 +1350,7 @@ pub struct IdentitySpec {
 pub struct ColumnDef {
     pub name: String,
     pub type_name: TypeName,
+    pub collate: Option<Collate>,
     pub not_null: bool,
     pub primary_key: bool,
     pub unique: bool,
@@ -1517,13 +1534,20 @@ pub struct TypeName {
     pub loc: Loc,
 }
 
+/// COLLATE name, in a definition
+#[derive(Debug, Clone, PartialEq)]
+pub struct Collate {
+    pub name: String,
+    pub loc: Loc,
+}
+
 /// What CREATE TYPE makes
 #[derive(Debug, Clone, PartialEq)]
 pub enum TypeDef {
     Shell,
     Enum(Vec<String>),
     Composite(Vec<TypeAttr>),
-    Domain { ty: TypeName, collation: bool, constraints: Vec<DomainConstraint> },
+    Domain { ty: TypeName, collate: Option<Collate>, constraints: Vec<DomainConstraint> },
     /// AS RANGE: the attributes with their values, as written
     Range(Vec<RangeAttr>),
     /// with input and output functions
@@ -1542,7 +1566,7 @@ pub struct RangeAttr {
 pub struct TypeAttr {
     pub name: String,
     pub ty: TypeName,
-    pub collation: bool,
+    pub collate: Option<Collate>,
     pub loc: Loc,
 }
 
@@ -1828,7 +1852,7 @@ pub enum AlterAction {
     DropColumn { name: String, if_exists: bool, cascade: bool },
     DropConstraint { name: String, if_exists: bool, cascade: bool },
     ValidateConstraint { name: String },
-    AlterType { column: String, type_name: TypeName, using: Option<Expr>, loc: Loc },
+    AlterType { column: String, type_name: TypeName, collate: Option<Collate>, using: Option<Expr>, loc: Loc },
     SetDefault { column: String, default: Option<Expr> },
     /// ALTER VIEW ... SET (option = ...) and RESET (None)
     SetViewOptions { options: Vec<(String, Option<String>)> },
@@ -1841,6 +1865,7 @@ pub enum AlterAction {
     /// ALTER COLUMN SET STORAGE and SET COMPRESSION
     SetStorage { column: String, storage: String },
     /// SET STATISTICS n (None: DEFAULT)
+    /// A number, for an index, has the character 1 before it
     SetStatistics { column: String, target: Option<i64> },
     /// SET and RESET (option, ...) of a column
     SetColumnOptions { column: String, options: Vec<crate::reloptions::RelOption>, reset: bool },
@@ -2229,7 +2254,7 @@ pub enum Expr {
     /// expr op ANY/ALL (subquery)
     AnyAllSubquery { op: String, left: Box<Expr>, query: Box<SelectStmt>, all: bool, loc: Loc },
     /// expr COLLATE name; `loc`: the COLLATE keyword
-    Collate { expr: Box<Expr>, collation: String, loc: Loc },
+    Collate { expr: Box<Expr>, collation: String, loc: Loc, name_loc: Loc },
     /// one of the forms of SQL/JSON
     Json(Box<crate::sqljson::JsonExpr>, Loc),
 }

@@ -26,6 +26,8 @@ struct ScopeCol {
     /// hidden from unqualified lookup and `*` (right side of JOIN USING)
     hidden: bool,
     attnum: Option<i16>,
+    /// where it is not the type's
+    collation: crate::collate::State,
 }
 
 #[derive(Debug, Clone)]
@@ -758,7 +760,7 @@ impl<'a> Binder<'a> {
         s.entries.push(RangeEntry {
             alias: alias.unwrap_or(names::bare(&v.name)).to_string(),
             table_oid: Some(v.oid),
-            cols: v.columns.iter().enumerate().map(|(i, (n, ty))| ScopeCol { name: n.clone(), ty: ty.clone(), hidden: false, attnum: Some(i as i16 + 1) }).collect(),
+            cols: v.columns.iter().enumerate().map(|(i, (n, ty))| ScopeCol { name: n.clone(), ty: ty.clone(), hidden: false, attnum: Some(i as i16 + 1), collation: crate::collate::State::implicit(crate::collate::effective(ty, v.collations.get(i).copied().unwrap_or(0)), None) }).collect(),
             offset: 0,
             scalar: false,
             nullable: false,
@@ -836,7 +838,7 @@ impl<'a> Binder<'a> {
             if merge {
                 // the source's columns come first in a *
                 s.entries.rotate_left(1);
-                let col = ScopeCol { name: "merge_action".into(), ty: DataType::Text, hidden: true, attnum: None };
+                let col = ScopeCol { name: "merge_action".into(), ty: DataType::Text, hidden: true, attnum: None, collation: Default::default() };
                 s.entries.push(RangeEntry { alias: MERGE.into(), table_oid: None, cols: vec![col], offset, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, ctid: None, bad_join: false, back: vec![], traced: None });
                 offset += 1;
             }
@@ -964,6 +966,7 @@ impl<'a> Binder<'a> {
     }
 
     fn bind_query(&mut self, s: &SelectStmt, resolve: bool) -> PgResult<Query> {
+        let _level = crate::collate::enter_list();
         if let Some((_, loc)) = &s.into {
             return Err(errpos(PgError::new(code::SYNTAX_ERROR, "SELECT ... INTO is not allowed here"), loc.get()));
         }
@@ -1328,6 +1331,7 @@ impl<'a> Binder<'a> {
                     let ge = self.resolve_group_item(g, &s.targets)?;
                     let (b, t) = self.bind_expr(&ge)?;
                     check_sortable(&t, false, ge.location())?;
+                    crate::collate::last().settled()?;
                     Ok(keys.iter().position(|k| *k == b).unwrap_or_else(|| {
                         keys.push(b);
                         keys.len() - 1
@@ -1375,10 +1379,13 @@ impl<'a> Binder<'a> {
         let mut sort_keys = Vec::new();
         let mut order_idx = Vec::new();
         for o in order_by {
-            let idx = self.resolve_order_item(o, &s.targets, &cols, &mut exprs, s.distinct)?;
+            let (idx, collation) = self.resolve_order_item(o, &s.targets, &cols, &mut exprs, s.distinct)?;
             if o.using.is_none() {
                 let ty = if idx < cols.len() { cols[idx].ty.clone() } else { self.bind_expr(&o.expr)?.1 };
                 check_sortable(&ty, true, o.expr.location())?;
+            }
+            if let Some(c) = cols.get(idx) {
+                c.collation.settled()?;
             }
             order_idx.push(idx);
             let desc = if o.using.is_none() {
@@ -1387,7 +1394,7 @@ impl<'a> Binder<'a> {
                 let ty = if idx < cols.len() { cols[idx].ty.clone() } else { self.bind_expr(&o.expr)?.1 };
                 sort_desc(o, &ty)?
             };
-            sort_keys.push(SortKey { expr: BExpr::Column(idx), desc, nulls_first: o.nulls_first.unwrap_or(desc) });
+            sort_keys.push(SortKey { expr: BExpr::Column(idx), desc, nulls_first: o.nulls_first.unwrap_or(desc), collation });
         }
         // transformDistinctOnClause(): the DISTINCT ON expressions (output
         // names and positions allowed, else resjunk columns) must match the
@@ -1395,7 +1402,7 @@ impl<'a> Binder<'a> {
         let mut distinct_on = Vec::new();
         for e in &s.distinct_on {
             let item = ast::OrderItem { expr: e.clone(), desc: false, nulls_first: None, using: None };
-            let idx = self.resolve_order_item(&item, &s.targets, &cols, &mut exprs, false).map_err(|mut err| {
+            let (idx, _) = self.resolve_order_item(&item, &s.targets, &cols, &mut exprs, false).map_err(|mut err| {
                 err.message = err.message.replace("ORDER BY", "DISTINCT ON");
                 err
             })?;
@@ -1525,6 +1532,7 @@ impl<'a> Binder<'a> {
                     _ => None,
                 };
                 check_sortable(&c.ty, false, loc)?;
+                c.collation.settled()?;
             }
             plan = Plan::Unique { input: Box::new(plan), width: ntargets };
         }
@@ -1683,14 +1691,14 @@ impl<'a> Binder<'a> {
         cols: &[OutputColumn],
         exprs: &mut Vec<BExpr>,
         distinct: bool,
-    ) -> PgResult<usize> {
+    ) -> PgResult<(usize, crate::plan::SortCollation)> {
         let _ = targets;
         if let Expr::Literal(Literal::Integer(n), _) = &o.expr {
             let n: usize = n.parse().unwrap_or(0);
             if n == 0 || n > cols.len() {
                 return Err(errpos(PgError::new(code::INVALID_COLUMN_REFERENCE, format!("ORDER BY position {n} is not in select list")), o.expr.location()));
             }
-            return Ok(n - 1);
+            return Ok((n - 1, cols[n - 1].collation.shown(&cols[n - 1].ty)));
         }
         if let Expr::ColumnRef(parts, _) = &o.expr
             && parts.len() == 1 {
@@ -1703,18 +1711,20 @@ impl<'a> Binder<'a> {
                     }
                 }
                 if let Some(&i) = matches.first() {
-                    return Ok(i);
+                    return Ok((i, cols[i].collation.shown(&cols[i].ty)));
                 }
             }
-        let (b, _) = self.bind_expr(&o.expr)?;
+        let (b, ty) = self.bind_expr(&o.expr)?;
+        crate::collate::last().settled()?;
+        let collation = crate::collate::last().shown(&ty);
         if let Some(i) = exprs.iter().position(|e| e == &b) {
-            return Ok(i);
+            return Ok((i, collation));
         }
         if distinct {
             return pg_err!(code::INVALID_COLUMN_REFERENCE, "for SELECT DISTINCT, ORDER BY expressions must appear in select list");
         }
         exprs.push(b);
-        Ok(exprs.len() - 1)
+        Ok((exprs.len() - 1, collation))
     }
 
     fn bind_set_op(&mut self, s: &SelectStmt) -> PgResult<Query> {
@@ -1736,6 +1746,7 @@ impl<'a> Binder<'a> {
             ));
         }
         let mut types = Vec::new();
+        let mut collations = Vec::new();
         for (i, (l, r)) in left.columns.iter().zip(&right.columns).enumerate() {
             let (le, re) = (arm_target_expr(s, i), target_expr(right_stmt, i));
             let t = select_common_type_at(&[l.ty.clone(), r.ty.clone()], opname, &[le.and_then(|e| e.location()), re.and_then(|e| e.location())])?;
@@ -1747,6 +1758,13 @@ impl<'a> Binder<'a> {
                     }
                 }
             }
+            // select_common_collation()
+            let mut state = l.collation;
+            state.merge(r.collation)?;
+            if !(op == ast::SetOp::Union && all) {
+                state.settled()?;
+            }
+            collations.push(if state.strength == crate::collate::Strength::Conflict { state } else { crate::collate::State::implicit(state.of(&t), None) });
             types.push(t);
         }
         let cast_side = |q: Query, types: &[DataType]| -> PgResult<Plan> {
@@ -1771,8 +1789,8 @@ impl<'a> Binder<'a> {
         let columns: Vec<OutputColumn> = left
             .columns
             .iter()
-            .zip(&types)
-            .map(|(c, t)| OutputColumn { name: c.name.clone(), ty: t.clone(), table_oid: None, attnum: None })
+            .zip(types.iter().zip(collations))
+            .map(|(c, (t, collation))| OutputColumn { name: c.name.clone(), ty: t.clone(), table_oid: None, attnum: None, collation })
             .collect();
         if !all {
             // the output columns are hashed or sorted
@@ -1852,8 +1870,17 @@ impl<'a> Binder<'a> {
             lists
         };
         let mut rows = Vec::with_capacity(lists.len());
+        let mut states: Vec<crate::collate::State> = vec![];
         for l in lists {
-            rows.push(l.iter().map(|e| self.bind_expr(e)).collect::<PgResult<Vec<Typed>>>()?);
+            let mut row: Vec<Typed> = Vec::with_capacity(l.len());
+            for (c, e) in l.iter().enumerate() {
+                row.push(self.bind_expr(e)?);
+                match states.get_mut(c) {
+                    Some(s) => crate::collate::State::merge(s, crate::collate::last())?,
+                    None => states.push(crate::collate::last()),
+                }
+            }
+            rows.push(row);
         }
         let mut out: Vec<Vec<BExpr>> = lists.iter().map(|l| Vec::with_capacity(l.len())).collect();
         let mut columns = Vec::new();
@@ -1870,7 +1897,7 @@ impl<'a> Binder<'a> {
                 let e = if from == ty { e } else { self.coerce(e, &from, &ty, false).map_err(|er| assign_errpos(er, &lists[k][c]))? };
                 out[k].push(e);
             }
-            columns.push(OutputColumn { name: format!("column{}", c + 1), ty, table_oid: None, attnum: None });
+            columns.push(OutputColumn { name: format!("column{}", c + 1), ty, table_oid: None, attnum: None, collation: states[c] });
         }
         out.iter_mut().for_each(|r| r.reverse());
         columns.reverse();
@@ -1888,7 +1915,7 @@ impl<'a> Binder<'a> {
                 table_oid: None,
                 cols: columns
                     .iter()
-                    .map(|c| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), hidden: false, attnum: None })
+                    .map(|c| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), hidden: false, attnum: None, collation: c.collation })
                     .collect(),
                 offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, ctid: None, bad_join: false, back: vec![], traced: None,
             });
@@ -1903,6 +1930,12 @@ impl<'a> Binder<'a> {
                         self.scopes.pop();
                         return pg_err!(code::INVALID_COLUMN_REFERENCE, "ORDER BY position {n} is not in select list");
                     }
+                    // (a column without a collation: the sort would fail)
+                    if columns[n - 1].collation.strength == crate::collate::Strength::Conflict {
+                        self.scopes.pop();
+                        return Err(crate::collate::undetermined("string comparison"));
+                    }
+                    crate::collate::set_last(columns[n - 1].collation);
                     (BExpr::Column(n - 1), columns[n - 1].ty.clone())
                 } else {
                     match self.bind_expr(&o.expr) {
@@ -1913,14 +1946,14 @@ impl<'a> Binder<'a> {
                         }
                     }
                 };
-                let desc = match sort_desc(o, &ty) {
+                let desc = match crate::collate::last().settled().and_then(|()| sort_desc(o, &ty)) {
                     Ok(d) => d,
                     Err(err) => {
                         self.scopes.pop();
                         return Err(err);
                     }
                 };
-                keys.push(SortKey { expr: e, desc, nulls_first: o.nulls_first.unwrap_or(desc) });
+                keys.push(SortKey { expr: e, desc, nulls_first: o.nulls_first.unwrap_or(desc), collation: crate::collate::last().shown(&ty) });
             }
             self.scopes.pop();
             plan = Plan::Sort { input: Box::new(plan), keys, presorted: 0, keep: None };
@@ -1984,7 +2017,7 @@ impl<'a> Binder<'a> {
                             // by position: names may repeat (?column?, joined tables)
                             out.push((
                                 BExpr::Column(ent.offset + ci),
-                                OutputColumn { name: c.name.clone(), ty: c.ty.clone(), table_oid: ent.table_oid, attnum: c.attnum },
+                                OutputColumn { name: c.name.clone(), ty: c.ty.clone(), table_oid: ent.table_oid, attnum: c.attnum, collation: c.collation },
                             ));
                             continue;
                         }
@@ -1995,7 +2028,7 @@ impl<'a> Binder<'a> {
                         } else {
                             self.bind_expr(&cref)?
                         };
-                        out.push((e, OutputColumn { name: c.name.clone(), ty, table_oid: ent.table_oid, attnum: c.attnum }));
+                        out.push((e, OutputColumn { name: c.name.clone(), ty, table_oid: ent.table_oid, attnum: c.attnum, collation: c.collation }));
                     }
                 }
                 if !found
@@ -2007,7 +2040,7 @@ impl<'a> Binder<'a> {
                         .into_iter()
                         .map(|(name, i, ty)| {
                             self.variable_node(i, ty.clone());
-                            (BExpr::Param(i), OutputColumn { name, ty, table_oid: None, attnum: None })
+                            (BExpr::Param(i), OutputColumn { name, ty, table_oid: None, attnum: None, collation: Default::default() })
                         })
                         .collect());
                 }
@@ -2018,7 +2051,7 @@ impl<'a> Binder<'a> {
                     // a relation of an outer query
                     for c in &e.cols {
                         let (x, ty) = self.bind_expr(&Expr::ColumnRef(vec![names::bare(q).to_string(), c.name.clone()], Loc::NONE))?;
-                        out.push((x, OutputColumn { name: c.name.clone(), ty, table_oid: e.table_oid, attnum: c.attnum }));
+                        out.push((x, OutputColumn { name: c.name.clone(), ty, table_oid: e.table_oid, attnum: c.attnum, collation: c.collation }));
                     }
                     return Ok(out);
                 }
@@ -2032,7 +2065,7 @@ impl<'a> Binder<'a> {
                     let mut out = Vec::new();
                     for (n, name) in nodes {
                         let (e, ty) = self.exec_node(n)?;
-                        out.push((e, OutputColumn { name, ty, table_oid: None, attnum: None }));
+                        out.push((e, OutputColumn { name, ty, table_oid: None, attnum: None, collation: Default::default() }));
                     }
                     return Ok(out);
                 }
@@ -2051,15 +2084,16 @@ impl<'a> Binder<'a> {
                 let mut out = Vec::new();
                 for (n, name) in nodes {
                     let (e, ty) = self.exec_node(n)?;
-                    out.push((e, OutputColumn { name, ty, table_oid: None, attnum: None }));
+                    out.push((e, OutputColumn { name, ty, table_oid: None, attnum: None, collation: Default::default() }));
                 }
                 Ok(out)
             }
             SelectItem::Expr { expr, alias } => {
                 let (e, ty) = self.bind_expr(expr)?;
+                let collation = crate::collate::last();
                 let name = alias.clone().unwrap_or_else(|| figure_colname(expr));
                 let (table_oid, attnum) = self.column_origin(expr);
-                Ok(vec![(e, OutputColumn { name, ty, table_oid, attnum })])
+                Ok(vec![(e, OutputColumn { name, ty, table_oid, attnum, collation })])
             }
         }
     }
@@ -2184,7 +2218,7 @@ impl<'a> Binder<'a> {
                 }
                 // (in queries inside the one that has the WITH clause)
                 let starred = if up > 0 || cte.worktable.is_some() { cols.len() - cte.added.len() } else { cols.len() };
-                let scols: Vec<ScopeCol> = cols.iter().enumerate().map(|(i, c)| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), hidden: false, attnum: if i < starred { None } else { NOT_IN_STAR } }).collect();
+                let scols: Vec<ScopeCol> = cols.iter().enumerate().map(|(i, c)| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), hidden: false, attnum: if i < starred { None } else { NOT_IN_STAR }, collation: c.collation }).collect();
                 let width = scols.len();
                 let mut ent = RangeEntry { alias: alias.clone().unwrap_or_else(|| name.clone()), table_oid: None, cols: scols, offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, ctid: None, bad_join: false, back: vec![], traced: None };
                 apply_col_aliases(&mut ent, col_aliases)?;
@@ -2199,7 +2233,7 @@ impl<'a> Binder<'a> {
             }
             FromItem::Table { name, alias, col_aliases, .. } if self.session.transitions.iter().any(|t| t.name == *name) && !self.no_vars => {
                 let t = self.session.transitions.iter().find(|t| t.name == *name).expect("found").clone();
-                let cols: Vec<ScopeCol> = t.columns.iter().map(|(n, ty)| ScopeCol { name: n.clone(), ty: ty.clone(), hidden: false, attnum: None }).collect();
+                let cols: Vec<ScopeCol> = t.columns.iter().map(|(n, ty)| ScopeCol { name: n.clone(), ty: ty.clone(), hidden: false, attnum: None, collation: Default::default() }).collect();
                 let width = cols.len();
                 let mut ent = RangeEntry { alias: alias.clone().unwrap_or_else(|| name.clone()), table_oid: None, cols, offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, ctid: None, bad_join: false, back: vec![], traced: None };
                 apply_col_aliases(&mut ent, col_aliases)?;
@@ -2219,7 +2253,7 @@ impl<'a> Binder<'a> {
                         cols: cols
                             .iter()
                             .enumerate()
-                            .map(|(i, (n, ty))| ScopeCol { name: n.clone(), ty: ty.clone(), hidden: false, attnum: Some(i as i16 + 1) })
+                            .map(|(i, (n, ty))| ScopeCol { name: n.clone(), ty: ty.clone(), hidden: false, attnum: Some(i as i16 + 1), collation: Default::default() })
                             .collect(),
                         offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, ctid: None, bad_join: false, back: vec![], traced: None,
                     };
@@ -2319,7 +2353,7 @@ impl<'a> Binder<'a> {
                     let mut ent = RangeEntry {
                         alias: alias.clone().unwrap_or_else(|| names::bare(name).to_string()),
                         table_oid: Some(v.oid),
-                        cols: v.columns.iter().enumerate().map(|(i, (cn, ty))| ScopeCol { name: cn.clone(), ty: ty.clone(), hidden: false, attnum: Some(i as i16 + 1) }).collect(),
+                        cols: v.columns.iter().enumerate().map(|(i, (cn, ty))| ScopeCol { name: cn.clone(), ty: ty.clone(), hidden: false, attnum: Some(i as i16 + 1), collation: crate::collate::State::implicit(crate::collate::effective(ty, v.collations.get(i).copied().unwrap_or(0)), None) }).collect(),
                         offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, ctid: None, bad_join: false, back: vec![], traced: None,
                     };
                     apply_col_aliases(&mut ent, col_aliases)?;
@@ -2338,7 +2372,7 @@ impl<'a> Binder<'a> {
                     let mut ent = RangeEntry {
                         alias: alias.clone().unwrap_or_else(|| names::bare(name).to_string()),
                         table_oid: Some(s.oid),
-                        cols: cols.iter().enumerate().map(|(i, (n, ty))| ScopeCol { name: n.to_string(), ty: ty.clone(), hidden: false, attnum: Some(i as i16 + 1) }).collect(),
+                        cols: cols.iter().enumerate().map(|(i, (n, ty))| ScopeCol { name: n.to_string(), ty: ty.clone(), hidden: false, attnum: Some(i as i16 + 1), collation: Default::default() }).collect(),
                         offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, ctid: None, bad_join: false, back: vec![], traced: None,
                     };
                     apply_col_aliases(&mut ent, col_aliases)?;
@@ -2456,7 +2490,7 @@ impl<'a> Binder<'a> {
                     cols.push(("ordinality".into(), DataType::Int8));
                 }
                 let width = cols.len();
-                let cols = cols.into_iter().map(|(name, ty)| ScopeCol { name, ty, hidden: false, attnum: None }).collect();
+                let cols = cols.into_iter().map(|(name, ty)| ScopeCol { collation: crate::collate::State::implicit(crate::pgtype::attribute_collation(composite, &name, &ty), None), name, ty, hidden: false, attnum: None }).collect();
                 let mut ent = RangeEntry { alias: alias_name, table_oid: None, cols, offset: 0, scalar, nullable: false, marks: vec![], row_type: if *ordinality { 0 } else { composite }, perm: None, oid_col: None, ctid: None, bad_join: false, back: vec![], traced: None };
                 apply_col_aliases(&mut ent, col_aliases)?;
                 Ok((Plan::FunctionScan { func, args: bargs, ordinality: *ordinality, rel: ent.rel(&shown) }, vec![ent], width))
@@ -2466,7 +2500,7 @@ impl<'a> Binder<'a> {
                 self.scope().mode = Mode::NoAgg("functions in FROM");
                 let active = std::mem::replace(&mut self.scope().lateral, true);
                 let bound = crate::parse_expr::Transformer { ps: self }.transform_json_table(t).and_then(|n| {
-                    let cols: Vec<ScopeCol> = n.cols.iter().map(|(name, ty, _)| ScopeCol { name: name.clone(), ty: ty.clone(), hidden: false, attnum: None }).collect();
+                    let cols: Vec<ScopeCol> = n.cols.iter().map(|(name, ty, _)| ScopeCol { name: name.clone(), ty: ty.clone(), hidden: false, attnum: None, collation: Default::default() }).collect();
                     Ok((cols, self.exec_node(Node::Json(Box::new(crate::sqljson::JsonNode::Table(n))))?.0))
                 });
                 self.scope().mode = saved_mode;
@@ -2492,7 +2526,7 @@ impl<'a> Binder<'a> {
                 let cols = q
                     .columns
                     .iter()
-                    .map(|c| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), hidden: false, attnum: None })
+                    .map(|c| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), hidden: false, attnum: None, collation: c.collation })
                     .collect::<Vec<_>>();
                 let width = cols.len() + marks.iter().map(|m| m.key.len()).sum::<usize>();
                 let mut ent = RangeEntry { alias: alias.clone(), table_oid: None, cols, offset: 0, scalar: false, nullable: false, marks, row_type: 0, perm: None, oid_col: None, ctid: None, bad_join: false, back: vec![], traced: None };
@@ -2588,7 +2622,7 @@ impl<'a> Binder<'a> {
                 // transformJoinUsingClause(): l.col = r.col for each column,
                 // and the merged column the join exposes (the left value for
                 // INNER and LEFT joins, the right one for RIGHT, COALESCE for FULL)
-                let mut merged: Vec<(String, BExpr, DataType)> = Vec::new();
+                let mut merged: Vec<(String, BExpr, DataType, crate::collate::State)> = Vec::new();
                 let qual = (|| -> PgResult<Option<BExpr>> {
                     if let Some(on) = on {
                         return Ok(Some(self.bind_bool(on, "JOIN/ON")?));
@@ -2621,7 +2655,9 @@ impl<'a> Binder<'a> {
                             JoinKind::Full => BExpr::Func { func: ScalarFunc::Coalesce, args: vec![lc, rc], ty: common.clone() },
                             _ => lc,
                         };
-                        merged.push((col.clone(), m, common));
+                        let mut state = l.2;
+                        state.merge(r.2)?;
+                        merged.push((col.clone(), m, common, state));
                         q = Some(match q {
                             None => c,
                             Some(p) => BExpr::And(Box::new(p), Box::new(c)),
@@ -2660,9 +2696,9 @@ impl<'a> Binder<'a> {
                 let n = merged.len();
                 let mut exprs: Vec<BExpr> = (0..lw + rw).map(BExpr::Column).collect();
                 let mut cols = Vec::new();
-                for (name, e, ty) in merged {
+                for (name, e, ty, collation) in merged {
                     exprs.push(e);
-                    cols.push(ScopeCol { name, ty, hidden: false, attnum: None });
+                    cols.push(ScopeCol { name, ty, hidden: false, attnum: None, collation });
                 }
                 let mut ents = vec![RangeEntry { alias: String::new(), table_oid: None, cols, offset: lw + rw, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, ctid: None, bad_join: false, back: vec![], traced: None }];
                 ents.extend(lents);
@@ -2686,7 +2722,7 @@ impl<'a> Binder<'a> {
 
     fn find_column(&self, name: &str) -> Option<(usize, DataType)> {
         let scope = self.scopes.last().unwrap();
-        find_in_entries(&scope.entries, name).ok().flatten()
+        find_in_entries(&scope.entries, name).ok().flatten().map(|c| (c.0, c.1))
     }
 
     /// Is this what `name`, or schema.name, refers to?
@@ -2885,7 +2921,7 @@ impl<'a> Binder<'a> {
         for level in 0..depth {
             let scope = &self.scopes[depth - 1 - level];
             let found = match qual {
-                None => find_in_entries(&scope.entries, name)?,
+                None => find_in_entries(&scope.entries, name)?.map(|c| (c.0, c.1)),
                 Some(q) => {
                     let Some(ent) = scope.entries.iter().find(|e| self.is_entry(e, schema, q)) else { continue };
                     if scope.entries.iter().filter(|e| self.is_entry(e, schema, q)).count() > 1 {
@@ -3134,7 +3170,10 @@ impl<'a> Binder<'a> {
         // transformExpr() builds the parse-analysis tree; the executor's
         // expression is made from it
         let node = crate::parse_expr::Transformer { ps: self }.transform_expr(e)?;
-        self.exec_node(node).map_err(|err| errpos(err, own_location(e)))
+        let state = crate::collate::last();
+        let r = self.exec_node(node).map_err(|err| errpos(err, own_location(e)));
+        crate::collate::set_last(state);
+        r
     }
 
     /// The call of CALL: a procedure and its arguments
@@ -3382,7 +3421,7 @@ impl<'a> Binder<'a> {
             let ctes = std::mem::take(&mut self.ctes);
             self.inline_args.push((args.clone(), 1, Some(std::sync::Arc::new(crate::functions::FnArgs { function: names::bare(&func.name).to_string(), names, scope: None }))));
             self.inlining.push(funcid);
-            let node = crate::parse_expr::Transformer { ps: self }.transform_expr(&body);
+            let node = crate::collate::apart(|| crate::parse_expr::Transformer { ps: self }.transform_expr(&body));
             let shown = self.explain.is_some().then(|| node.as_ref().ok().cloned()).flatten();
             let r = node.and_then(|n| self.exec_node(n));
             self.inlining.pop();
@@ -4230,7 +4269,7 @@ impl<'a> Binder<'a> {
         self.next_worktable += 1;
         let mut columns = q1.columns.clone();
         if !self.ctes[k].rewritten {
-            columns.extend(self.ctes[k].added.iter().map(|(n, t)| OutputColumn { name: n.clone(), ty: t.clone(), table_oid: None, attnum: None }));
+            columns.extend(self.ctes[k].added.iter().map(|(n, t)| OutputColumn { name: n.clone(), ty: t.clone(), table_oid: None, attnum: None, collation: Default::default() }));
         }
         self.ctes[k].worktable = Some((id, columns));
         let r = self.bind_select(rec);
@@ -4251,6 +4290,15 @@ impl<'a> Binder<'a> {
                 )
                 .with_hint("Cast the output of the non-recursive term to the correct type.");
                 return Err(errpos(e, target_expr(&nonrec, i).and_then(|e| e.location())));
+            }
+            // (checkWellFormedRecursion() is followed by analyzeCTE(), which
+            // compares the collations)
+            let whole = |c: &OutputColumn| if c.collation.strength == crate::collate::Strength::None { crate::collate::State::implicit(c.collation.of(&c.ty), None) } else { c.collation };
+            let mut state = whole(a);
+            state.merge(whole(b))?;
+            if state.strength != crate::collate::Strength::Conflict && state.collation != a.collation.of(&a.ty) {
+                let e = PgError::new("42P21", format!("recursive query \"{name}\" column {} has collation \"{}\" in non-recursive term but collation \"{}\" overall", i + 1, crate::collate::name(a.collation.of(&a.ty)), crate::collate::name(state.collation)));
+                return Err(errpos(e.with_hint("Use the COLLATE clause to set the collation of the non-recursive term."), target_expr(&nonrec, i).and_then(|e| e.location())));
             }
             need |= b.ty != a.ty;
             casts.push(self.coerce(BExpr::Column(i), &b.ty, &a.ty, false)?);
@@ -4376,6 +4424,7 @@ pub fn system_view(cat: &Catalog, def: &'static crate::syscat::RelDef) -> PgResu
         name: if def.schema == "pg_catalog" { def.name.to_string() } else { names::qualified(def.schema, def.name) },
         oid: def.oid,
         columns: crate::syscat::columns(def).to_vec(),
+        collations: vec![],
         query: *query,
         query_sql: sql.to_string(),
         check_option: None,
@@ -4576,7 +4625,7 @@ fn table_entry(t: &Table, alias: Option<&str>, offset: usize) -> RangeEntry {
             .columns
             .iter()
             .enumerate()
-            .map(|(i, c)| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), hidden: false, attnum: Some(i as i16 + 1) })
+            .map(|(i, c)| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), hidden: false, attnum: Some(i as i16 + 1), collation: crate::collate::State::implicit(c.collation(), None) })
             .collect(),
         offset, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, ctid: None, bad_join: false, back: vec![], traced: None,
     }
@@ -4696,15 +4745,15 @@ fn note(t: &mut crate::colrefs::Trace, what: crate::colrefs::What, entries: &[Ra
     t.refs.push(crate::colrefs::Ref { what, at: (at.0, at.1 + i), rel: e.table_oid, column: idx - e.offset, alias: e.alias.clone(), name: name.to_string(), qualified: parts.is_some_and(|p| p.len() > 1), loc, join: e.traced });
 }
 
-fn find_in_entries(entries: &[RangeEntry], name: &str) -> PgResult<Option<(usize, DataType)>> {
-    let mut found: Option<(usize, DataType)> = None;
+fn find_in_entries(entries: &[RangeEntry], name: &str) -> PgResult<Option<(usize, DataType, crate::collate::State)>> {
+    let mut found: Option<(usize, DataType, crate::collate::State)> = None;
     for e in entries {
         for (i, c) in e.cols.iter().enumerate() {
             if c.name == name && !c.hidden {
                 if found.is_some() {
                     return pg_err!(code::AMBIGUOUS_COLUMN, "column reference \"{name}\" is ambiguous");
                 }
-                found = Some((e.offset + i, c.ty.clone()));
+                found = Some((e.offset + i, c.ty.clone(), crate::collate::State::implicit(c.collation.of(&c.ty), None)));
             }
         }
     }
@@ -4828,6 +4877,7 @@ pub fn is_input_error(e: &PgError) -> bool {
         // tsvectorin(), tsqueryin(), regconfigin() and regdictionaryin()
         || (e.sqlstate == "42601" && ["syntax error in ts", "no operand in tsquery", "weight must be", "distance in phrase operator"].iter().any(|m| e.message.starts_with(m)))
         || (e.sqlstate == "54000" && ["word is too long", "operand is too long", "string is too long for ts"].iter().any(|m| e.message.starts_with(m)))
+        || (e.sqlstate == "42704" && e.message.starts_with("collation \"") && e.message.ends_with("does not exist"))
         || (e.sqlstate == "42704" && e.message.starts_with("text search ") && e.message.ends_with("does not exist"))
         // array_in()
         || (e.sqlstate == "54000" && (e.message.starts_with("array ") || e.message.starts_with("number of array dimensions")))
@@ -5167,7 +5217,7 @@ fn refs_current_row(e: &BExpr) -> bool {
         BExpr::TableOid | BExpr::Ctid | BExpr::Const(_) | BExpr::Param(_) | BExpr::OuterColumn { .. } | BExpr::SubValue(_) => false,
         // (it stands for the grouping sets of this query level)
         BExpr::Grouping { .. } => true,
-        BExpr::Context { expr, .. } => refs_current_row(expr),
+        BExpr::Context { expr, .. } | BExpr::Collated { expr, .. } => refs_current_row(expr),
         BExpr::Arith { left, right, .. }
         | BExpr::Cmp { left, right, .. }
         | BExpr::IsDistinct { left, right, .. }
@@ -5603,7 +5653,7 @@ fn expr_refs(e: &BExpr, depth: usize, hit: &dyn Fn(usize, usize) -> bool) -> boo
         BExpr::OuterColumn { levels_up, .. } => hit(*levels_up, depth),
         BExpr::TableOid | BExpr::Ctid | BExpr::Const(_) | BExpr::Param(_) | BExpr::Column(_) | BExpr::WindowRef(_) | BExpr::SubValue(_) => false,
         BExpr::Grouping { set, args, .. } => r(set) || args.iter().any(r),
-        BExpr::Context { expr, .. } => r(expr),
+        BExpr::Context { expr, .. } | BExpr::Collated { expr, .. } => r(expr),
         BExpr::Arith { left, right, .. }
         | BExpr::Cmp { left, right, .. }
         | BExpr::IsDistinct { left, right, .. }
@@ -5659,6 +5709,7 @@ fn is_immutable(n: &Node) -> bool {
         Node::FuncExpr { funcid, .. } => proc(*funcid),
         Node::OpExpr { opno, .. } | Node::DistinctExpr { opno, .. } => oper_row(*opno).is_some_and(|o| proc(o.code)),
         Node::RelabelType { .. } => true,
+        Node::Collated { arg, .. } => is_immutable(arg),
         Node::Json(j) => matches!(&**j, crate::sqljson::JsonNode::Value { formatted, .. } if matches!(formatted, Node::Const { .. }) || is_immutable(formatted)),
         Node::RowExpr { ty, .. } => *ty != pgcat::RECORDOID,
         Node::CoerceViaIO { arg, ty, .. } => plain(*ty) && plain(crate::nodes::expr_type(arg)),
@@ -5949,6 +6000,14 @@ impl crate::parse_expr::ParseState for Binder<'_> {
     /// In an aggregated query, a sub-expression that matches a GROUP BY
     /// key (or contains no column references at all) is computed below
     /// the Agg node and referenced by position.
+    fn var_collation(&self, n: &Node) -> Option<u32> {
+        let Node::Var { index, levels_up, ty } = n else { return None };
+        let scope = self.scopes.iter().rev().nth(*levels_up)?;
+        let of = |e: &&RangeEntry| (e.offset..e.offset + e.cols.len()).contains(index);
+        let c = scope.entries.iter().find(of)?.cols.get(index - scope.entries.iter().find(of)?.offset)?;
+        Some(c.collation.of(ty))
+    }
+
     fn before_transform(&mut self, e: &Expr) -> Option<PgResult<Node>> {
         if self.scope().mode != Mode::PostAgg || contains_agg(e) || contains_window(e) || (contains_sublink(e) && !self.scope().agg.as_ref().is_some_and(|a| a.group_exprs.iter().any(contains_sublink_expr))) || (matches!(e, Expr::Literal(_, _)) && self.scope().agg.as_ref().is_none_or(|a| a.sets.is_empty())) {
             return None;
@@ -6368,8 +6427,14 @@ impl Binder<'_> {
                 }
                 self.exec_cast(b, from, ty, format == CoercionForm::ExplicitCast)
             }
+            // (what is not folded: the node itself, whose collation it is)
+            Node::Collated { what: "pg_collation_for", collation, .. } => Ok((BExpr::Const(if collation == 0 { Datum::Null } else { Datum::Text(crate::collate::shown(collation)) }), DataType::Text)),
+            Node::Collated { arg, ctype, what, .. } => {
+                let (b, t) = self.exec_node_guts(*arg)?;
+                Ok((BExpr::Collated { expr: Box::new(b), ctype, what }, t))
+            }
             Node::CollateExpr { arg, .. } => {
-                // one byte-order collation: COLLATE changes nothing
+                // texts have one order: COLLATE alone changes nothing
                 let (b, t) = self.exec_node(*arg)?;
                 if t == DataType::Unknown {
                     return Ok((self.coerce(b, &t, &DataType::Text, false)?, DataType::Text));
@@ -6501,7 +6566,7 @@ impl Binder<'_> {
         let mut sort = Vec::new();
         for (i, (o, desc, nulls_first)) in order.into_iter().enumerate() {
             let expr = if within { out[i].clone() } else { self.exec_node(o)?.0 };
-            sort.push(SortKey { expr, desc, nulls_first });
+            sort.push(SortKey { expr, desc, nulls_first, collation: Default::default() });
         }
         let filter = match filter {
             Some(f) => Some(self.exec_node(*f)?.0),
@@ -6740,14 +6805,16 @@ impl Binder<'_> {
                 let mut order: Vec<SortKey> = Vec::new();
                 for o in &w.order_by {
                     let (e, ty) = self.bind_expr(&o.expr)?;
+                    crate::collate::last().settled()?;
                     let desc = sort_desc(o, &ty)?;
                     if !order.iter().any(|k| k.expr == e) {
-                        order.push(SortKey { expr: e, desc, nulls_first: o.nulls_first.unwrap_or(desc) });
+                        order.push(SortKey { expr: e, desc, nulls_first: o.nulls_first.unwrap_or(desc), collation: crate::collate::last().shown(&ty) });
                     }
                 }
                 let mut partition: Vec<BExpr> = Vec::new();
                 for p in &w.partition_by {
                     let (e, _) = self.bind_expr(p)?;
+                    crate::collate::last().settled()?;
                     if !partition.contains(&e) {
                         partition.push(e);
                     }

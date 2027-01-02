@@ -696,8 +696,10 @@ struct Comp {
 fn set_of(text: &str, icase: bool) -> Result<Rc<Set>, RegErr> {
     use regex_syntax::hir::{Class, HirKind};
     let bad = RegErr::Unsupported("this pattern is not supported yet by rustyelephant's regular expression engine");
-    let hir = regex_syntax::ParserBuilder::new().case_insensitive(icase).build().parse(text).map_err(|_| bad)?;
-    let ranges = match hir.kind() {
+    // (in the locale C, only letters of ASCII have another case)
+    let ascii = crate::collate::current() == crate::collate::Ctype::C;
+    let hir = regex_syntax::ParserBuilder::new().case_insensitive(icase && !ascii).build().parse(text).map_err(|_| bad)?;
+    let mut ranges: Vec<(char, char)> = match hir.kind() {
         HirKind::Class(Class::Unicode(c)) => c.ranges().iter().map(|r| (r.start(), r.end())).collect(),
         HirKind::Literal(l) => {
             let mut it = std::str::from_utf8(&l.0).map_err(|_| bad)?.chars();
@@ -709,6 +711,12 @@ fn set_of(text: &str, icase: bool) -> Result<Rc<Set>, RegErr> {
         // (nothing is in it)
         _ => vec![],
     };
+    if icase && ascii {
+        let has = |c: char| ranges.iter().any(|r| r.0 <= c && c <= r.1);
+        let more: Vec<(char, char)> = ('A'..='Z').flat_map(|u| [(u, u.to_ascii_lowercase()), (u.to_ascii_lowercase(), u)]).filter(|(a, b)| has(*a) && !has(*b)).map(|(_, b)| (b, b)).collect();
+        ranges.extend(more);
+        ranges.sort();
+    }
     Ok(Rc::new(Set::new(ranges)))
 }
 
@@ -730,33 +738,17 @@ fn esc_char(out: &mut String, c: char, in_class: bool) {
 }
 
 fn class_text(cls: ClassEsc) -> &'static str {
-    match cls {
-        ClassEsc::Digit => "0-9",
-        ClassEsc::Space => "\\s",
-        ClassEsc::Word => "\\w",
-    }
+    let name = match cls {
+        ClassEsc::Digit => "digit",
+        ClassEsc::Space => "space",
+        ClassEsc::Word => "word",
+    };
+    named_class(name).expect("there is such a class")
 }
 
 /// [:name:] (regc_locale.c lookupcclass), as the inside of a class
 fn named_class(name: &str) -> Option<&'static str> {
-    Some(match name {
-        "alnum" => "\\p{Alphabetic}\\p{Nd}",
-        // (digits of other scripts are letters: see ctype.rs)
-        "alpha" => "\\p{Alphabetic}[\\p{Nd}--0-9]",
-        "ascii" => "\\x00-\\x7F",
-        "blank" => " \\t",
-        "cntrl" => "\\p{Cc}",
-        "digit" => "0-9",
-        "graph" => "\\p{L}\\p{M}\\p{N}\\p{P}\\p{S}",
-        "lower" => "\\p{Lowercase}",
-        "print" => "\\p{L}\\p{M}\\p{N}\\p{P}\\p{S}\\p{Zs}",
-        "punct" => "\\p{P}\\p{S}",
-        "space" => "\\s",
-        "upper" => "\\p{Uppercase}",
-        "xdigit" => "0-9A-Fa-f",
-        "word" => "\\w",
-        _ => return None,
-    })
+    super::ctype::class(name)
 }
 
 impl Comp {
@@ -1296,7 +1288,7 @@ fn compile(pattern: &str, cflags: u32) -> Result<Compiled, RegErr> {
     }
     let cflags = lex.cflags;
     let icase = cflags & REG_ICASE != 0;
-    let word = set_of("[\\w]", false)?;
+    let word = set_of(&format!("[{}]", class_text(ClassEsc::Word)), false)?;
     let mut out = String::new();
     let (mut tree, mut looks, mut own, mut plain, mut nsub) = (Node::new('=', 0, Re::empty(), vec![]), vec![], false, true, 0);
     if cflags & REG_QUOTE != 0 {
@@ -1320,7 +1312,8 @@ fn compile(pattern: &str, cflags: u32) -> Result<Compiled, RegErr> {
     if super::spencer::too_big(&tree, &looks) {
         return Err(big);
     }
-    let re = match own {
+    // (the crate has its own idea of letters)
+    let re = match own || crate::collate::current() == crate::collate::Ctype::C {
         true => None,
         false => Some(regex::RegexBuilder::new(&out).case_insensitive(icase).size_limit(64 << 20).build().map_err(|e| match e {
             regex::Error::CompiledTooBig(_) => big,
@@ -1333,11 +1326,11 @@ fn compile(pattern: &str, cflags: u32) -> Result<Compiled, RegErr> {
 /// RE_compile_and_cache(): compiled patterns are kept per thread
 pub fn compile_and_cache(pattern: &str, cflags: u32) -> PgResult<Rc<Compiled>> {
     thread_local! {
-        static CACHE: RefCell<HashMap<(String, u32), Rc<Compiled>>> = RefCell::new(HashMap::new());
+        static CACHE: RefCell<HashMap<(String, u32, crate::collate::Ctype), Rc<Compiled>>> = RefCell::new(HashMap::new());
     }
     let cflags = cflags & !REG_NOSUB;
     CACHE.with(|c| {
-        let key = (pattern.to_string(), cflags);
+        let key = (pattern.to_string(), cflags, crate::collate::current());
         if let Some(r) = c.borrow().get(&key) {
             return Ok(r.clone());
         }

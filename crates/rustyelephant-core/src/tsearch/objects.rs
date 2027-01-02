@@ -1,13 +1,14 @@
 //! The objects of text search: pg_ts_parser, pg_ts_template, pg_ts_dict,
 //! pg_ts_config and pg_ts_config_map, those that PostgreSQL has built in and
-//! those of users, and the caches of src/backend/utils/cache/ts_cache.c.
+//! those of users (collations, which have a name, a schema and an owner in the
+//! same way, are kept with them: see collationcmds.rs), and the caches of src/backend/utils/cache/ts_cache.c.
 //!
 //! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
 //! Portions Copyright (c) 1994, Regents of the University of California
 
 use super::dictionary::{Dictionary, Kind as Template};
 use super::search::Config;
-use crate::acl::{CLASS_TSCONFIG, CLASS_TSDICT, CLASS_TSPARSER, CLASS_TSTEMPLATE, Kind};
+use crate::acl::{CLASS_COLLATION, CLASS_TSCONFIG, CLASS_TSDICT, CLASS_TSPARSER, CLASS_TSTEMPLATE, Kind};
 use crate::analyze::SessionInfo;
 use crate::ast::{DefArg, DefElem};
 use crate::catalog::Catalog;
@@ -29,6 +30,7 @@ pub enum Class {
     Dictionary,
     Template,
     Config,
+    Collation,
 }
 
 impl Class {
@@ -42,6 +44,7 @@ impl Class {
             Class::Dictionary => Kind::TsDictionary,
             Class::Template => Kind::TsTemplate,
             Class::Config => Kind::TsConfig,
+            Class::Collation => Kind::Collation,
         }
     }
 
@@ -52,16 +55,17 @@ impl Class {
             Class::Dictionary => CLASS_TSDICT,
             Class::Template => CLASS_TSTEMPLATE,
             Class::Config => CLASS_TSCONFIG,
+            Class::Collation => CLASS_COLLATION,
         }
     }
 
     pub fn of(oid: u32) -> Option<Class> {
-        [Class::Parser, Class::Dictionary, Class::Template, Class::Config].into_iter().find(|c| c.oid() == oid)
+        [Class::Parser, Class::Dictionary, Class::Template, Class::Config, Class::Collation].into_iter().find(|c| c.oid() == oid)
     }
 
     /// Do they belong to a role?
     pub fn owned(self) -> bool {
-        matches!(self, Class::Dictionary | Class::Config)
+        matches!(self, Class::Dictionary | Class::Config | Class::Collation)
     }
 
     fn stored(self) -> &'static str {
@@ -70,6 +74,7 @@ impl Class {
             Class::Dictionary => "tsdict",
             Class::Template => "tstemplate",
             Class::Config => "tsconfig",
+            Class::Collation => "collation",
         }
     }
 }
@@ -84,6 +89,7 @@ pub enum Body {
     /// the parser; the kind of token, the number in its list and the
     /// dictionary, in this order
     Config { parser: u32, map: Vec<(i32, i32, u32)> },
+    Collation(crate::collate::Collation),
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -101,6 +107,7 @@ impl Object {
             Body::Template { .. } => Class::Template,
             Body::Dictionary { .. } => Class::Dictionary,
             Body::Config { .. } => Class::Config,
+            Body::Collation(_) => Class::Collation,
         }
     }
 }
@@ -121,6 +128,7 @@ fn builtin() -> &'static Vec<Object> {
             maps.entry(n(r[0])).or_default().push((n(r[1]) as i32, n(r[2]) as i32, n(r[3])));
         }
         all.extend(rows(include_str!("../pgcat/rows/pg_ts_config.tsv")).map(|r| object(&r, Body::Config { parser: n(r[2]), map: maps.remove(&n(r[0])).unwrap_or_default() })));
+        all.extend(crate::collate::builtin().map(|(oid, name, c)| Object { oid, key: names::key("pg_catalog", name), comment: None, body: Body::Collation(c) }));
         all
     })
 }
@@ -168,6 +176,7 @@ pub fn store(storage: &Storage, txn: &Txn, o: &Object) -> PgResult<()> {
             v.push(parser.to_string());
             v.extend(map.iter().map(|m| format!("{} {} {}", m.0, m.1, m.2)));
         }
+        Body::Collation(c) => v.extend(c.pack()),
     }
     crate::engine::catalog_insert(storage, txn, &catalog_key(o.oid), o.oid, &pack(&v), o.class().stored())
 }
@@ -186,7 +195,7 @@ pub fn replace(storage: &Storage, txn: &Txn, cat: &Catalog, o: &Object) -> PgRes
 }
 
 pub fn is_ours(kind: &str) -> bool {
-    matches!(kind, "tsparser" | "tsdict" | "tstemplate" | "tsconfig")
+    matches!(kind, "tsparser" | "tsdict" | "tstemplate" | "tsconfig" | "collation")
 }
 
 /// A row of the catalog tree
@@ -196,6 +205,7 @@ pub fn load(oid: u32, kind: &str, text: &str) -> Option<Object> {
     let body = match kind {
         "tsparser" => Body::Parser([n(2)?, n(3)?, n(4)?, n(5)?, n(6)?]),
         "tstemplate" => Body::Template { init: n(2)?, lexize: n(3)? },
+        "collation" => Body::Collation(crate::collate::Collation::unpack(v.get(2..)?)?),
         "tsdict" => Body::Dictionary { template: n(2)?, options: v.get(3).cloned() },
         _ => {
             let entry = |s: &String| {
@@ -218,7 +228,25 @@ pub fn named<'c>(cat: &'c Catalog, class: Class, name: &str) -> PgResult<Option<
 }
 
 pub fn existing<'c>(cat: &'c Catalog, class: Class, name: &str) -> PgResult<&'c Object> {
-    named(cat, class, name)?.ok_or_else(|| PgError::new(code::UNDEFINED_OBJECT, format!("{} \"{}\" does not exist", class.word(), names::dotted(name))))
+    named(cat, class, name)?.ok_or_else(|| {
+        let encoding = if class == Class::Collation { " for encoding \"UTF8\"" } else { "" };
+        PgError::new(code::UNDEFINED_OBJECT, format!("{} \"{}\"{encoding} does not exist", class.word(), names::dotted(name)))
+    })
+}
+
+/// A collation by its name, for the session's current catalog
+pub fn collation_named(name: &str) -> PgResult<Option<u32>> {
+    let user = user();
+    Ok(crate::opclasscmds::find(all_of(&user).filter(|o| o.class() == Class::Collation), |o| &o.key, name)?.map(|o| o.oid))
+}
+
+/// A collation, and its name
+pub fn with_collation<T>(oid: u32, f: impl FnOnce(&crate::collate::Collation, &str) -> T) -> Option<T> {
+    let user = user();
+    match find(&user, oid) {
+        Some(Object { body: Body::Collation(c), key, .. }) => Some(f(c, key)),
+        _ => None,
+    }
 }
 
 /// TSParserIsVisible() and its relatives
@@ -493,6 +521,7 @@ pub fn rows(cat: &Catalog, table: &str, push: &mut dyn FnMut(Vec<(&str, Datum)>)
         let (name, schema) = (Datum::Text(names::bare(&o.key).to_string()), oid(crate::syscat::ns_oid(cat, &o.key)));
         let owner = || oid(if o.oid < crate::pgcat::FIRST_NORMAL_OID { crate::acl::BOOTSTRAP } else { cat.sec.owner(o.class().oid(), o.oid) });
         match (&o.body, table) {
+            (Body::Collation(c), "pg_collation") => push(c.row(oid(o.oid), name, schema, owner())),
             (Body::Parser(f), "pg_ts_parser") => push(vec![
                 ("oid", oid(o.oid)),
                 ("prsname", name),

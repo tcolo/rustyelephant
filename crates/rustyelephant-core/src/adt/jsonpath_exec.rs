@@ -938,9 +938,9 @@ impl<'a> Exec<'a> {
                 let set = arg(0).unwrap_or(" ");
                 let trim = |c: char| set.contains(c);
                 Jb::Str(match m {
-                    M::Lower => s.to_lowercase(),
-                    M::Upper => s.to_uppercase(),
-                    M::Initcap => crate::funcs::initcap(s),
+                    M::Lower => crate::adt::ctype::lower(s),
+                    M::Upper => crate::adt::ctype::upper(s),
+                    M::Initcap => crate::adt::ctype::initcap(s),
                     M::Ltrim => s.trim_start_matches(trim).to_string(),
                     M::Rtrim => s.trim_end_matches(trim).to_string(),
                     M::Btrim => s.trim_matches(trim).to_string(),

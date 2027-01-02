@@ -214,6 +214,7 @@ A function in an index can be called more often for a row than PostgreSQL calls 
 - **`INCLUDE (...)`** in btree, GiST and SP-GiST indexes and in key and exclusion constraints. The entries hold the values, so an index-only scan reads them there.
 - **`NULLS NOT DISTINCT`** for unique indexes and constraints, also as the target of `ON CONFLICT`.
 - **`WITH (...)`** for indexes, constraints and tables, with `ALTER TABLE` and `ALTER INDEX ... SET / RESET (...)`. The options are checked, stored, shown and dumped as in PostgreSQL, but they tune its heap and its page layout, so they change nothing in this storage.
+- **`ALTER INDEX`** also has `ALTER COLUMN n SET STATISTICS` for the expressions of an index, which `ANALYZE` uses, `SET TABLESPACE pg_default`, and several actions in one command. `ALTER TABLE` with the name of an index does the same, and `ALTER INDEX ... RENAME TO` also renames tables and views, as in PostgreSQL. Not yet: `ALTER INDEX ALL IN TABLESPACE`.
 - **`ADD PRIMARY KEY | UNIQUE USING INDEX`** makes a constraint of a unique index. For a primary key the rows are written again, because the table is stored in the order of its key.
 - **`REPLICA IDENTITY`** `DEFAULT | FULL | NOTHING | USING INDEX` is stored, shown and dumped; there is no logical replication yet that would use it.
 
@@ -260,7 +261,7 @@ Parser, dictionaries, stemmers, ranking and headlines are ports of PostgreSQL's 
 - **`CREATE`, `ALTER`, `DROP` and `COMMENT ON TEXT SEARCH`** `CONFIGURATION`, `DICTIONARY`, `PARSER` and `TEMPLATE`, shown by psql's `\dF` commands and dumped by pg_dump. A parser or template can only name the built-in C functions.
 - **Indexes:** GIN and GiST for tsvector and GiST for tsquery, also on expressions like `to_tsvector('english', body)`. A search with weights, positions or `!` reads the rows to check them. `siglen` is kept and shown, but changes nothing.
 - **Estimates:** `ANALYZE` gathers the most common lexemes, and `@@` is estimated from them as in PostgreSQL.
-- **Letters** are those of Unicode, as in a PostgreSQL database with the locale `PG_UNICODE_FAST`. In a database with the locale C, PostgreSQL does not see words with other letters than a to z as words.
+- **Letters** are those of Unicode, as in a PostgreSQL database with the locale `C.UTF-8` of the C library. In a database with the locale C, PostgreSQL does not see words with other letters than a to z as words.
 - **Not tracked:** an index or default that names a configuration does not keep it from being dropped.
 - **Speed** against PostgreSQL 19 with 100,000 texts of 30 words: `to_tsvector` takes 1.6 times as long and `ts_headline` 1.3 times. A GIN index takes 5 times as long to build and 20 times as long for 10,000 new rows. Searches in it take 2 to 4 times as long, and 16 times for a phrase of frequent words. A GiST index builds in a third of the time, but a search in it takes 15 times as long.
 
@@ -362,6 +363,16 @@ Different from PostgreSQL, or not yet:
 - **One place in an enum** takes about 50 insertions with `BEFORE` or `AFTER` next to each other; then `ADD VALUE` there fails with an error. PostgreSQL renumbers the labels.
 - **Renaming an attribute** that a view or a table's CHECK constraint uses is refused. Domains' constraints follow it.
 - **Changing a type** that a table uses rewrites the values at once, so `ALTER TYPE ... ADD ATTRIBUTE` takes time on large tables. PostgreSQL leaves old values as they are.
+
+## Collations
+
+`CREATE COLLATION` (with `locale`, `lc_collate` and `lc_ctype`, `provider`, `FROM`, `IF NOT EXISTS`), `ALTER COLLATION ... RENAME TO | OWNER TO | SET SCHEMA | REFRESH VERSION`, `DROP COLLATION`, and `COLLATE` in expressions, columns, domains, composite types, range types, index columns, partition keys and `ON CONFLICT`.
+
+- **What is there:** `C`, `POSIX` and `C.UTF-8` of the C library, and `C`, `C.UTF-8` and `PG_UNICODE_FAST` of the builtin provider, the locales in which PostgreSQL orders text by bytes too. Others, such as `en_US`, get PostgreSQL's error for a locale that the machine does not have, and ICU the one of a server built without it.
+- **What a collation changes:** the letters and their case: `upper()`, `lower()`, `initcap()`, `casefold()`, `ILIKE`, and the classes of regular expressions. `upper('straße' COLLATE pg_unicode_fast)` is `STRASSE`, `upper('é' COLLATE "C")` is `é`. The order is always that of the bytes, so an index serves every collation.
+- **Conflicts** between columns with different collations are found as in PostgreSQL (`parse_collate.c`), with its errors, for functions, operators, sorting, grouping, set operations and joins.
+- **Dependencies:** a collation in use cannot be dropped without `CASCADE`, and the definitions that use it follow when it is renamed or moved.
+- **Limits:** the default collation has the letters of `C.UTF-8` of the C library in Unicode 16 and 17, where PostgreSQL takes what the machine's C library knows. Characters that are new in Unicode 17 have a case, but the classes of regular expressions do not know them. Aggregates such as `max()` accept text without a clear collation, and `EXPLAIN` shows `COLLATE` in the sort keys of `ORDER BY` only.
 
 ## Range and multirange types
 
@@ -542,7 +553,7 @@ Different from PostgreSQL:
 - **Plans:** no partial groups of partitions that are finished above them, no pruning by `timestamp` keys that are compared with `timestamptz` values.
 - **Foreign keys to a partitioned table** show in pg_constraint once; PostgreSQL has further rows for each partition (`..._fkey_1`), and names those in some errors.
 
-Not yet: typed tables (`OF type`), casts from a child's row type to its parent's, collations in partition keys other than the default (they are accepted; text is compared by bytes).
+Not yet: typed tables (`OF type`), casts from a child's row type to its parent's.
 
 ## CREATE TABLE ... LIKE
 
@@ -975,7 +986,7 @@ What they do not say:
 **Differences from PostgreSQL:**
 - Tables report the `heap` access method so that dumps restore into PostgreSQL unchanged; the storage underneath is the OrioleDB-style engine described above.
 - `pg_table_size` and the other size functions return NULL, because page counts aren't visible to the catalog layer.
-- `pg_database` lists only the current database, with collation `C`, the byte order rustyelephant compares text in.
+- `pg_database` lists only the current database, with `datcollate` `C`, the byte order rustyelephant compares text in, and `datctype` `C.UTF-8`, for its letters.
 
 pg_proc, pg_operator, pg_aggregate, pg_cast, pg_am, pg_opclass, pg_opfamily, pg_amop, pg_amproc and pg_description have the rows that PostgreSQL 19.0 ships (`tools/gen_rows.py`), whether or not what they describe has been ported.
 
