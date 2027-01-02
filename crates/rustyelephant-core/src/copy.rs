@@ -677,6 +677,21 @@ impl CopyOut {
     }
 }
 
+/// CopySendTextLikeEndOfRow(): what the server writes itself, to a file or a
+/// program, has the line ends of its platform. The client always gets \n
+pub fn platform_line(mut line: Vec<u8>, windows: bool) -> Vec<u8> {
+    if windows && line.pop_if(|c| *c == b'\n').is_some() {
+        line.extend_from_slice(b"\r\n");
+    }
+    line
+}
+
+#[test]
+fn line_ends() {
+    assert_eq!(platform_line(b"[1,\n2]\n".to_vec(), true), b"[1,\n2]\r\n");
+    assert_eq!(platform_line(b"[1,\n2]\n".to_vec(), false), b"[1,\n2]\n");
+}
+
 /// Where the rows of a COPY TO come from
 pub enum CopySource {
     Query(crate::plan::Query),
